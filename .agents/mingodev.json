@@ -1,6 +1,6 @@
 {
   "tdd": "on",
-  "allowedProviders": [],
+  "allowedProviders": ["llama"],
   "commitPlans": false,
   "commit": "auto-local"
 }
