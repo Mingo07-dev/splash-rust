@@ -1,4 +1,11 @@
-//! Future role: GGUF file reader and dequantisation of the quantised tensor formats.
+//! GGUF reader and dequantisation, unofficial Splash port.
+
+pub mod error;
+pub mod header;
+mod reader;
+
+pub use crate::error::{GgufError, Result};
+pub use crate::header::{Header, Metadata, Value, ValueType, parse_header};
 
 /// Name of this crate.
 pub const CRATE_NAME: &str = "splash-gguf";
