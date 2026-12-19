@@ -11,3 +11,5 @@ Things the user asked to keep for later.
 ## Open items
 
 Missing or left-over work noticed by agents, outside the task they were doing.
+
+- [ ] 2026-12-19 — When copying kernels or quant tables, carry the matching entries of upstream `THIRD_PARTY_NOTICES` (llama.cpp MIT, oMLX, others) into ours

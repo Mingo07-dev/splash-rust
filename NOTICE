@@ -1,0 +1,10 @@
+splash-rust
+Copyright 2026 the splash-rust contributors
+
+This project is an unofficial Rust port of Splash by incoai
+(https://github.com/incoai/splash, Apache License 2.0) and of its Apple M1
+fork by paperniuk (https://github.com/paperniuk/splash). It is not affiliated
+with, endorsed by, or supported by Splash, incoai, or paperniuk.
+
+Files translated or copied from those projects carry a change notice naming
+the upstream file. Upstream has no NOTICE file at the pinned versions.

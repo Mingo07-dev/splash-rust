@@ -1,0 +1,19 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/splash-gguf",
+    "crates/splash-metal",
+    "crates/splash-model",
+    "crates/splash-engine",
+    "crates/splash-server",
+    "crates/splash",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/Mingo07-dev/splash-rust"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"

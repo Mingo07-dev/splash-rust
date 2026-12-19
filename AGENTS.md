@@ -6,7 +6,7 @@
 
 - Unofficial Rust port of the Splash local LLM engine (incoai/splash, Apache-2.0), tuned for a MacBook Pro M1 Max 64 GB; other Macs are declared compatible but never tested.
 - Objective 1: M6 Cyber (Qwen4-35B-A3B family, GGUF Q8_0 mix) with its DFlash2 draft, bf16 KV, verify-rows all, token-identical to splash-m1 and >= 100 tok/s decode. Objective 2: Mistral NemoChonk Nano once abliterated optimised quants exist. Then maintain and extend.
-- Status: P0 (bootstrap) next; no code yet.
+- Status: P0 (bootstrap) done 2026-12-19: workspace skeleton, nothing runs yet; P1 (GGUF reader) next.
 
 ## Where to look
 
@@ -27,11 +27,14 @@
 | Test (all) | `cargo test` |
 | Test (one) | `cargo test -p <crate> <test_name>` |
 | Lint / format | `cargo clippy --all-targets -- -D warnings` and `cargo fmt --check` |
-| Environment | Rust via rustup in `~/.cargo/bin` (stable, pinned in `rust-toolchain.toml`); Xcode 27.3 with `xcrun metal` |
+| Environment | Rust via rustup in `~/.cargo/bin` (stable, pinned in `rust-toolchain.toml`); Xcode 27.3; the Metal toolchain (`xcrun metal`) is a separate Xcode component, needed from P2 |
 
 ## Codebase map
 
-- Not created yet (P0 sets up the Cargo workspace, `kernels/`, `scripts/fetch-reference.sh`, gitignored `reference/` with the pinned upstream sources).
+- `crates/`: `splash-gguf` (GGUF reader, dequant), `splash-metal` (Metal host layer), `splash-model` (Qwen4 graph), `splash-engine` (scheduler, KV, sampling, speculative decoding), `splash-server` (OpenAI-compatible server), `splash` (CLI binary). Skeletons only.
+- `kernels/`: Metal kernel sources and build plan (`kernels/README.md`).
+- `scripts/fetch-reference.sh`: source of truth for the upstream pins; clones them into gitignored `reference/` and writes `reference/PINS.md`.
+- `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`: Apache-2.0 and notices.
 
 ## Conventions
 
