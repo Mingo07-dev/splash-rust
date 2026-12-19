@@ -1,5 +1,7 @@
 //! Errors produced while reading GGUF bytes.
 
+use crate::tensor_type::TensorType;
+
 /// Every failure the GGUF parser can report.
 #[derive(Debug, thiserror::Error, PartialEq)]
 pub enum GgufError {
@@ -113,6 +115,25 @@ pub enum GgufError {
     /// An I/O error; `std::io::Error` is not comparable, so its text is kept.
     #[error("I/O error: {0}")]
     Io(String),
+    /// A tensor type with no CPU dequantisation.
+    #[error("no CPU dequantisation for type {}", .0.name())]
+    UnsupportedDequant(TensorType),
+    /// A byte buffer that is not a whole number of blocks.
+    #[error("{len} bytes are not a whole number of {} blocks", .dtype.name())]
+    DequantLength {
+        /// Tensor type the bytes were read as.
+        dtype: TensorType,
+        /// Number of bytes given.
+        len: usize,
+    },
+    /// An output buffer that does not hold exactly one f32 per element.
+    #[error("output holds {actual} values, expected {expected}")]
+    DequantOutputLength {
+        /// Number of values the input decodes to.
+        expected: usize,
+        /// Length of the output buffer.
+        actual: usize,
+    },
 }
 
 /// Result of a GGUF parsing operation.
