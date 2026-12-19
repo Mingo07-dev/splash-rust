@@ -1,0 +1,95 @@
+//! Checks `splash_gguf::dequantize` against the gguf-py oracle, bit for bit.
+//!
+//! Run, in order:
+//!
+//! 1. `scripts/fetch-oracle-tools.sh`
+//! 2. `.venv-oracle/bin/python -I scripts/oracle/dump_dequant.py --gguf "$SPLASH_RUST_M6_GGUF"`
+//! 3. `SPLASH_RUST_M6_GGUF=<path> cargo test -p splash-gguf --test m6_dequant_oracle -- --ignored`
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use splash_gguf::{GgufFile, dequantize_to_vec};
+
+/// The eight tensor types the oracle covers; all must appear in `samples.tsv`.
+const ALL_TYPES: [&str; 8] = [
+    "F32", "F16", "BF16", "Q8_0", "Q4_K", "Q5_K", "Q6_K", "IQ4_NL",
+];
+
+#[test]
+#[ignore = "needs the M6 GGUF (SPLASH_RUST_M6_GGUF) and the gguf-py oracle output"]
+fn matches_gguf_py_bit_for_bit() {
+    let path = std::env::var("SPLASH_RUST_M6_GGUF").expect("set SPLASH_RUST_M6_GGUF");
+    let file = GgufFile::open(&path).expect("the M6 GGUF opens");
+
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/oracle/dequant");
+    let tsv_path = dir.join("samples.tsv");
+    let tsv = std::fs::read_to_string(tsv_path)
+        .expect("run scripts/oracle/dump_dequant.py to produce samples.tsv");
+
+    let mut checked: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut bad: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut first: Vec<String> = Vec::new();
+
+    for line in tsv.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let mut it = line.split('\t');
+        let name = it.next().expect("tensor name");
+        let type_name = it.next().expect("type name");
+        let idx: usize = it.next().expect("block index").parse().expect("number");
+        let fname = it.next().expect("sample file");
+
+        let view = file.tensor(name).expect("tensor is in the GGUF");
+        assert_eq!(view.dtype.name(), type_name, "type mismatch for {name}");
+
+        let type_size = view.dtype.type_size() as usize;
+        let block = &view.bytes[idx * type_size..(idx + 1) * type_size];
+        let got = dequantize_to_vec(view.dtype, block).expect("dequantize");
+
+        let exp_path = dir.join(fname);
+        let exp_bytes = std::fs::read(&exp_path).expect("read sample file");
+        let expected: Vec<f32> = exp_bytes
+            .chunks(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect();
+
+        assert_eq!(
+            got.len(),
+            expected.len(),
+            "length mismatch for {name} block {idx}"
+        );
+
+        let mut bad_n = 0usize;
+        for (i, (g, e)) in got.iter().zip(expected.iter()).enumerate() {
+            if g.to_bits() != e.to_bits() {
+                bad_n += 1;
+                if first.len() < 5 {
+                    first.push(format!(
+                        "{name} block {idx} element {i}: got {:#010x}, expected {:#010x}",
+                        g.to_bits(),
+                        e.to_bits()
+                    ));
+                }
+            }
+        }
+
+        *checked.entry(type_name).or_insert(0) += 1;
+        if bad_n > 0 {
+            *bad.entry(type_name).or_insert(0) += 1;
+        }
+    }
+
+    eprintln!("checked blocks per type: {checked:?}");
+
+    for t in ALL_TYPES {
+        assert!(checked.contains_key(t), "type {t} was not checked");
+    }
+
+    assert!(
+        bad.is_empty(),
+        "dequant mismatches per type: {bad:?}\nfirst messages:\n{}",
+        first.join("\n")
+    );
+}
