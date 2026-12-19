@@ -1,0 +1,7 @@
+/target/
+/reference/
+.agents/plans/
+*.gguf
+*.safetensors
+*.metallib
+.DS_Store
