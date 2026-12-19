@@ -59,6 +59,60 @@ pub enum GgufError {
         /// Type the caller asked for.
         expected: &'static str,
     },
+    /// A tensor declares a ggml type id with no GGUF meaning.
+    #[error("tensor {name}: unknown type id {type_id}")]
+    UnknownTensorType {
+        /// Name of the tensor that was read.
+        name: String,
+        /// The unknown type id.
+        type_id: u32,
+    },
+    /// A tensor declares no dimension, or more than the supported maximum.
+    #[error("tensor {name}: invalid number of dimensions: {n_dims}")]
+    TooManyDims {
+        /// Name of the tensor that was read.
+        name: String,
+        /// Number of dimensions read from the file.
+        n_dims: u32,
+    },
+    /// A tensor shape or element count does not fit its type.
+    #[error("tensor {name}: invalid shape for its type")]
+    BadShape {
+        /// Name of the tensor that was read.
+        name: String,
+    },
+    /// The same tensor name appears more than once.
+    #[error("duplicate tensor: {0}")]
+    DuplicateTensor(String),
+    /// A tensor offset is not a multiple of the file alignment.
+    #[error("tensor {name}: offset {offset} is not aligned to {alignment}")]
+    MisalignedTensor {
+        /// Name of the tensor that was read.
+        name: String,
+        /// Offset that is not aligned.
+        offset: u64,
+        /// Alignment the offset had to respect.
+        alignment: u64,
+    },
+    /// A tensor's data does not fit in a file of `file_len` bytes.
+    #[error("tensor {name}: data does not fit in a file of {file_len} bytes")]
+    TensorOutOfBounds {
+        /// Name of the tensor that was read.
+        name: String,
+        /// Length of the file the tensor was checked against.
+        file_len: u64,
+    },
+    /// Two tensors share at least one byte.
+    #[error("tensors {first} and {second} overlap")]
+    TensorOverlap {
+        /// Name of the tensor that starts first.
+        first: String,
+        /// Name of the tensor starting inside the previous one.
+        second: String,
+    },
+    /// An I/O error; `std::io::Error` is not comparable, so its text is kept.
+    #[error("I/O error: {0}")]
+    Io(String),
 }
 
 /// Result of a GGUF parsing operation.

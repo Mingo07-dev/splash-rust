@@ -13,6 +13,7 @@ Unofficial Rust port of Splash for the M1 Max 64 GB. Objective 1: M6 Cyber (Qwen
 - Metal toolchain downloaded (Xcode component, 27C47); a test kernel compiles with `-std=metal4.0` and links into a metallib.
 - Dequant oracle (`50e499e`): `scripts/fetch-oracle-tools.sh` → gitignored `.venv-oracle/` with gguf 0.19.0 + numpy 2.5.5. `gguf.quants.dequantize` checked on all 8 M6 types (F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL). Never use `GGUFReader` on M6: it reached 17.7 GB RSS. Parse the header ourselves and read only the sampled bytes.
 - P1 step 1 done (`7c75822`): `splash-gguf` header and metadata parser (`parse_header`, `Metadata`, `Value`, `GgufError`), 9 unit tests plus an ignored test on the real M6 header (`SPLASH_RUST_M6_GGUF=<path> cargo test -p splash-gguf -- --include-ignored`).
+- P1 step 2 done: tensor index (`TensorType` table, offset checks), `GgufFile` mmap with zero-copy `TensorView`, `splash gguf-info <path>`; ignored `m6_tensors` test maps all 912 tensors.
 - All checks green: `cargo test`, `cargo clippy --all-targets -- -D warnings`, `cargo fmt --check`, `cargo build --release`. Nothing pushed. `main` is still at `63e9a1c`; fast-forward it when P1 is finished.
 - Local Qwen allowed for all splash-rust work (`.agents/mingodev.json` `allowedProviders: ["llama"]`):
   - `mingo llm run --provider llama --model m6-cyber --prompt-file <brief> --file … --write --cwd .`, following the skill `mingo-local-llm:guide-local-model`.
@@ -23,14 +24,9 @@ Unofficial Rust port of Splash for the M1 Max 64 GB. Objective 1: M6 Cyber (Qwen
 
 ## Next step
 
-P1 step 2 (see `p1-gguf.md`): tensor index plus mmap in `splash-gguf`:
-- tensor infos parsed after `Header::tensor_infos_offset`;
-- type block-size and type-size table;
-- offset checks: in bounds, aligned, no overlap;
-- `memmap2` mapping and `tensor(name) -> TensorView`;
-- a `splash gguf-info <path>` CLI subcommand.
+P1 step 3 (see `p1-gguf.md`): CPU dequant in `splash-gguf::dequant` for F32, F16, BF16, Q8_0, Q4_K, Q5_K, Q6_K, IQ4_NL, then step 4's bit-exact oracle test, then steps 5–8 (tokenizer, chat template, tokenizer oracle, AGENTS.md update).
 
-M6 tensor facts are in `p1-gguf.md`. Then steps 3–8: CPU dequant, oracle dump plus bit-exact test, tokenizer, chat template, tokenizer oracle, AGENTS.md update.
+Working rule from the user (2026-12-19): send Qwen fix rounds instead of fixing its code by hand (hand fixes only for one-token slips), and end each phase with an optimisation/cleanup pass; a final pass rechecks everything.
 
 ## Open questions
 

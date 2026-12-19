@@ -8,3 +8,6 @@ repository.workspace = true
 
 [lints]
 workspace = true
+
+[dependencies]
+splash-gguf = { version = "0.0.1", path = "../splash-gguf" }
