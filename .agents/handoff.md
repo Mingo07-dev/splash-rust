@@ -26,9 +26,11 @@ Unofficial Rust port of Splash for the M1 Max 64 GB. Objective 1: M6 Cyber (Qwen
 
 ## Next step
 
-1. P1 cleanup/optimisation pass (user rule: every phase ends with one): e.g. the `gguf-info` dtype column overflows; review the new crates with the `clean-code` skill; recheck everything.
+1. P1 cleanup pass done (`5e515b1`): gguf-info column widths, dequant/header/tokenizer dedup and splits (Qwen review + fix rounds); 81 tests incl. oracles, clippy, fmt clean. Skipped on purpose: O(1) BPE merge structure, shared Q4_K/Q5_K scale helper.
 2. Fast-forward `main` from `dev` once the pass is checked (ask before pushing).
 3. P2: Metal host layer (`splash-metal`, `objc2-metal`, metallib build), see `plan.md`. Best started in a new session.
+
+Qwen `--write` needs whole-file answers: end the brief with "you have no tools; for each file `### FILE: <path>` then ONE fenced block, complete file, nothing else". If the answer has extra blocks the parser writes nothing; the file blocks can be cut from `~/.mingodev/llama/answers/<latest>.md`.
 
 Working rule from the user (2026-12-19): send Qwen fix rounds instead of fixing its code by hand (hand fixes only for one-token slips).
 
