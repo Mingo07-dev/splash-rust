@@ -34,7 +34,7 @@ Unofficial Rust port of Splash for the M1 Max 64 GB. Objective 1: M6 Cyber (Qwen
 
 ## Next step
 
-1. P3 per `plan.md` (write `p3-*.md` first). P2 is done and `main` is fast-forwarded to `dev`.
+1. P3: plan written in `p3-qwen4-decode.md` (with `research-p3-decode.md`); ask the user decisions D1-D3 there, then step 0. P2 is done and `main` is fast-forwarded to `dev`.
    - Bool function constants (e.g. `kMoeStagedOnly`, index 6) are still unsupported: add them to `PipelineKey` when a kernel needs them.
    - Measure `CommandReport::longest_buffer` on real model work and tune `dispatches_per_buffer` to keep each command buffer under 2 s (P2 "Done when" 4).
    - The M6 GGUF is at `~/models/qwen4-m6/M6-cyber-Q8_0-mix.gguf` (set `SPLASH_RUST_M6_GGUF`); cargo is in `~/.cargo/bin`, not on the default PATH of agent shells.
