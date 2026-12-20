@@ -40,7 +40,7 @@
 ## Conventions
 
 - English for code and docs; the user writes in Italian.
-- Reference sources: incoai/splash tag `1.8.2`, paperniuk/splash tag `1.8.2-m1` (`9fbac1ee`), pinned by full commit SHA; read only, never built or run here. Upstream moves every few days: sync deliberately, never continuously.
+- Reference sources: incoai/splash tag `1.8.2`, paperniuk/splash tag `1.8.2-m1` (`9fbac1ee`), pinned by full commit SHA; read only, never built or run here, except the `teacher-logits` oracle tool (user, 2026-12-20), built only by a script in `scripts/oracle/`. Upstream moves every few days: sync deliberately, never continuously.
 - Licence: Apache-2.0. Files translated or copied from upstream carry a change notice naming the upstream file; reused third-party parts (e.g. llama.cpp MIT quant tables) go in `THIRD_PARTY_NOTICES.md`. The README says the project is unofficial and not affiliated with Splash/incoai.
 - No network at runtime; downloads only in explicit scripts. Own data dir, never `~/Library/Application Support/Splash*`.
 - Dependencies only pinned through `Cargo.lock`, kept minimal.
