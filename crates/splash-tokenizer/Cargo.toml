@@ -1,0 +1,16 @@
+[package]
+name = "splash-tokenizer"
+description = "Byte-level BPE tokenizer built from GGUF metadata"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+aho-corasick = "1.1.5"
+fancy-regex = "0.21.0"
+splash-gguf = { version = "0.0.1", path = "../splash-gguf" }
+thiserror = "2"
+
+[lints]
+workspace = true

@@ -6,6 +6,7 @@ members = [
     "crates/splash-model",
     "crates/splash-engine",
     "crates/splash-server",
+    "crates/splash-tokenizer",
     "crates/splash",
 ]
 
