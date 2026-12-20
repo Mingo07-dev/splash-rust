@@ -7,6 +7,7 @@ Kept by people and agents together. One line per item; delete an item when it is
 Things the user asked to keep for later.
 
 - [ ] 2026-12-19 — Objective 2: Mistral NemoChonk Nano, wait for new abliterated/uncensored optimised quants (plan P8)
+- [ ] 2026-12-20 — P10: evaluate faster M1 kernels and training-free activation sparsity (TEAL-like: calibrated per-tensor thresholds, sparse matvec skipping near-zero activations), one or both; they stack. Glimmer first (dense, bandwidth-bound: PR #186 got ~22 tok/s vs ~23 bound without draft)
 
 ## Open items
 
