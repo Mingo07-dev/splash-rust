@@ -1,13 +1,18 @@
 # Metal kernels
 
-Build plan (nothing is built yet).
-
-- Sources: `.metal` files copied from the pinned upstream and paperniuk
-  references (see `scripts/fetch-reference.sh`) go in `kernels/src/`, each with
-  a change notice naming the upstream file.
-- Compile each file: `xcrun -sdk macosx metal -std=metal4.0 -c src/<name>.metal -o <name>.air`.
-- Link: `xcrun -sdk macosx metallib *.air -o splash.metallib` (the metallib is
-  gitignored). A future `build.rs` in `splash-metal` runs both steps.
-- Apple7/8 simdgroup paths (M1) come first; the Apple9 path is kept compiling.
-- Kernels are rewritten only where a measurement justifies it.
+- `src/metal/` holds paperniuk/splash 1.8.2-m1's production kernels
+  (`kernels/{prefill,decode,shared}`), their shared templates (`kernels/common`)
+  and the host/shader contract (`abi/`), in upstream's relative layout. Each file
+  carries a change notice. They are copied unchanged by
+  `scripts/import-kernels.sh` (needs `reference/` from `scripts/fetch-reference.sh`);
+  rerun it only when deliberately syncing to a new pin.
+- `crates/splash-metal/build.rs` compiles every `.metal` file of the three phase
+  directories with splash-m1's production flags (`-std=metal4.0 -O3 -Wall -Wextra
+  -Werror -mmacosx-version-min=26.4`, include root `src/`) and links
+  `splash.metallib` into the crate's `OUT_DIR` (gitignored), exported to the crate
+  as `SPLASH_METALLIB`. A clean build takes about 1.5 min.
+- Not built: upstream's `host_step.metal` (Metal internals pragma, only used by
+  ANE host steps, out of scope).
+- Kernels are rewritten only where a measurement justifies it; a rewritten file
+  says so in its notice.
 - Requires the Xcode Metal toolchain (`xcrun -sdk macosx metal --version`).
