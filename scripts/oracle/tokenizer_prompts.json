@@ -1,0 +1,102 @@
+{
+  "texts": [
+    "",
+    "Hello, world!",
+    "The quick brown fox jumps over the lazy dog.",
+    "Perché la città è già stata risoluta: sì, è così. Però NON PERCHÉ.",
+    "東京はにぎやかな街です。自然言語処理は面白い。",
+    "我们今天去公园散步，天气很好！",
+    "한국어 텍스트도 처리합니다.",
+    "مرحبا بالعالم، كيف حالك؟",
+    "नमस्ते दुनिया, आप कैसे हैं?",
+    "Ünïcödé — “quotes” ‘single’ … ½ ° € £ ¥",
+    "Mixed 🙂 emoji 👍🏽 and 👨‍👩‍👧‍👦 family 🇮🇹 flag",
+    "It's, I'M, they'LL, we've, she'd, YOU'RE, don't 'quote'",
+    "1234567890 3.14159 1,000,000 2026-12-20 0x1F",
+    "fn main() {\n    let x: Vec<u32> = vec![1, 2, 3];\n    println!(\"{x:?}\");\n}\n",
+    "def f(a, b):\n\treturn a  +  b\n\n\n# comment\r\nline\r\n",
+    "   leading spaces and trailing   ",
+    "a\n\nb\n\n\n\nc \n d\t\te",
+    "\n\n\n",
+    "    ",
+    "<|im_start|>user\nciao<|im_end|>\n<|im_start|>assistant\n<think>\nok\n</think>\n\nSalve!<|im_end|>",
+    "<tool_call>\n<function=get_weather>\n<parameter=city>\nRoma\n</parameter>\n</function>\n</tool_call>",
+    "<|im_start|><|im_start|>x<|im_end|>y<|endoftext|>",
+    "https://example.com/path?query=1&b=2#frag user@example.org",
+    "supercalifragilisticexpialidocious antidisestablishmentarianism",
+    "$$\\int_0^1 x^2\\,dx = \\frac{1}{3}$$",
+    "    indented\n        more\n\t\ttabs",
+    "!!!???...,,,;;;:::---___***"
+  ],
+  "chats": [
+    {
+      "name": "user_no_thinking",
+      "enable_thinking": false,
+      "add_generation_prompt": true,
+      "messages": [{"role": "user", "content": "Ciao"}]
+    },
+    {
+      "name": "user_thinking",
+      "enable_thinking": true,
+      "add_generation_prompt": true,
+      "messages": [{"role": "user", "content": "Quanto fa 2+2?"}]
+    },
+    {
+      "name": "system_and_history",
+      "enable_thinking": true,
+      "add_generation_prompt": true,
+      "messages": [
+        {"role": "system", "content": "Sei un assistente utile."},
+        {"role": "user", "content": "Ciao"},
+        {"role": "assistant", "content": "Salve!", "reasoning_content": "Saluto l'utente."},
+        {"role": "user", "content": "Come stai? 🙂"}
+      ]
+    },
+    {
+      "name": "no_generation_prompt",
+      "enable_thinking": false,
+      "add_generation_prompt": false,
+      "messages": [
+        {"role": "user", "content": "Scrivi \"ciao\"."},
+        {"role": "assistant", "content": "ciao"}
+      ]
+    },
+    {
+      "name": "multipart_content",
+      "enable_thinking": false,
+      "add_generation_prompt": true,
+      "messages": [
+        {"role": "user", "content": [{"type": "text", "text": "Prima parte. "}, {"type": "text", "text": "Seconda parte."}]}
+      ]
+    },
+    {
+      "name": "tool_call_round",
+      "enable_thinking": false,
+      "add_generation_prompt": true,
+      "tools": [
+        {
+          "type": "function",
+          "function": {
+            "name": "get_weather",
+            "description": "Meteo attuale per una città",
+            "parameters": {
+              "type": "object",
+              "properties": {
+                "city": {"type": "string", "description": "Nome della città"},
+                "days": {"type": "integer", "minimum": 1, "maximum": 7.5}
+              },
+              "required": ["city"]
+            }
+          }
+        }
+      ],
+      "messages": [
+        {"role": "user", "content": "Che tempo fa a Roma?"},
+        {"role": "assistant", "content": "", "tool_calls": [
+          {"id": "call_1", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Roma", "days": 2}}}
+        ]},
+        {"role": "tool", "tool_call_id": "call_1", "content": "{\"temp\": \"22°C\", \"sky\": \"sereno\"}"}
+      ]
+    }
+  ]
+}
