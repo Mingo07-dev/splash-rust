@@ -35,12 +35,10 @@ Unofficial Rust port of Splash for the M1 Max 64 GB. Objective 1: M6 Cyber (Qwen
 
 ## Next step
 
-1. P2 step 6 (b): a Q8_0 `gguf_linear` matvec round trip.
-   - Read `kernels/src/metal/abi/Gguf.h` and `kernels/src/metal/kernels/shared/gguf_linear.metal` for the kernel name, function constants and params struct.
-   - Run it on a real M6 Q8_0 tensor (`#[ignore]`, behind `SPLASH_RUST_M6_GGUF`) and compare with `splash_gguf` CPU dequant plus an f32 matvec, within the kernel's precision.
-   - Bool function constants (e.g. `kMoeStagedOnly`, index 6) are not supported yet: add them to `PipelineKey` when a kernel needs them.
-2. P2 step 7: clean-code pass on `splash-metal`, check `p2-metal.md` "Done when", then fast-forward `main` from `dev` (ask before any push).
-3. P3 per `plan.md`.
+1. P2 step 7: clean-code pass on `splash-metal`, check `p2-metal.md` "Done when", then fast-forward `main` from `dev` (ask before any push).
+   - Step 6 (b) is done: `crates/splash-metal/tests/m6_q8_0_matvec.rs` repacks Q8_0 rows on the GPU (`gguf_repack_apple7_8`) and runs `gguf_column_a_f32`; worst relative error 2.5e-5.
+   - Bool function constants (e.g. `kMoeStagedOnly`, index 6) are still unsupported: add them to `PipelineKey` when a kernel needs them.
+2. P3 per `plan.md`.
 
 ## Open questions
 
