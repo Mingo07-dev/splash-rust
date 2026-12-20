@@ -7,9 +7,11 @@
 
 mod bpe;
 mod byte_level;
+mod chat_template;
 mod error;
 mod pretokenize;
 
+pub use chat_template::{ChatTemplate, ChatTemplateError, RenderOptions};
 pub use error::TokenizerError;
 pub use pretokenize::QWEN4_PATTERN;
 
