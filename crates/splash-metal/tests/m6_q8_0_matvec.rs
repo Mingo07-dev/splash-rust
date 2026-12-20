@@ -5,6 +5,9 @@
 //!
 //! Run: `SPLASH_RUST_M6_GGUF=<path> cargo test -p splash-metal --release --test m6_q8_0_matvec -- --ignored`
 
+// GPU tests need an Apple-silicon Mac; elsewhere they are not built.
+#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+
 use splash_gguf::{GgufFile, TensorType, dequantize_to_vec};
 use splash_metal::{Buffer, CommandGraph, Device, Dispatch, Grid, PipelineKey, Size3, Storage};
 

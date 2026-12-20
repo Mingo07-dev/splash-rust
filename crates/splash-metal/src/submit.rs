@@ -43,7 +43,7 @@ impl Default for SubmitOptions {
 }
 
 /// What a completed command took.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 pub struct CommandReport {
     pub command_buffers: usize,
     /// Sum over its command buffers of GPU end minus GPU start.
@@ -68,12 +68,7 @@ impl Device {
     pub fn submit(&self, graph: &CommandGraph, options: SubmitOptions) -> Result<CommandReport> {
         let pipelines = self.prepare(graph)?;
         if graph.is_empty() {
-            return Ok(CommandReport {
-                command_buffers: 0,
-                gpu_time: Duration::ZERO,
-                longest_buffer: Duration::ZERO,
-                wall_time: Duration::ZERO,
-            });
+            return Ok(CommandReport::default());
         }
         let per_buffer = options.dispatches_per_buffer.max(1);
         let started = Instant::now();

@@ -23,11 +23,10 @@ Unofficial Rust port of Splash for the M1 Max 64 GB. Objective 1: M6 Cyber (Qwen
     - `error.rs`: `MetalError`.
     - `tests/gpu_round_trip.rs` has 6 GPU tests on `copy_rows_bf16`: strided copy, views, a chained private buffer across 4 command buffers, an indirect grid, and typed errors.
 - Last check (after the last edit):
-  - `cargo test --workspace --release` passed;
+  - P2 step 7 (clean-code pass) done; `cargo test --workspace --release -- --include-ignored` with the M6 GGUF passed (all oracles and GPU tests);
   - `cargo clippy --all-targets -- -D warnings` was clean;
   - `cargo fmt --check` was ok;
   - `mingo scan --staged` found nothing.
-  - The M6 oracle tests (`--include-ignored`) were not re-run this session; no P1 code changed.
 - Local Qwen is allowed for all splash-rust work. See the guide-local-model skill. The engine is splash-m1 through LLMBar, never llama.cpp. LLMBar idle-stops after 30 min: restart it with one chat request to loopback port 8080, reading the API key from `~/Library/Application Support/LLMBar/settings.json` at call time and never printing it.
   - Qwen `--write` needs whole-file answers.
   - The user's rule: Qwen fix rounds rather than hand fixes, except one-token slips.
@@ -35,10 +34,10 @@ Unofficial Rust port of Splash for the M1 Max 64 GB. Objective 1: M6 Cyber (Qwen
 
 ## Next step
 
-1. P2 step 7: clean-code pass on `splash-metal`, check `p2-metal.md` "Done when", then fast-forward `main` from `dev` (ask before any push).
-   - Step 6 (b) is done: `crates/splash-metal/tests/m6_q8_0_matvec.rs` repacks Q8_0 rows on the GPU (`gguf_repack_apple7_8`) and runs `gguf_column_a_f32`; worst relative error 2.5e-5.
+1. P3 per `plan.md` (write `p3-*.md` first). P2 is done and `main` is fast-forwarded to `dev`.
    - Bool function constants (e.g. `kMoeStagedOnly`, index 6) are still unsupported: add them to `PipelineKey` when a kernel needs them.
-2. P3 per `plan.md`.
+   - Measure `CommandReport::longest_buffer` on real model work and tune `dispatches_per_buffer` to keep each command buffer under 2 s (P2 "Done when" 4).
+   - The M6 GGUF is at `~/models/qwen4-m6/M6-cyber-Q8_0-mix.gguf` (set `SPLASH_RUST_M6_GGUF`); cargo is in `~/.cargo/bin`, not on the default PATH of agent shells.
 
 ## Open questions
 

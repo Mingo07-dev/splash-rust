@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -13,7 +13,7 @@ use objc2_metal::{
     MTLFunction, MTLFunctionConstantValues, MTLGPUFamily, MTLLibrary,
 };
 
-use crate::buffer::{Buffer, Storage};
+use crate::buffer::{Buffer, Plain, Storage};
 use crate::error::{MetalError, Result};
 use crate::graph::PipelineKey;
 
@@ -98,7 +98,7 @@ impl Device {
     }
 
     /// A new shared buffer holding `values`.
-    pub fn buffer_with<T: crate::buffer::Plain>(&self, values: &[T]) -> Result<Buffer> {
+    pub fn buffer_with<T: Plain>(&self, values: &[T]) -> Result<Buffer> {
         let buffer = self.buffer(std::mem::size_of_val(values), Storage::Shared)?;
         buffer.write(values)?;
         Ok(buffer)
@@ -187,6 +187,3 @@ fn capabilities_of(device: &ProtocolObject<dyn MTLDevice>) -> Capabilities {
         max_buffer_length: device.maxBufferLength(),
     }
 }
-
-/// A device shared between threads.
-pub type SharedDevice = Arc<Device>;

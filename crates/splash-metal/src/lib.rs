@@ -12,7 +12,7 @@ mod graph;
 mod submit;
 
 pub use buffer::{Buffer, Plain, Storage};
-pub use device::{BUILT_METALLIB, Capabilities, Device, SharedDevice};
+pub use device::{BUILT_METALLIB, Capabilities, Device};
 pub use error::{MetalError, Result};
 pub use graph::{CommandGraph, Dispatch, Grid, PipelineKey, Size3, values_bytes};
 pub use submit::{CommandReport, SubmitOptions};

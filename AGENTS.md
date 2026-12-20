@@ -6,7 +6,7 @@
 
 - Unofficial Rust port of the Splash local LLM engine (incoai/splash, Apache-2.0), tuned for a MacBook Pro M1 Max 64 GB; other Macs are declared compatible but never tested.
 - Objective 1: M6 Cyber (Qwen4-35B-A3B family, GGUF Q8_0 mix) with its DFlash2 draft, bf16 KV, verify-rows all, token-identical to splash-m1 and >= 100 tok/s decode. Objective 2: Mistral NemoChonk Nano once abliterated optimised quants exist. Then maintain and extend.
-- Status: P0 (bootstrap) done 2026-12-19; P1 (GGUF reader, CPU dequant, tokenizer, chat template) built and matched against their oracles 2026-12-20, cleanup pass done; P2 (Metal host layer) in progress: kernels imported and built into a metallib, host layer and GPU round trips (row copy, Q8_0 repack + matvec on an M6 tensor) done 2026-12-20; clean-code pass next.
+- Status: P0 (bootstrap) done 2026-12-19; P1 (GGUF reader, CPU dequant, tokenizer, chat template) built and matched against their oracles 2026-12-20, cleanup pass done; P2 (Metal host layer: kernels built into a metallib, host layer, GPU round trips incl. a Q8_0 matvec on an M6 tensor) done 2026-12-20; P3 next.
 
 ## Where to look
 

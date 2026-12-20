@@ -1,5 +1,8 @@
 //! Round trips through the GPU with production kernels of the built metallib.
 
+// GPU tests need an Apple-silicon Mac; elsewhere they are not built.
+#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+
 use splash_metal::{
     Buffer, CommandGraph, Device, Dispatch, Grid, MetalError, PipelineKey, Size3, Storage,
     SubmitOptions,
