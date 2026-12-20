@@ -106,11 +106,12 @@ fn by_type(out: &mut String, file: &GgufFile) -> std::fmt::Result {
     let mut rows: Vec<(TensorType, TypeRow)> = rows.into_iter().collect();
     rows.sort_by_key(|(_, row)| (std::cmp::Reverse(row.bytes), row.first));
 
+    let name_width = column_width(rows.iter().map(|(dtype, _)| dtype.name()));
     writeln!(out, "by type:")?;
     for (dtype, row) in &rows {
         writeln!(
             out,
-            "  {:<8}{:>6} {:>11}",
+            "  {:<name_width$} {:>6} {:>11}",
             dtype.name(),
             row.count,
             format_bytes(row.bytes)
@@ -157,8 +158,11 @@ fn by_pattern(out: &mut String, file: &GgufFile) -> std::fmt::Result {
     let mut rows: Vec<(String, PatternRow)> = rows.into_iter().collect();
     rows.sort_by_key(|(_, row)| row.first);
 
+    let types: Vec<String> = rows.iter().map(|(_, row)| types_of(&row.dtypes)).collect();
+    let pattern_width = column_width(rows.iter().map(|(pattern, _)| pattern.as_str()));
+    let types_width = column_width(types.iter().map(String::as_str));
     writeln!(out, "by name pattern:")?;
-    for (pattern, row) in &rows {
+    for ((pattern, row), types) in rows.iter().zip(&types) {
         let note = if row.other_shapes > 0 {
             format!(" (+{} other shapes)", row.other_shapes)
         } else {
@@ -166,14 +170,19 @@ fn by_pattern(out: &mut String, file: &GgufFile) -> std::fmt::Result {
         };
         writeln!(
             out,
-            "  {:<40}{:>6}  {:<12} {}{note}",
+            "  {:<pattern_width$} {:>6}  {:<types_width$} {}{note}",
             pattern,
             row.count,
-            types_of(&row.dtypes),
+            types,
             shape(&row.dims)
         )?;
     }
     Ok(())
+}
+
+/// Width of a left-aligned text column: its longest cell.
+fn column_width<'a>(cells: impl Iterator<Item = &'a str>) -> usize {
+    cells.map(str::len).max().unwrap_or(0)
 }
 
 /// Joins the distinct types of a pattern group with `/`.

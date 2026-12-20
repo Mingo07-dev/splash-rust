@@ -11,16 +11,11 @@ const KVALUES_IQ4NL: [i8; 16] = [
 ];
 
 /// Dequantises `bytes` of type `dtype` into `out`, one f32 per element.
+///
+/// Returns [`GgufError::DequantOutputLength`] when `out` is not exactly the
+/// length the blocks of `bytes` dequantise to.
 pub fn dequantize(dtype: TensorType, bytes: &[u8], out: &mut [f32]) -> Result<()> {
-    let (block_size, type_size) =
-        block_layout(dtype).ok_or(GgufError::UnsupportedDequant(dtype))?;
-    if !bytes.len().is_multiple_of(type_size) {
-        return Err(GgufError::DequantLength {
-            dtype,
-            len: bytes.len(),
-        });
-    }
-    let expected = bytes.len() / type_size * block_size;
+    let (expected, block_size, type_size) = expected_out_len(dtype, bytes)?;
     if expected != out.len() {
         return Err(GgufError::DequantOutputLength {
             expected,
@@ -31,22 +26,15 @@ pub fn dequantize(dtype: TensorType, bytes: &[u8], out: &mut [f32]) -> Result<()
         .chunks_exact(type_size)
         .zip(out.chunks_exact_mut(block_size))
     {
-        dequant_block(dtype, block, y);
+        dequant_block(dtype, block, y)?;
     }
     Ok(())
 }
 
 /// Same as [`dequantize`], allocating the output.
 pub fn dequantize_to_vec(dtype: TensorType, bytes: &[u8]) -> Result<Vec<f32>> {
-    let (block_size, type_size) =
-        block_layout(dtype).ok_or(GgufError::UnsupportedDequant(dtype))?;
-    if !bytes.len().is_multiple_of(type_size) {
-        return Err(GgufError::DequantLength {
-            dtype,
-            len: bytes.len(),
-        });
-    }
-    let mut out = vec![0.0; bytes.len() / type_size * block_size];
+    let out_len = expected_out_len(dtype, bytes)?.0;
+    let mut out = vec![0.0; out_len];
     dequantize(dtype, bytes, &mut out)?;
     Ok(out)
 }
@@ -79,6 +67,23 @@ pub fn bf16_to_f32(bits: u16) -> f32 {
     f32::from_bits(u32::from(bits) << 16)
 }
 
+/// Layout of `bytes` of type `dtype` as `(out_len, block_size, type_size)`.
+///
+/// `out_len` is the number of f32 elements the blocks dequantise to.
+/// Returns [`GgufError::UnsupportedDequant`] when `dtype` has no CPU layout and
+/// [`GgufError::DequantLength`] when `bytes` does not hold whole blocks.
+fn expected_out_len(dtype: TensorType, bytes: &[u8]) -> Result<(usize, usize, usize)> {
+    let (block_size, type_size) =
+        block_layout(dtype).ok_or(GgufError::UnsupportedDequant(dtype))?;
+    if !bytes.len().is_multiple_of(type_size) {
+        return Err(GgufError::DequantLength {
+            dtype,
+            len: bytes.len(),
+        });
+    }
+    Ok((bytes.len() / type_size * block_size, block_size, type_size))
+}
+
 /// `(block_size, type_size)` for the types with a CPU dequantisation.
 fn block_layout(dtype: TensorType) -> Option<(usize, usize)> {
     match dtype {
@@ -95,7 +100,9 @@ fn block_layout(dtype: TensorType) -> Option<(usize, usize)> {
 }
 
 /// Decodes one block of `dtype`; the caller checked the layout first.
-fn dequant_block(dtype: TensorType, block: &[u8], y: &mut [f32]) {
+///
+/// Returns [`GgufError::UnsupportedDequant`] for a type without a CPU layout.
+fn dequant_block(dtype: TensorType, block: &[u8], y: &mut [f32]) -> Result<()> {
     match dtype {
         TensorType::F32 => dequant_f32_block(block, y),
         TensorType::F16 => dequant_f16_block(block, y),
@@ -105,8 +112,9 @@ fn dequant_block(dtype: TensorType, block: &[u8], y: &mut [f32]) {
         TensorType::Q4_K => dequant_q4_k_block(block, y),
         TensorType::Q5_K => dequant_q5_k_block(block, y),
         TensorType::Q6_K => dequant_q6_k_block(block, y),
-        _ => unreachable!("caller checked the block layout"),
+        _ => return Err(GgufError::UnsupportedDequant(dtype)),
     }
+    Ok(())
 }
 
 fn dequant_f32_block(block: &[u8], y: &mut [f32]) {

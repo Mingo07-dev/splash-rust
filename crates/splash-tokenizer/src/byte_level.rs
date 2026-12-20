@@ -1,16 +1,18 @@
 //! GPT-2's byte-to-unicode mapping used by the byte-level BPE pipeline.
 
-use std::collections::HashMap;
-
 /// Number of byte values covered by the tables.
 pub(crate) const ALPHABET: usize = 256;
+
+/// Length of the reverse table: every mapped byte-level char code is
+/// <= 0x0143, so a flat array of this size covers all of them.
+const REVERSE_LEN: usize = 0x0144;
 
 /// Byte level tables: `forward` maps a byte to its byte-level char,
 /// `reverse` maps a byte-level char back to its byte.
 #[derive(Debug)]
 pub(crate) struct ByteLevel {
     forward: [char; ALPHABET],
-    reverse: HashMap<char, u8>,
+    reverse: [Option<u8>; REVERSE_LEN],
 }
 
 /// Whether `byte` maps to the char with the same code point.
@@ -23,7 +25,7 @@ impl ByteLevel {
     /// remaining bytes map to the chars 256, 257, 258, ... in order.
     pub(crate) fn build() -> Self {
         let mut forward = ['\0'; ALPHABET];
-        let mut reverse = HashMap::with_capacity(ALPHABET);
+        let mut reverse = [None; REVERSE_LEN];
         let mut next: u32 = 0x0100;
         for (byte, slot) in forward.iter_mut().enumerate() {
             let candidate = if is_identity(byte as u32) {
@@ -35,7 +37,7 @@ impl ByteLevel {
             };
             if let Some(c) = candidate {
                 *slot = c;
-                reverse.insert(c, byte as u8);
+                reverse[c as usize] = Some(byte as u8);
             }
         }
         Self { forward, reverse }
@@ -48,7 +50,7 @@ impl ByteLevel {
 
     /// Maps the UTF-8 bytes of `text` to byte-level chars.
     pub(crate) fn encode(&self, text: &str) -> String {
-        let mut out = String::with_capacity(text.len());
+        let mut out = String::with_capacity(text.len() * 2);
         for byte in text.bytes() {
             out.push(self.forward[usize::from(byte)]);
         }
@@ -61,8 +63,8 @@ impl ByteLevel {
     pub(crate) fn try_decode_into(&self, token: &str, out: &mut Vec<u8>) -> bool {
         let start = out.len();
         for c in token.chars() {
-            match self.reverse.get(&c) {
-                Some(&byte) => out.push(byte),
+            match self.reverse.get(c as usize).copied().flatten() {
+                Some(byte) => out.push(byte),
                 None => {
                     out.truncate(start);
                     return false;
@@ -87,8 +89,8 @@ mod tests {
         for byte in 0u16..u16::try_from(ALPHABET).expect("ALPHABET fits in u16") {
             let c = bytes.char_of(usize::from(byte));
             assert_eq!(
-                bytes.reverse.get(&c),
-                Some(&u8::try_from(byte).expect("byte fits"))
+                bytes.reverse.get(c as usize).copied().flatten(),
+                Some(u8::try_from(byte).expect("byte fits"))
             );
         }
     }

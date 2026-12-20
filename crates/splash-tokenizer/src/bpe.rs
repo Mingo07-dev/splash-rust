@@ -57,28 +57,27 @@ impl Bpe {
 
     /// Applies merges until no adjacent pair can merge: the pair with the
     /// lowest rank wins, leftmost on equal rank.
-    pub(crate) fn merge(&self, symbols: &[u32]) -> Vec<u32> {
-        let mut cache = symbols.to_vec();
+    pub(crate) fn merge(&self, mut symbols: Vec<u32>) -> Vec<u32> {
         loop {
-            if cache.len() < 2 {
+            if symbols.len() < 2 {
                 break;
             }
-            let mut best: Option<(usize, u32)> = None;
-            for i in 0..cache.len() - 1 {
-                let Some(&(rank, _)) = self.table.get(&(cache[i], cache[i + 1])) else {
+            let mut best: Option<(usize, u32, u32)> = None;
+            for i in 0..symbols.len() - 1 {
+                let Some(&(rank, merged_id)) = self.table.get(&(symbols[i], symbols[i + 1])) else {
                     continue;
                 };
-                if best.is_none_or(|(_, best_rank)| rank < best_rank) {
-                    best = Some((i, rank));
+                if best.is_none_or(|(_, best_rank, _)| rank < best_rank) {
+                    best = Some((i, rank, merged_id));
                 }
             }
-            let Some((i, _)) = best else {
+            let Some((i, _, merged_id)) = best else {
                 break;
             };
-            cache[i] = self.table[&(cache[i], cache[i + 1])].1;
-            cache.remove(i + 1);
+            symbols[i] = merged_id;
+            symbols.remove(i + 1);
         }
-        cache
+        symbols
     }
 }
 
@@ -98,12 +97,12 @@ mod tests {
     #[test]
     fn lowest_rank_wins_over_leftmost() {
         let bpe = table(&[(104, 101, 1, 256), (101, 108, 0, 300)]);
-        assert_eq!(bpe.merge(&[104, 101, 108]), vec![104, 300]);
+        assert_eq!(bpe.merge(vec![104, 101, 108]), vec![104, 300]);
     }
 
     #[test]
     fn chains_merges_until_no_pair_remains() {
         let bpe = table(&[(104, 101, 0, 256), (108, 108, 1, 257), (256, 257, 2, 258)]);
-        assert_eq!(bpe.merge(&[104, 101, 108, 108]), vec![258]);
+        assert_eq!(bpe.merge(vec![104, 101, 108, 108]), vec![258]);
     }
 }

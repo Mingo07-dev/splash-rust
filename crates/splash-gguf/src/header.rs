@@ -241,17 +241,25 @@ pub fn parse_header(buf: &[u8]) -> Result<Header> {
     })
 }
 
+/// Reads a raw 32-bit value type id and maps it to its [`ValueType`].
+///
+/// Returns [`GgufError::InvalidValueType`], with the offset of the id, when the
+/// id is unknown.
+fn read_value_type(reader: &mut Reader<'_>) -> Result<ValueType> {
+    let offset = reader.pos();
+    let raw_type = reader.u32()?;
+    ValueType::from_u32(raw_type).ok_or(GgufError::InvalidValueType {
+        offset,
+        value_type: raw_type,
+    })
+}
+
 /// Reads `kv_count` key/value pairs.
 fn parse_metadata(reader: &mut Reader<'_>, kv_count: u64) -> Result<Metadata> {
     let mut metadata = Metadata::default();
     for _ in 0..kv_count {
         let key = reader.string()?;
-        let value_type_offset = reader.pos();
-        let raw_type = reader.u32()?;
-        let value_type = ValueType::from_u32(raw_type).ok_or(GgufError::InvalidValueType {
-            offset: value_type_offset,
-            value_type: raw_type,
-        })?;
+        let value_type = read_value_type(reader)?;
         let value = parse_value(reader, value_type, 0)?;
         metadata.push(key, value)?;
     }
@@ -298,12 +306,7 @@ fn parse_array(reader: &mut Reader<'_>, depth: usize) -> Result<Value> {
             offset: reader.pos(),
         });
     }
-    let elem_type_offset = reader.pos();
-    let raw_type = reader.u32()?;
-    let elem_type = ValueType::from_u32(raw_type).ok_or(GgufError::InvalidValueType {
-        offset: elem_type_offset,
-        value_type: raw_type,
-    })?;
+    let elem_type = read_value_type(reader)?;
     let count = reader.u64()?;
     // Every element needs at least one byte (a string at least eight), so a
     // count larger than the remaining bytes cannot be satisfied: report it
@@ -329,7 +332,7 @@ fn alignment_of(metadata: &Metadata) -> Result<u64> {
     };
     let alignment = value.as_u64().ok_or(GgufError::WrongType {
         key: ALIGNMENT_KEY.to_owned(),
-        expected: "u32",
+        expected: "integer",
     })?;
     if alignment == 0 || !alignment.is_power_of_two() {
         return Err(GgufError::BadAlignment(alignment));
@@ -646,7 +649,7 @@ mod tests {
             parse_header(&buf),
             Err(GgufError::WrongType {
                 key: ALIGNMENT_KEY.to_owned(),
-                expected: "u32",
+                expected: "integer",
             })
         );
     }

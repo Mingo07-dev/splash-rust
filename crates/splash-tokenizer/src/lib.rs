@@ -73,76 +73,12 @@ impl Tokenizer {
         pad_id: Option<u32>,
         bos_id: Option<u32>,
     ) -> Result<Tokenizer, TokenizerError> {
-        if tokens.is_empty() {
-            return Err(TokenizerError::InvalidVocab(
-                "the vocabulary is empty".to_owned(),
-            ));
-        }
-        if token_types.len() != tokens.len() {
-            return Err(TokenizerError::InvalidVocab(format!(
-                "{} tokens but {} token types",
-                tokens.len(),
-                token_types.len()
-            )));
-        }
+        let ids = build_ids(&tokens, &token_types)?;
         let bytes = ByteLevel::build();
-        let mut ids: HashMap<String, u32> = HashMap::with_capacity(tokens.len());
-        for (index, token) in tokens.iter().enumerate() {
-            if token.is_empty() {
-                return Err(TokenizerError::InvalidVocab(format!(
-                    "token {index} is empty"
-                )));
-            }
-            let id = to_id(index)?;
-            if ids.insert(token.clone(), id).is_some() {
-                return Err(TokenizerError::InvalidVocab(format!(
-                    "duplicate token {token:?}"
-                )));
-            }
-        }
-        for (index, kind) in token_types.iter().enumerate() {
-            if !matches!(
-                *kind,
-                TOKEN_TYPE_NORMAL
-                    | TOKEN_TYPE_CONTROL
-                    | TOKEN_TYPE_USER_DEFINED
-                    | TOKEN_TYPE_UNUSED
-            ) {
-                return Err(TokenizerError::InvalidVocab(format!(
-                    "token {index} has type {kind}"
-                )));
-            }
-        }
-        let mut byte_ids = [0u32; byte_level::ALPHABET];
-        for (byte, slot) in byte_ids.iter_mut().enumerate() {
-            let token = bytes.char_of(byte).to_string();
-            let Some(&id) = ids.get(token.as_str()) else {
-                return Err(TokenizerError::InvalidVocab(format!(
-                    "byte char {byte} is not a token"
-                )));
-            };
-            *slot = id;
-        }
+        let byte_ids = build_byte_ids(&bytes, &ids)?;
         let bpe = Bpe::new(merges, &ids)?;
-        check_special(eos_id, KEY_EOS_TOKEN_ID, &token_types)?;
-        if let Some(id) = pad_id {
-            check_special(id, KEY_PAD_TOKEN_ID, &token_types)?;
-        }
-        if let Some(id) = bos_id {
-            check_special(id, KEY_BOS_TOKEN_ID, &token_types)?;
-        }
-        let mut added_patterns: Vec<&str> = Vec::new();
-        let mut added_ids: Vec<u32> = Vec::new();
-        for (index, (token, kind)) in tokens.iter().zip(token_types.iter()).enumerate() {
-            if matches!(*kind, TOKEN_TYPE_CONTROL | TOKEN_TYPE_USER_DEFINED) {
-                added_patterns.push(token);
-                added_ids.push(to_id(index)?);
-            }
-        }
-        let added = AhoCorasickBuilder::new()
-            .match_kind(MatchKind::LeftmostLongest)
-            .build(&added_patterns)
-            .map_err(|error| TokenizerError::InvalidVocab(error.to_string()))?;
+        check_special_ids(eos_id, pad_id, bos_id, &token_types)?;
+        let (added, added_ids) = build_added(&tokens, &token_types)?;
         let regex =
             Regex::new(QWEN4_PATTERN).map_err(|error| TokenizerError::Regex(error.to_string()))?;
         Ok(Self {
@@ -163,26 +99,8 @@ impl Tokenizer {
 
     /// Builds a tokenizer from GGUF metadata.
     pub fn from_metadata(md: &Metadata) -> Result<Tokenizer, TokenizerError> {
-        match md.get(KEY_MODEL).and_then(Value::as_str) {
-            Some("gpt2") => {}
-            Some(other) => {
-                return Err(TokenizerError::Unsupported {
-                    key: KEY_MODEL,
-                    value: other.to_owned(),
-                });
-            }
-            None => return Err(TokenizerError::MissingKey(KEY_MODEL)),
-        }
-        match md.get(KEY_PRE).and_then(Value::as_str) {
-            Some("qwen4") => {}
-            Some(other) => {
-                return Err(TokenizerError::Unsupported {
-                    key: KEY_PRE,
-                    value: other.to_owned(),
-                });
-            }
-            None => return Err(TokenizerError::MissingKey(KEY_PRE)),
-        }
+        require_str(KEY_MODEL, md, "gpt2")?;
+        require_str(KEY_PRE, md, "qwen4")?;
         let tokens = string_array(KEY_TOKENS, md)?;
         let token_types = token_type_array(KEY_TOKEN_TYPE, md)?;
         let merges = str_array(KEY_MERGES, md)?;
@@ -292,8 +210,121 @@ impl Tokenizer {
             .bytes()
             .map(|b| self.byte_ids[usize::from(b)])
             .collect();
-        out.extend(self.bpe.merge(&symbols));
+        out.extend(self.bpe.merge(symbols));
     }
+}
+
+/// Validates the vocabulary and token types and builds the token -> id map.
+///
+/// Returns [`TokenizerError::InvalidVocab`] for an empty vocabulary, a
+/// token-type count mismatch, an empty or duplicate token, or an unknown
+/// token type.
+fn build_ids(
+    tokens: &[String],
+    token_types: &[i32],
+) -> Result<HashMap<String, u32>, TokenizerError> {
+    if tokens.is_empty() {
+        return Err(TokenizerError::InvalidVocab(
+            "the vocabulary is empty".to_owned(),
+        ));
+    }
+    if token_types.len() != tokens.len() {
+        return Err(TokenizerError::InvalidVocab(format!(
+            "{} tokens but {} token types",
+            tokens.len(),
+            token_types.len()
+        )));
+    }
+    let mut ids: HashMap<String, u32> = HashMap::with_capacity(tokens.len());
+    for (index, token) in tokens.iter().enumerate() {
+        if token.is_empty() {
+            return Err(TokenizerError::InvalidVocab(format!(
+                "token {index} is empty"
+            )));
+        }
+        let id = to_id(index)?;
+        if ids.insert(token.clone(), id).is_some() {
+            return Err(TokenizerError::InvalidVocab(format!(
+                "duplicate token {token:?}"
+            )));
+        }
+    }
+    for (index, kind) in token_types.iter().enumerate() {
+        if !matches!(
+            *kind,
+            TOKEN_TYPE_NORMAL | TOKEN_TYPE_CONTROL | TOKEN_TYPE_USER_DEFINED | TOKEN_TYPE_UNUSED
+        ) {
+            return Err(TokenizerError::InvalidVocab(format!(
+                "token {index} has type {kind}"
+            )));
+        }
+    }
+    Ok(ids)
+}
+
+/// Builds the byte-level char to token id table.
+///
+/// Returns [`TokenizerError::InvalidVocab`] when a byte char is not a token.
+fn build_byte_ids(
+    bytes: &ByteLevel,
+    ids: &HashMap<String, u32>,
+) -> Result<[u32; byte_level::ALPHABET], TokenizerError> {
+    let mut byte_ids = [0u32; byte_level::ALPHABET];
+    for (byte, slot) in byte_ids.iter_mut().enumerate() {
+        let token = bytes.char_of(byte).to_string();
+        let Some(&id) = ids.get(token.as_str()) else {
+            return Err(TokenizerError::InvalidVocab(format!(
+                "byte char {byte} is not a token"
+            )));
+        };
+        *slot = id;
+    }
+    Ok(byte_ids)
+}
+
+/// Checks that `eos_id`, and the optional `pad_id` and `bos_id`, name control
+/// tokens.
+///
+/// Returns [`TokenizerError::InvalidSpecial`] for an id that is not a control
+/// token.
+fn check_special_ids(
+    eos_id: u32,
+    pad_id: Option<u32>,
+    bos_id: Option<u32>,
+    token_types: &[i32],
+) -> Result<(), TokenizerError> {
+    check_special(eos_id, KEY_EOS_TOKEN_ID, token_types)?;
+    if let Some(id) = pad_id {
+        check_special(id, KEY_PAD_TOKEN_ID, token_types)?;
+    }
+    if let Some(id) = bos_id {
+        check_special(id, KEY_BOS_TOKEN_ID, token_types)?;
+    }
+    Ok(())
+}
+
+/// Collects control and user-defined tokens as added-token patterns and builds
+/// the Aho-Corasick matcher over them.
+///
+/// Returns the matcher and the patterns' ids in pattern order. On a build
+/// failure returns [`TokenizerError::InvalidVocab`].
+fn build_added(
+    tokens: &[String],
+    token_types: &[i32],
+) -> Result<(AhoCorasick, Vec<u32>), TokenizerError> {
+    let mut added_patterns: Vec<&str> = Vec::new();
+    let mut added_ids: Vec<u32> = Vec::new();
+    for (index, (token, kind)) in tokens.iter().zip(token_types.iter()).enumerate() {
+        if matches!(*kind, TOKEN_TYPE_CONTROL | TOKEN_TYPE_USER_DEFINED) {
+            added_patterns.push(token);
+            added_ids.push(to_id(index)?);
+        }
+    }
+    let added = AhoCorasickBuilder::new()
+        .match_kind(MatchKind::LeftmostLongest)
+        .build(&added_patterns)
+        .map_err(|error| TokenizerError::InvalidVocab(error.to_string()))?;
+    Ok((added, added_ids))
 }
 
 /// Converts a vocabulary index into a token id.
@@ -314,22 +345,24 @@ fn check_special(id: u32, key: &'static str, token_types: &[i32]) -> Result<(), 
     }
 }
 
+/// Checks that `key` holds the string `expected`.
+///
+/// Returns [`TokenizerError::MissingKey`] when the key is absent and
+/// [`TokenizerError::Unsupported`] when it holds a different value.
+fn require_str(key: &'static str, md: &Metadata, expected: &str) -> Result<(), TokenizerError> {
+    match md.get(key).and_then(Value::as_str) {
+        Some(value) if value == expected => Ok(()),
+        Some(other) => Err(TokenizerError::Unsupported {
+            key,
+            value: other.to_owned(),
+        }),
+        None => Err(TokenizerError::MissingKey(key)),
+    }
+}
+
 /// Reads `key` as an array of owned strings.
 fn string_array(key: &'static str, md: &Metadata) -> Result<Vec<String>, TokenizerError> {
-    let Some(value) = md.get(key) else {
-        return Err(TokenizerError::MissingKey(key));
-    };
-    let Some(items) = value.as_array() else {
-        return Err(TokenizerError::WrongType(key));
-    };
-    let mut out = Vec::with_capacity(items.len());
-    for item in items {
-        match item.as_str() {
-            Some(text) => out.push(text.to_owned()),
-            None => return Err(TokenizerError::WrongType(key)),
-        }
-    }
-    Ok(out)
+    Ok(str_array(key, md)?.into_iter().map(str::to_owned).collect())
 }
 
 /// Reads `key` as an array of strings borrowed from `md`.
