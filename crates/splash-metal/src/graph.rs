@@ -1,0 +1,150 @@
+//! An ordered list of compute dispatches for one GPU command.
+
+use crate::buffer::{Buffer, Plain};
+
+/// A kernel specialisation: function name and the values of its `uint` function
+/// constants at indices 0 up (a pipeline per name and values).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct PipelineKey {
+    pub name: String,
+    pub constants: Vec<u32>,
+}
+
+impl PipelineKey {
+    /// A function without function constants.
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            constants: Vec::new(),
+        }
+    }
+
+    /// A function specialised by `constants` at indices 0 up.
+    pub fn with_constants(name: impl Into<String>, constants: Vec<u32>) -> Self {
+        Self {
+            name: name.into(),
+            constants,
+        }
+    }
+}
+
+/// Width, height and depth of a grid or threadgroup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Size3 {
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
+}
+
+impl Size3 {
+    pub const fn new(x: u32, y: u32, z: u32) -> Self {
+        Self { x, y, z }
+    }
+
+    /// `x` by 1 by 1.
+    pub const fn linear(x: u32) -> Self {
+        Self { x, y: 1, z: 1 }
+    }
+}
+
+/// How many threadgroups a dispatch runs.
+#[derive(Clone, Debug)]
+pub enum Grid {
+    /// A grid fixed at encode time.
+    Threadgroups(Size3),
+    /// Three `u32` threadgroup counts the GPU reads from `buffer` at `offset` bytes as
+    /// the dispatch starts (MTLDispatchThreadgroupsIndirectArguments), so an earlier
+    /// dispatch of the same command may write them. `offset` is a multiple of 4.
+    Indirect { buffer: Buffer, offset: usize },
+}
+
+/// One compute dispatch: buffers bind at indices `0..n`, the optional parameter
+/// struct at index `n`.
+#[derive(Clone, Debug)]
+pub struct Dispatch {
+    pub pipeline: PipelineKey,
+    pub buffers: Vec<Buffer>,
+    pub params: Option<Vec<u8>>,
+    pub grid: Grid,
+    pub threads_per_group: Size3,
+}
+
+impl Dispatch {
+    /// The parameter struct as bytes; `T` must be `#[repr(C)]` with the kernel's layout.
+    pub fn params_bytes<T: Copy>(params: &T) -> Vec<u8> {
+        let size = std::mem::size_of::<T>();
+        // SAFETY: `params` is a valid `T` of `size` bytes; callers pass `repr(C)` structs
+        // without padding (the ABI headers static_assert their sizes).
+        unsafe { std::slice::from_raw_parts((params as *const T).cast::<u8>(), size) }.to_vec()
+    }
+}
+
+/// The dispatches of one command, run in order: each sees the writes of those before it.
+#[derive(Clone, Debug, Default)]
+pub struct CommandGraph {
+    dispatches: Vec<Dispatch>,
+}
+
+impl CommandGraph {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn push(&mut self, dispatch: Dispatch) -> &mut Self {
+        self.dispatches.push(dispatch);
+        self
+    }
+
+    pub fn dispatches(&self) -> &[Dispatch] {
+        &self.dispatches
+    }
+
+    pub fn len(&self) -> usize {
+        self.dispatches.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.dispatches.is_empty()
+    }
+}
+
+/// Parameter bytes of a slice of plain values (e.g. a `u32` array argument).
+pub fn values_bytes<T: Plain>(values: &[T]) -> Vec<u8> {
+    let size = std::mem::size_of_val(values);
+    // SAFETY: `T: Plain` has no padding; the slice is valid for `size` bytes.
+    unsafe { std::slice::from_raw_parts(values.as_ptr().cast::<u8>(), size) }.to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Params {
+        a: u32,
+        b: u32,
+    }
+
+    #[test]
+    fn params_bytes_are_little_endian_fields_in_order() {
+        let bytes = Dispatch::params_bytes(&Params {
+            a: 1,
+            b: 0x0102_0304,
+        });
+        assert_eq!(bytes, [1, 0, 0, 0, 4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn values_bytes_concatenates_elements() {
+        assert_eq!(values_bytes(&[1u16, 2]), [1, 0, 2, 0]);
+    }
+
+    #[test]
+    fn pipeline_keys_differ_by_constants() {
+        assert_ne!(
+            PipelineKey::new("k"),
+            PipelineKey::with_constants("k", vec![1])
+        );
+    }
+}

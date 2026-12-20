@@ -1,14 +1,18 @@
-//! Future role: Metal host layer (device, pipelines, buffers, dispatch) built on `objc2-metal`.
+//! Metal host layer: device, kernel library and pipelines, buffers, and command graphs
+//! submitted in bounded command buffers, built on `objc2-metal`.
+//!
+//! Follows the shape of paperniuk/splash 1.8.2-m1's `runtime/metal/MetalBackend` (default
+//! serial compute encoder, hazard-tracked buffers, buffers bound at `0..n` and the
+//! parameter struct at `n`, pipelines specialised by `uint` function constants).
 
-/// Name of this crate.
-pub const CRATE_NAME: &str = "splash-metal";
+mod buffer;
+mod device;
+mod error;
+mod graph;
+mod submit;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn crate_name_matches_package() {
-        assert_eq!(CRATE_NAME, env!("CARGO_PKG_NAME"));
-    }
-}
+pub use buffer::{Buffer, Plain, Storage};
+pub use device::{BUILT_METALLIB, Capabilities, Device, SharedDevice};
+pub use error::{MetalError, Result};
+pub use graph::{CommandGraph, Dispatch, Grid, PipelineKey, Size3, values_bytes};
+pub use submit::{CommandReport, SubmitOptions};

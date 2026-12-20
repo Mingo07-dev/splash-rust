@@ -1,0 +1,270 @@
+//! Encoding a command graph into Metal command buffers, submitting it and waiting.
+
+use std::ptr::NonNull;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
+
+use block2::RcBlock;
+use objc2::rc::{Retained, autoreleasepool};
+use objc2::runtime::ProtocolObject;
+use objc2_metal::{
+    MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
+    MTLComputeCommandEncoder, MTLComputePipelineState, MTLSize,
+};
+
+use crate::device::{Device, Pipeline};
+use crate::error::{MetalError, Result};
+use crate::graph::{CommandGraph, Dispatch, Grid, Size3};
+
+/// Metal's limit of buffer bind points per stage.
+const MAX_BIND_INDEX: usize = 31;
+/// Bytes of an indirect threadgroup grid (three u32).
+const INDIRECT_GRID_BYTES: usize = 12;
+
+/// How a command is split and supervised.
+#[derive(Clone, Copy, Debug)]
+pub struct SubmitOptions {
+    /// Dispatches per Metal command buffer. Each part is committed as soon as it is
+    /// encoded, so the GPU starts while the rest is encoded, and no single command
+    /// buffer outgrows what a bounded part of the model's work needs.
+    pub dispatches_per_buffer: usize,
+    /// A command that has not completed this long after its last commit fails
+    /// (splash-m1's `supervision::kCommandTimeout`).
+    pub timeout: Duration,
+}
+
+impl Default for SubmitOptions {
+    fn default() -> Self {
+        Self {
+            dispatches_per_buffer: 256,
+            timeout: Duration::from_secs(120),
+        }
+    }
+}
+
+/// What a completed command took.
+#[derive(Clone, Copy, Debug)]
+pub struct CommandReport {
+    pub command_buffers: usize,
+    /// Sum over its command buffers of GPU end minus GPU start.
+    pub gpu_time: Duration,
+    /// The longest single command buffer on the GPU.
+    pub longest_buffer: Duration,
+    /// From the first commit to completion, on the host clock.
+    pub wall_time: Duration,
+}
+
+type CommandBuffer = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
+
+impl Device {
+    /// Runs `graph` with the default options and waits for it.
+    pub fn run(&self, graph: &CommandGraph) -> Result<CommandReport> {
+        self.submit(graph, SubmitOptions::default())
+    }
+
+    /// Encodes `graph`, commits it in parts of `options.dispatches_per_buffer`
+    /// dispatches and waits for the last part; fails if any part failed or the
+    /// command timed out. Buffers stay alive until the GPU is done with them.
+    pub fn submit(&self, graph: &CommandGraph, options: SubmitOptions) -> Result<CommandReport> {
+        let pipelines = self.prepare(graph)?;
+        if graph.is_empty() {
+            return Ok(CommandReport {
+                command_buffers: 0,
+                gpu_time: Duration::ZERO,
+                longest_buffer: Duration::ZERO,
+                wall_time: Duration::ZERO,
+            });
+        }
+        let per_buffer = options.dispatches_per_buffer.max(1);
+        let started = Instant::now();
+        let completion = Completion::new();
+        let parts = graph.len().div_ceil(per_buffer);
+        let buffers = autoreleasepool(|_| -> Result<Vec<CommandBuffer>> {
+            let mut committed = Vec::with_capacity(parts);
+            for (part, chunk) in graph.dispatches().chunks(per_buffer).enumerate() {
+                let first = part * per_buffer;
+                let notify = (part + 1 == parts).then_some(&completion);
+                let pipelines = &pipelines[first..first + chunk.len()];
+                committed.push(self.encode(chunk, pipelines, notify)?);
+            }
+            Ok(committed)
+        })?;
+        completion.wait(options.timeout)?;
+        report(&buffers, started.elapsed())
+    }
+
+    /// Checks every dispatch and resolves its pipeline before anything is encoded.
+    fn prepare(&self, graph: &CommandGraph) -> Result<Vec<Pipeline>> {
+        graph
+            .dispatches()
+            .iter()
+            .enumerate()
+            .map(|(index, dispatch)| {
+                let pipeline = self.pipeline(&dispatch.pipeline)?;
+                check_dispatch(dispatch, &pipeline).map_err(|message| {
+                    MetalError::InvalidDispatch {
+                        index,
+                        name: dispatch.pipeline.name.clone(),
+                        message,
+                    }
+                })?;
+                Ok(pipeline)
+            })
+            .collect()
+    }
+
+    /// Encodes `dispatches` into one command buffer and commits it; `completion`, if
+    /// given, is signalled when it completes.
+    fn encode(
+        &self,
+        dispatches: &[Dispatch],
+        pipelines: &[Pipeline],
+        completion: Option<&Completion>,
+    ) -> Result<CommandBuffer> {
+        let command = self.queue.commandBuffer().ok_or(MetalError::Encoding)?;
+        let encoder = command
+            .computeCommandEncoder()
+            .ok_or(MetalError::Encoding)?;
+        for (dispatch, pipeline) in dispatches.iter().zip(pipelines) {
+            encode_dispatch(&encoder, dispatch, pipeline);
+        }
+        encoder.endEncoding();
+        if let Some(completion) = completion {
+            completion.attach(&command);
+        }
+        command.commit();
+        Ok(command)
+    }
+}
+
+fn check_dispatch(
+    dispatch: &Dispatch,
+    pipeline: &ProtocolObject<dyn MTLComputePipelineState>,
+) -> std::result::Result<(), String> {
+    let slots = dispatch.buffers.len() + usize::from(dispatch.params.is_some());
+    if slots > MAX_BIND_INDEX {
+        return Err(format!("{slots} bind slots, at most {MAX_BIND_INDEX}"));
+    }
+    let threads = &dispatch.threads_per_group;
+    let total = threads.x as usize * threads.y as usize * threads.z as usize;
+    let limit = pipeline.maxTotalThreadsPerThreadgroup();
+    if total == 0 || total > limit {
+        return Err(format!(
+            "{total} threads per threadgroup, pipeline allows 1..={limit}"
+        ));
+    }
+    if let Grid::Indirect { buffer, offset } = &dispatch.grid
+        && (!offset.is_multiple_of(4) || offset + INDIRECT_GRID_BYTES > buffer.len())
+    {
+        return Err(format!(
+            "indirect grid at {offset} needs 12 aligned bytes in a {}-byte view",
+            buffer.len()
+        ));
+    }
+    Ok(())
+}
+
+fn encode_dispatch(
+    encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    dispatch: &Dispatch,
+    pipeline: &Pipeline,
+) {
+    encoder.setComputePipelineState(pipeline);
+    for (index, buffer) in dispatch.buffers.iter().enumerate() {
+        // SAFETY: the view lies within its allocation, which the command buffer retains
+        // (retained references) until it completes; index < 31 (checked).
+        unsafe { encoder.setBuffer_offset_atIndex(Some(buffer.raw()), buffer.offset(), index) };
+    }
+    if let Some(params) = &dispatch.params {
+        let bytes = NonNull::new(params.as_ptr().cast_mut())
+            .unwrap_or(NonNull::dangling())
+            .cast();
+        // SAFETY: Metal copies the bytes during the call; index < 31 (checked).
+        unsafe { encoder.setBytes_length_atIndex(bytes, params.len(), dispatch.buffers.len()) };
+    }
+    let threads = mtl_size(dispatch.threads_per_group);
+    match &dispatch.grid {
+        Grid::Threadgroups(groups) => {
+            encoder.dispatchThreadgroups_threadsPerThreadgroup(mtl_size(*groups), threads);
+        }
+        Grid::Indirect { buffer, offset } => {
+            // SAFETY: 12 aligned bytes at `offset` lie within the view (checked).
+            unsafe {
+                encoder.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(
+                    buffer.raw(),
+                    buffer.offset() + offset,
+                    threads,
+                );
+            }
+        }
+    }
+}
+
+fn mtl_size(size: Size3) -> MTLSize {
+    MTLSize {
+        width: size.x as usize,
+        height: size.y as usize,
+        depth: size.z as usize,
+    }
+}
+
+/// A flag the GPU raises when a command buffer completes.
+struct Completion(Arc<(Mutex<bool>, Condvar)>);
+
+impl Completion {
+    fn new() -> Self {
+        Self(Arc::new((Mutex::new(false), Condvar::new())))
+    }
+
+    /// Raises the flag when `command` completes; call before it is committed.
+    fn attach(&self, command: &ProtocolObject<dyn MTLCommandBuffer>) {
+        let signal = Arc::clone(&self.0);
+        let handler = RcBlock::new(move |_: NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            let (finished, condvar) = &*signal;
+            *finished.lock().expect("completion flag poisoned") = true;
+            condvar.notify_all();
+        });
+        // SAFETY: Metal copies the block; it is added before commit as Metal requires.
+        unsafe { command.addCompletedHandler(RcBlock::as_ptr(&handler)) };
+    }
+
+    /// Waits until the flag is raised or `timeout` passes.
+    fn wait(&self, timeout: Duration) -> Result<()> {
+        let (finished, condvar) = &*self.0;
+        let guard = finished.lock().expect("completion flag poisoned");
+        let (_guard, result) = condvar
+            .wait_timeout_while(guard, timeout, |finished| !*finished)
+            .expect("completion flag poisoned");
+        if result.timed_out() {
+            return Err(MetalError::Timeout(timeout));
+        }
+        Ok(())
+    }
+}
+
+fn report(buffers: &[CommandBuffer], wall_time: Duration) -> Result<CommandReport> {
+    let mut gpu_time = Duration::ZERO;
+    let mut longest_buffer = Duration::ZERO;
+    for command in buffers {
+        // Earlier parts ran before the last on the same queue, but their completion
+        // handlers may lag: wait for each (immediate when done).
+        command.waitUntilCompleted();
+        if command.status() != MTLCommandBufferStatus::Completed {
+            let message = command
+                .error()
+                .map(|error| error.localizedDescription().to_string())
+                .unwrap_or_else(|| format!("status {:?}", command.status()));
+            return Err(MetalError::Command(message));
+        }
+        let seconds = (command.GPUEndTime() - command.GPUStartTime()).max(0.0);
+        let elapsed = Duration::from_secs_f64(seconds);
+        gpu_time += elapsed;
+        longest_buffer = longest_buffer.max(elapsed);
+    }
+    Ok(CommandReport {
+        command_buffers: buffers.len(),
+        gpu_time,
+        longest_buffer,
+        wall_time,
+    })
+}
