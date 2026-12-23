@@ -8,8 +8,14 @@ Each stream is one cold window that prefills the prompt and teacher-forces up to
 generated ids in 8-row cycles. The raw logits (about 255 MB per stream) are read from a
 temporary directory and deleted. Outputs are gitignored: they derive from the model.
 
+With ``--long`` it instead reads ``testdata/oracle/long/ids.u32`` (``dump_long.py``) and
+runs one cold window per END in ``--ends``: ids[0 : END+1], the last ``--rows`` rows
+(a multiple of 16) teacher-forced, into ``testdata/oracle/long/teacher/end_<END>.json``.
+
 Usage: .venv-oracle/bin/python -I scripts/oracle/dump_teacher_logits.py [--only NAME]
        [--rows 256] [--top 32]
+       .venv-oracle/bin/python -I scripts/oracle/dump_teacher_logits.py --long
+       [--ends 4096,8192,32768,131072] [--rows 256] [--top 32]
 """
 
 from __future__ import annotations
@@ -42,6 +48,8 @@ FLAGS = [
     "--weights", "original",
 ]
 TIMEOUT_S = 3600
+LONG_DIR = ROOT / "testdata" / "oracle" / "long"
+LONG_TIMEOUT_S = 4 * 3600
 
 
 def _model_root(gguf: Path) -> Path:
@@ -81,6 +89,7 @@ def _run_tool(
     end: int,
     rows: int,
     work: Path,
+    timeout_s: int = TIMEOUT_S,
 ) -> dict[str, str]:
     np.asarray(ids, dtype="<u4").tofile(work / "ids.u32")
     command = [
@@ -94,7 +103,7 @@ def _run_tool(
         *FLAGS,
     ]
     result = subprocess.run(
-        command, capture_output=True, text=True, timeout=TIMEOUT_S, check=False
+        command, capture_output=True, text=True, timeout=timeout_s, check=False
     )
     if result.returncode:
         tail = [line.strip() for line in result.stderr.splitlines() if line.strip()][-3:]
@@ -144,6 +153,85 @@ def _rows(
     return records, vocab, total_nll / len(targets), top1_true / len(targets)
 
 
+def _long_windows(args: argparse.Namespace, root: Path) -> None:
+    ids_all = np.fromfile(LONG_DIR / "ids.u32", dtype="<u4").astype(np.int64).tolist()
+    output = LONG_DIR / "teacher"
+    output.mkdir(parents=True, exist_ok=True)
+    summary: list[dict] = []
+    for end in args.ends:
+        name = f"end_{end}"
+        if args.only and name not in args.only:
+            continue
+        ids = ids_all[: end + 1]
+        try:
+            with tempfile.TemporaryDirectory(prefix="teacher-") as directory:
+                work = Path(directory)
+                stats = _run_tool(args, root, ids, end, args.rows, work, LONG_TIMEOUT_S)
+                records, vocab, nll, top1 = _rows(
+                    work / f"logits-{end}.f32", ids[end - args.rows : end + 1], args.top
+                )
+        except (RuntimeError, subprocess.TimeoutExpired) as error:
+            summary.append({"name": name, "ok": False, "error": str(error)})
+            print(f"{name}: FAILED: {error}")
+            continue
+        first = next((r for r, rec in enumerate(records) if rec["rank"] > 0), None)
+        (output / f"{name}.json").write_text(
+            json.dumps(
+                {
+                    "name": name,
+                    "kind": "long",
+                    "prompt_len": end - args.rows,
+                    "end": end,
+                    "rows": args.rows,
+                    "vocab": vocab,
+                    "flags": FLAGS,
+                    "tool": stats,
+                    "nll": nll,
+                    "top1_true": top1,
+                    "first_nongreedy": first,
+                    "ids": ids,
+                    "rows_data": records,
+                },
+                indent=None,
+                separators=(",", ":"),
+            )
+        )
+        summary.append(
+            {
+                "name": name,
+                "ok": True,
+                "end": end,
+                "rows": args.rows,
+                "nll": nll,
+                "top1_true": top1,
+                "first_nongreedy": first,
+                "prefill_s": stats.get("prefill_s"),
+                "decode_s": stats.get("decode_s"),
+            }
+        )
+        print(
+            f"{name}: rows {args.rows}, nll {nll:.4f} (tool {stats.get('nll')}), "
+            f"top1_true {top1:.4f} (tool {stats.get('top1_true')}), "
+            f"first non-greedy row {first}, "
+            f"prefill {stats.get('prefill_s')} s, decode {stats.get('decode_s')} s"
+        )
+    (output / "summary.json").write_text(
+        json.dumps(
+            {
+                "model_root": root.name,
+                "metallib": args.metallib.name,
+                "flags": FLAGS,
+                "rows": args.rows,
+                "top": args.top,
+                "windows": summary,
+            },
+            indent=1,
+        )
+    )
+    ok = sum(1 for entry in summary if entry["ok"])
+    print(f"{ok} of {len(summary)} windows written -> {output.relative_to(ROOT)}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--tool", type=Path, default=TOOL)
@@ -155,16 +243,30 @@ def main() -> None:
     parser.add_argument("--rows", type=int, default=256)
     parser.add_argument("--top", type=int, default=32)
     parser.add_argument("--only", type=str, action="append")
+    parser.add_argument("--long", action="store_true", help="windows of the long text")
+    parser.add_argument("--ends", type=str, default="4096,8192,32768,131072")
     args = parser.parse_args()
     if args.gguf is None:
         parser.error("--gguf is required, or set SPLASH_RUST_M6_GGUF")
-    if args.rows < 8 or args.rows % 8:
-        parser.error("--rows must be a positive multiple of 8")
+    unit = 16 if args.long else 8
+    if args.rows < unit or args.rows % unit:
+        parser.error(f"--rows must be a positive multiple of {unit}")
     if args.top < 1:
         parser.error("--top must be at least 1")
     for label, path in (("--tool", args.tool), ("--metallib", args.metallib)):
         if not path.exists():
             parser.error(f"{label} does not exist: {path}")
+    if args.long:
+        args.ends = [int(part) for part in args.ends.split(",") if part]
+        if not args.ends or min(args.ends) <= args.rows:
+            parser.error("--ends must be a list of integers greater than --rows")
+        ids_path = LONG_DIR / "ids.u32"
+        if not ids_path.exists():
+            parser.error(f"no ids file, run dump_long.py first: {ids_path}")
+        if ids_path.stat().st_size // 4 < max(args.ends) + 1:
+            parser.error("--ends exceed the ids of the long text")
+        _long_windows(args, args.model_root or _model_root(args.gguf))
+        return
     if not STREAMS.exists():
         parser.error(f"no streams file, run dump_decode.py first: {STREAMS}")
 
