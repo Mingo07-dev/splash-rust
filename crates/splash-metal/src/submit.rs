@@ -15,10 +15,12 @@ use objc2_metal::{
 use crate::buffer::Buffer;
 use crate::device::{Device, Pipeline};
 use crate::error::{MetalError, Result};
-use crate::graph::{CommandGraph, Dispatch, Grid, Size3};
+use crate::graph::{CommandGraph, Dispatch, Grid, Size3, values_bytes};
 
 /// Metal's limit of buffer bind points per stage.
 const MAX_BIND_INDEX: usize = 31;
+/// Addresses in the 4 KiB that Metal copies inline.
+const MAX_ADDRESSES: usize = 4096 / size_of::<u64>();
 /// Bytes of an indirect threadgroup grid (three u32).
 const INDIRECT_GRID_BYTES: usize = 12;
 
@@ -123,7 +125,8 @@ impl Device {
             .computeCommandEncoder()
             .ok_or(MetalError::Encoding)?;
         let usage = MTLResourceUsage::Read | MTLResourceUsage::Write;
-        for buffer in reached {
+        let addressed = dispatches.iter().flat_map(|d| &d.addressed);
+        for buffer in reached.iter().chain(addressed) {
             encoder.useResource_usage(ProtocolObject::from_ref(buffer.raw()), usage);
         }
         for (dispatch, pipeline) in dispatches.iter().zip(pipelines) {
@@ -142,9 +145,15 @@ fn check_dispatch(
     dispatch: &Dispatch,
     pipeline: &ProtocolObject<dyn MTLComputePipelineState>,
 ) -> std::result::Result<(), String> {
-    let slots = dispatch.buffers.len() + usize::from(dispatch.params.is_some());
+    let slots = dispatch.buffers.len()
+        + usize::from(dispatch.params.is_some())
+        + usize::from(!dispatch.addressed.is_empty());
     if slots > MAX_BIND_INDEX {
         return Err(format!("{slots} bind slots, at most {MAX_BIND_INDEX}"));
+    }
+    let addresses = dispatch.addressed.len();
+    if addresses > MAX_ADDRESSES {
+        return Err(format!("{addresses} addresses, at most {MAX_ADDRESSES}"));
     }
     let threads = &dispatch.threads_per_group;
     let total = threads.x as usize * threads.y as usize * threads.z as usize;
@@ -176,12 +185,14 @@ fn encode_dispatch(
         // (retained references) until it completes; index < 31 (checked).
         unsafe { encoder.setBuffer_offset_atIndex(Some(buffer.raw()), buffer.offset(), index) };
     }
+    let mut index = dispatch.buffers.len();
     if let Some(params) = &dispatch.params {
-        let bytes = NonNull::new(params.as_ptr().cast_mut())
-            .unwrap_or(NonNull::dangling())
-            .cast();
-        // SAFETY: Metal copies the bytes during the call; index < 31 (checked).
-        unsafe { encoder.setBytes_length_atIndex(bytes, params.len(), dispatch.buffers.len()) };
+        set_bytes(encoder, params, index);
+        index += 1;
+    }
+    if !dispatch.addressed.is_empty() {
+        let addresses: Vec<u64> = dispatch.addressed.iter().map(Buffer::gpu_address).collect();
+        set_bytes(encoder, &values_bytes(&addresses), index);
     }
     let threads = mtl_size(dispatch.threads_per_group);
     match &dispatch.grid {
@@ -199,6 +210,15 @@ fn encode_dispatch(
             }
         }
     }
+}
+
+/// Binds a copy of `bytes` at `index`, which [`check_dispatch`] keeps under 31.
+fn set_bytes(encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>, bytes: &[u8], index: usize) {
+    let start = NonNull::new(bytes.as_ptr().cast_mut())
+        .unwrap_or(NonNull::dangling())
+        .cast();
+    // SAFETY: Metal copies the bytes during the call; index < 31 (checked).
+    unsafe { encoder.setBytes_length_atIndex(start, bytes.len(), index) };
 }
 
 fn mtl_size(size: Size3) -> MTLSize {

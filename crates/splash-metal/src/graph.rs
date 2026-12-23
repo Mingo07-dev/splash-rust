@@ -59,12 +59,15 @@ pub enum Grid {
 }
 
 /// One compute dispatch: buffers bind at indices `0..n`, the optional parameter
-/// struct at index `n`.
+/// struct at the next index, then the GPU addresses of `addressed`, if any.
 #[derive(Clone, Debug)]
 pub struct Dispatch {
     pub pipeline: PipelineKey,
     pub buffers: Vec<Buffer>,
     pub params: Option<Vec<u8>>,
+    /// Buffers bound as one `constant ulong *` table of their addresses, which the
+    /// kernel reads or writes through.
+    pub addressed: Vec<Buffer>,
     pub grid: Grid,
     pub threads_per_group: Size3,
 }

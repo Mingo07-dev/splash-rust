@@ -343,15 +343,15 @@ impl<'a> WeightLoader<'a> {
                 down: self.planes(&name("down"), count * d.hidden, d.expert_width)?,
             })
         };
-        let gate = |name: &str, rows| {
+        let gate = |name: &str, rows, load| {
             let tensor = format!("{p}{name}.weight");
-            self.float_rows(RowRange::whole(&tensor, rows), d.hidden, FloatAs::Narrowest)
+            self.float_rows(RowRange::whole(&tensor, rows), d.hidden, load)
         };
         Ok(MoeWeights {
-            router: gate("ffn_gate_inp", d.experts)?,
+            router: gate("ffn_gate_inp", d.experts, FloatAs::Narrowest)?,
             experts: mlp("exps", d.experts)?,
             shared: mlp("shexp", 1)?,
-            shared_gate: gate("ffn_gate_inp_shexp", 1)?,
+            shared_gate: gate("ffn_gate_inp_shexp", 1, FloatAs::F32)?,
         })
     }
 
@@ -437,6 +437,7 @@ impl<'a> WeightLoader<'a> {
             pipeline: PipelineKey::new("gguf_repack_apple7_8"),
             buffers: vec![self.device.buffer_with(native)?, image.clone()],
             params: Some(Dispatch::params_bytes(&params)),
+            addressed: Vec::new(),
             grid: Grid::Threadgroups(Size3::linear(
                 (rows * (columns / GROUP)).div_ceil(REPACK_THREADS),
             )),

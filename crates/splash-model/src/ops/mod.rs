@@ -8,6 +8,7 @@ mod gdn;
 mod hyper;
 mod indexer;
 mod linear;
+mod moe;
 mod normalization;
 mod rope;
 mod sampling;
@@ -20,6 +21,7 @@ pub use gdn::{PACKED_STRIDE, gdn_decode};
 pub use hyper::{HyperMix, HyperOps, HyperScratch};
 pub use indexer::{indexer_commit, indexer_pool};
 pub use linear::{Input, LinearOps, LinearScratch, ScratchSize, Target, float_projection};
+pub use moe::{MoePlan, MoeScratch, moe_combine, moe_experts, moe_route};
 pub use normalization::rms_norm;
 pub use rope::{TARGET_PAIRS, target_rope_tables};
 pub use sampling::{ArgmaxScratch, LaneRows, MAX_LANES, argmax};
@@ -47,6 +49,7 @@ fn dispatch<P: Copy>(
         pipeline,
         buffers,
         params: Some(Dispatch::params_bytes(params)),
+        addressed: Vec::new(),
         grid: Grid::Threadgroups(groups),
         threads_per_group: Size3::linear(threads),
     }

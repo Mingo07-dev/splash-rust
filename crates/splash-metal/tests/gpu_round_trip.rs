@@ -30,6 +30,7 @@ fn copy_rows(source: &Buffer, destination: &Buffer, params: RowCopyParams) -> Di
         pipeline: PipelineKey::new("copy_rows_bf16"),
         buffers: vec![source.clone(), destination.clone()],
         params: Some(Dispatch::params_bytes(&params)),
+        addressed: Vec::new(),
         grid: Grid::Threadgroups(Size3::linear(values.div_ceil(THREADS))),
         threads_per_group: Size3::linear(THREADS),
     }
@@ -189,6 +190,16 @@ fn invalid_requests_are_refused_with_typed_errors() {
     let mut graph = CommandGraph::new();
     let mut dispatch = copy_rows(&buffer, &buffer, whole_rows(1, 8));
     dispatch.threads_per_group = Size3::linear(4096);
+    graph.push(dispatch);
+    assert!(matches!(
+        device.run(&graph),
+        Err(MetalError::InvalidDispatch { index: 0, .. })
+    ));
+
+    // One address over the 4 KiB that bind inline.
+    let mut graph = CommandGraph::new();
+    let mut dispatch = copy_rows(&buffer, &buffer, whole_rows(1, 8));
+    dispatch.addressed = vec![buffer.clone(); 513];
     graph.push(dispatch);
     assert!(matches!(
         device.run(&graph),

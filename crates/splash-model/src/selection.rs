@@ -1,4 +1,4 @@
-//! Which tile a decode projection runs on Apple7/8.
+//! Which tiles projections and expert passes run on Apple7/8.
 //!
 //! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
 //! runtime/ops/KernelSelection.cpp (Apache-2.0; see NOTICE). Changes: only the
@@ -87,6 +87,12 @@ pub fn decode_tile(
     }
 }
 
+/// Rows of the MMA tiles of an expert pass over `routes` routed rows: small
+/// ones until the routes outnumber the experts.
+pub fn expert_tile_rows(routes: u32, experts: u32) -> u32 {
+    if routes <= experts { 8 } else { 32 }
+}
+
 fn k_splits(outputs: u32, inputs: u32, cores: u32, unit: u32, tiers: &[SplitTier]) -> u32 {
     let grid = outputs / TILE_ROWS;
     let mut splits = 1;
@@ -169,6 +175,12 @@ mod tests {
             decode_tile(&formats, 16, 12_544, 2048, 32),
             Some(DecodeTile::Mma { lanes: 2, .. })
         ));
+    }
+
+    #[test]
+    fn expert_tiles_grow_once_routes_outnumber_the_experts() {
+        assert_eq!(expert_tile_rows(32 * 8, 256), 8);
+        assert_eq!(expert_tile_rows(33 * 8, 256), 32);
     }
 
     #[test]

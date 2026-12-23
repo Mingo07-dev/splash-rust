@@ -131,6 +131,7 @@ fn q8_0_matvec_on_the_column_tile_matches_cpu_dequant() {
         pipeline: PipelineKey::new("gguf_repack_apple7_8"),
         buffers: vec![source, image.clone()],
         params: Some(Dispatch::params_bytes(&repack)),
+        addressed: Vec::new(),
         grid: Grid::Threadgroups(Size3::linear((rows * groups).div_ceil(64))),
         threads_per_group: Size3::linear(64),
     });
@@ -147,6 +148,7 @@ fn q8_0_matvec_on_the_column_tile_matches_cpu_dequant() {
             unused,
         ],
         params: Some(Dispatch::params_bytes(&column)),
+        addressed: Vec::new(),
         grid: Grid::Threadgroups(Size3 {
             x: rows / COLUMN_COLUMNS,
             y: 1,

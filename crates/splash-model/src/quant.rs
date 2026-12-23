@@ -70,6 +70,16 @@ impl QuantFormat {
         self.register && columns.is_multiple_of(self.register_unit())
     }
 
+    /// Whether an expert gate/up pass of `tile_rows`-row tiles splits K when all
+    /// its formats do (`moe_mma_split_format`).
+    pub fn splits_expert_columns(&self, tile_rows: u32) -> bool {
+        tile_rows == 8
+            && matches!(
+                self.dtype,
+                TensorType::IQ4_NL | TensorType::Q5_K | TensorType::Q8_0
+            )
+    }
+
     /// The inputs a K split of the register tile must keep whole.
     pub fn register_unit(&self) -> u32 {
         if self.meta_groups > 1 { 256 } else { 64 }
@@ -101,6 +111,14 @@ mod tests {
         assert!(!takes(TensorType::Q8_0, 32));
         assert!(!takes(TensorType::Q4_K, 128));
         assert!(!takes(TensorType::F16, 256));
+    }
+
+    #[test]
+    fn expert_columns_split_in_eight_row_tiles_of_some_formats() {
+        let splits = |t, rows| QuantFormat::of(t).unwrap().splits_expert_columns(rows);
+        assert!(splits(TensorType::Q8_0, 8) && splits(TensorType::Q5_K, 8));
+        assert!(!splits(TensorType::Q8_0, 32));
+        assert!(!splits(TensorType::Q4_K, 8) && !splits(TensorType::Q6_K, 8));
     }
 
     #[test]

@@ -3,9 +3,11 @@
 
 mod attention;
 mod gdn;
+mod moe;
 
 pub use attention::{Attention, AttentionHistory};
 pub use gdn::{Gdn, GdnState};
+pub use moe::{Expert, moe_routes};
 
 use crate::float::bf16_round;
 
