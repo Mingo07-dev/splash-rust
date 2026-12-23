@@ -7,6 +7,8 @@
 
 mod common;
 
+use std::ops::Range;
+
 use common::*;
 use splash_metal::Buffer;
 use splash_model::ops::{ATTENTION_PACKED, Block, LinearOps, SelectionScratch};
@@ -40,7 +42,7 @@ type LaneStep = (u32, u32);
 
 enum Step {
     Decode(Vec<LaneStep>),
-    /// Rows of the only lane's prompt.
+    /// Rows of the first lane's prompt.
     Prompt(u32),
 }
 
@@ -64,6 +66,8 @@ struct Outcome {
     hidden: Vec<f32>,
     output: Vec<f32>,
     raw_keys: Vec<f32>,
+    /// Of a decode step, whose rows that end a block leave its key.
+    block_keys: Vec<f32>,
     /// Of a step past the dense attention's tokens.
     selection: Option<Selection>,
     lanes: Vec<LaneOutcome>,
@@ -77,12 +81,14 @@ struct Selection {
 }
 
 impl Selection {
-    fn read(scratch: &SelectionScratch, first: u32, rows: usize) -> Self {
+    /// Of rows that end `ends` tokens of their lanes.
+    fn read(scratch: &SelectionScratch, ends: &[u32]) -> Self {
+        let rows = ends.len();
         let words: Vec<u32> = scratch.masks.read().unwrap();
         let masks = words.chunks_exact(scratch.mask_words() as usize);
         // Past the open block the mask may name blocks of the tile's later rows.
-        let blocks = |(row, mask): (usize, &[u32])| {
-            let blocks = 0..=(first + row as u32 + 1) / 4;
+        let blocks = |(end, mask): (&u32, &[u32])| {
+            let blocks = 0..=end / 4;
             blocks
                 .filter(|b| mask[*b as usize / 32] >> (b % 32) & 1 == 1)
                 .collect()
@@ -90,7 +96,7 @@ impl Selection {
         let queries = scratch.queries.view(0, rows * INDEXER_QUERY * 2).unwrap();
         Self {
             queries: read_bf16(&queries),
-            blocks: masks.take(rows).enumerate().map(blocks).collect(),
+            blocks: ends.iter().zip(masks).map(blocks).collect(),
         }
     }
 }
@@ -131,6 +137,10 @@ fn stored_history(step: &KvStep, index: u32, lane: usize, tokens: u32) -> Attent
     }
 }
 
+fn lane_count(steps: &[Step]) -> usize {
+    steps.iter().map(|s| s.lanes().len()).max().unwrap()
+}
+
 /// Runs the steps from empty lanes, each on rows of its own.
 fn run(m6: &M6, weights: &AttentionWeights, layer: u32, steps: &[Step]) -> Vec<Outcome> {
     let index = QWEN4_35B.attention_index(layer);
@@ -144,7 +154,7 @@ fn run(m6: &M6, weights: &AttentionWeights, layer: u32, steps: &[Step]) -> Vec<O
     };
     let total: u32 = steps.iter().map(Step::rows).sum();
     let inputs = sample(total as usize, HIDDEN, 1.0);
-    let lanes: Vec<usize> = (0..steps[0].lanes().len()).collect();
+    let lanes: Vec<usize> = (0..lane_count(steps)).collect();
     let most = steps.iter().map(Step::rows).max().unwrap();
     let tokens = total.max(TOKENS);
     let scratch = AttentionLayer::scratch(&[layer], &m6.device, lanes.len(), most, tokens);
@@ -187,9 +197,15 @@ fn run(m6: &M6, weights: &AttentionWeights, layer: u32, steps: &[Step]) -> Vec<O
             hidden: rows_of(&scratch.hidden, WIDTH, 0),
             output: rows_of(&output, HIDDEN, 0),
             raw_keys: rows_of(&step.raw_keys, INDEX_KEY, raw_from),
+            block_keys: match of_lanes {
+                Step::Decode(_) => rows_of(&step.block_keys, INDEX_KEY, raw_from),
+                Step::Prompt(_) => Vec::new(),
+            },
             selection: (step.most_tokens() > QWEN4_35B.dense_tokens()).then(|| {
                 let scratch = &scratch.sparse.as_ref().unwrap().selection;
-                Selection::read(scratch, step.lanes[0].committed, count)
+                let lanes = step.lanes.iter().map(|l| l.committed).zip(&rows);
+                let ends = lanes.flat_map(|(first, rows)| first + 1..=first + rows);
+                Selection::read(scratch, &ends.collect::<Vec<_>>())
             }),
             lanes: Vec::new(),
         };
@@ -248,7 +264,7 @@ fn check(m6: &M6, layer: u32, tables: bool, steps: &[Step]) {
     let checked: Vec<usize> = (0..HIDDEN).step_by(7).collect();
     let name = format!("blk.{layer}.attn_output.weight");
     let dense = m6.stored(&name, WIDTH, checked.iter().copied());
-    let mut lanes = vec![LaneReference::default(); steps[0].lanes().len()];
+    let mut lanes = vec![LaneReference::default(); lane_count(steps)];
     let (mut worst_hidden, mut worst_key, mut worst_index) = (0f32, 0f32, 0f32);
     for (number, (of_lanes, outcome)) in steps.iter().zip(&outcomes).enumerate() {
         let label = format!("layer {layer}, step {number}");
@@ -290,7 +306,8 @@ fn check(m6: &M6, layer: u32, tables: bool, steps: &[Step]) {
             history.truncate(kept);
             let accepted = accepted as usize * INDEX_KEY;
             raw_keys.extend(&outcome.raw_keys[first * INDEX_KEY..][..accepted]);
-            first += rows as usize;
+            let of_lane = first..first + rows as usize;
+            first = of_lane.end;
             let (blocks, open) = raw_keys.as_chunks::<{ 4 * INDEX_KEY }>();
             let keys = blocks.iter().enumerate();
             let want: Vec<f32> = keys
@@ -300,7 +317,19 @@ fn check(m6: &M6, layer: u32, tables: bool, steps: &[Step]) {
             assert!(error <= KEY_ERROR, "{label}: index {error}");
             worst_index = worst_index.max(error);
             if let Some(selection) = &outcome.selection {
-                check_selection(&label, selection, committed, &got.index);
+                let index = match of_lanes {
+                    Step::Prompt(_) => got.index.clone(),
+                    Step::Decode(_) => {
+                        // Rows also read the blocks of rows not accepted.
+                        let keys = outcome.block_keys.as_chunks::<INDEX_KEY>().0;
+                        let own = (committed..).zip(&keys[of_lane.clone()]);
+                        let own = own.filter(|(token, _)| (token + 1).is_multiple_of(4));
+                        let mut index = got.index[..committed / 4 * INDEX_KEY].to_vec();
+                        index.extend(own.flat_map(|(_, key)| key));
+                        index
+                    }
+                };
+                check_selection(&label, selection, of_lane, committed, &index);
             }
             let (pending, rest) = got.pending.split_at(open.len());
             assert!(pending == open, "{label}: open block");
@@ -325,15 +354,29 @@ fn check(m6: &M6, layer: u32, tables: bool, steps: &[Step]) {
 
 /// Each row attends the blocks of its highest scores, by the queries and the
 /// index the GPU left, but for blocks that score as the last one chosen.
-fn check_selection(label: &str, selection: &Selection, committed: usize, index: &[f32]) {
-    let queries = selection.queries.as_chunks::<INDEXER_QUERY>().0.iter();
-    for (row, (queries, got)) in queries.zip(&selection.blocks).enumerate() {
+fn check_selection(
+    label: &str,
+    selection: &Selection,
+    rows: Range<usize>,
+    committed: usize,
+    index: &[f32],
+) {
+    let queries = &selection.queries.as_chunks::<INDEXER_QUERY>().0[rows.clone()];
+    let rows = queries.iter().zip(&selection.blocks[rows]);
+    for (row, (queries, got)) in rows.enumerate() {
         let complete = (committed + row + 1) / 4;
         let scores = block_scores(queries, &index[..complete * INDEX_KEY], INDEX_KEY);
-        let want = select_blocks(&scores, TOP_BLOCKS);
+        let mut want = select_blocks(&scores, TOP_BLOCKS);
+        let open = want.pop().unwrap();
+        let (got, named) = match got.split_last() {
+            Some((&last, got)) if last == open => (got, true),
+            _ => (got.as_slice(), false),
+        };
+        // A decode row need not name an open block without tokens.
+        let empty = (committed + row + 1).is_multiple_of(4);
+        assert!(named || empty, "{label}, row {row}: open block");
         assert_eq!(got.len(), want.len(), "{label}, row {row}: blocks");
-        assert_eq!(got.last(), want.last(), "{label}, row {row}: open block");
-        let chosen = want[..want.len() - 1].iter().map(|&b| scores[b as usize]);
+        let chosen = want.iter().map(|&b| scores[b as usize]);
         let last = chosen.fold(f32::INFINITY, f32::min);
         for &block in got.iter().filter(|b| !want.contains(b)) {
             let score = scores[block as usize];
@@ -438,6 +481,39 @@ fn a_long_prompt_attends_the_blocks_it_selects() {
         got,
         first as u32,
     );
+}
+
+#[test]
+#[ignore = "needs the M6 GGUF (SPLASH_RUST_M6_GGUF)"]
+fn decode_rows_past_the_dense_tokens_attend_the_blocks_they_select() {
+    let m6 = M6::open();
+    let decode = |lanes: &[LaneStep]| Step::Decode(lanes.to_vec());
+    // The third step is the first to select, and drops blocks it ends.
+    let one_lane = [
+        Step::Prompt(2040),
+        decode(&[(8, 8)]),
+        decode(&[(16, 5)]),
+        decode(&[(1, 1)]),
+        decode(&[(1, 1)]),
+        decode(&[(3, 3)]),
+        decode(&[(9, 9)]),
+        Step::Prompt(700),
+        decode(&[(16, 16)]),
+        decode(&[(1, 1)]),
+        decode(&[(8, 1)]),
+    ];
+    // Beside lanes that keep every block.
+    let lanes = [
+        Step::Prompt(2040),
+        Step::Prompt(60),
+        decode(&[(1, 1), (16, 9), (3, 3)]),
+        decode(&[(16, 12), (1, 1), (9, 2)]),
+        decode(&[(5, 5), (2, 2), (1, 1)]),
+    ];
+    for steps in [&one_lane[..], &lanes[..]] {
+        check(&m6, 3, true, steps);
+        check(&m6, 11, false, steps);
+    }
 }
 
 #[test]

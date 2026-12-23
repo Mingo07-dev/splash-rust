@@ -11,6 +11,7 @@ use splash_metal::Device;
 use splash_model::qwen4::Dimensions;
 use splash_model::qwen4::dimensions::STOP_TOKENS;
 use splash_model::qwen4::graph::Model;
+use splash_model::qwen4::kv::KvLayout;
 use splash_tokenizer::Tokenizer;
 
 /// What `splash generate` is asked for.
@@ -53,14 +54,17 @@ fn count<T: FromStr>(flag: &str, number: &str) -> Result<T, String> {
 }
 
 /// Tokens to make room for: `context`, or what the request needs, which must
-/// fit in it and in the `dense` tokens the attention reads.
+/// fit in it. No more than the `most` tokens a KV holds.
 fn capacity(
     prompt: usize,
     max_tokens: usize,
     context: Option<u32>,
-    dense: u32,
+    most: u32,
 ) -> Result<u32, String> {
-    let most = context.map_or(dense, |context| context.min(dense));
+    if let Some(context) = context.filter(|&context| context > most) {
+        return Err(format!("--context {context} exceeds {most}"));
+    }
+    let most = context.unwrap_or(most);
     match u32::try_from(prompt.saturating_add(max_tokens)) {
         Ok(needed) if needed <= most => Ok(context.unwrap_or(needed)),
         _ => Err(format!(
@@ -95,8 +99,8 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     if prompt.is_empty() {
         return Err("the prompt is empty".into());
     }
-    let dense = Dimensions::from_metadata(metadata)?.dense_tokens();
-    let room = capacity(prompt.len(), options.max_tokens, options.context, dense)?;
+    let most = KvLayout::most_tokens(&Dimensions::from_metadata(metadata)?);
+    let room = capacity(prompt.len(), options.max_tokens, options.context, most)?;
 
     let device = Device::new()?;
     let model = Model::load(&device, &file)?;
@@ -162,15 +166,16 @@ mod tests {
     fn the_context_is_what_is_asked_for_or_needed() {
         let args = ["--model", "m", "--prompt", "Hi", "--context", "4096"];
         assert_eq!(parse(&args).unwrap().context, Some(4096));
-        assert_eq!(capacity(10, 20, None, 2051), Ok(30));
-        assert_eq!(capacity(10, 20, Some(4096), 2051), Ok(4096));
-        assert_eq!(capacity(10, 20, Some(30), 2051), Ok(30));
-        let error = capacity(10, 21, Some(30), 2051).unwrap_err();
+        assert_eq!(capacity(10, 20, None, 8192), Ok(30));
+        assert_eq!(capacity(10, 20, Some(4096), 8192), Ok(4096));
+        assert_eq!(capacity(10, 20, Some(30), 8192), Ok(30));
+        let error = capacity(10, 21, Some(30), 8192).unwrap_err();
         assert_eq!(error, "10 prompt tokens and --max-tokens 21 exceed 30");
-        // A larger context does not make the attention read more.
-        let error = capacity(2000, 52, Some(4096), 2051).unwrap_err();
-        assert_eq!(error, "2000 prompt tokens and --max-tokens 52 exceed 2051");
-        assert!(capacity(1, usize::MAX, None, 2051).is_err());
+        let error = capacity(8000, 193, None, 8192).unwrap_err();
+        assert_eq!(error, "8000 prompt tokens and --max-tokens 193 exceed 8192");
+        let error = capacity(10, 20, Some(8193), 8192).unwrap_err();
+        assert_eq!(error, "--context 8193 exceeds 8192");
+        assert!(capacity(1, usize::MAX, None, 8192).is_err());
     }
 
     #[test]

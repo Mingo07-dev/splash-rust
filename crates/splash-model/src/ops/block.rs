@@ -11,6 +11,9 @@ use crate::{ModelError, Result};
 
 /// The most rows of one lane's block (`SPLASH_TARGET_VERIFY_ROWS`).
 pub const MAX_BLOCK_ROWS: u32 = 16;
+/// The most rows of a prompt's step (`SPLASH_PREFILL_TOKEN_BUDGET`): the
+/// attention kernels skip a longer one without an error.
+pub const MAX_PROMPT_ROWS: u32 = 2048;
 /// The parent of a block's first row.
 const NO_PARENT: u32 = 0xFFFF;
 
@@ -60,8 +63,8 @@ impl Block {
 
     /// One lane's next `rows` rows of a prompt.
     pub fn prompt(device: &Device, rows: u32) -> Result<Self> {
-        if rows == 0 {
-            return Err(ModelError::Unsupported("a prompt of no rows".into()));
+        if !(1..=MAX_PROMPT_ROWS).contains(&rows) {
+            return Err(ModelError::Unsupported(format!("a prompt of {rows} rows")));
         }
         let lane_rows = device.buffer_with(&[0, rows])?;
         Ok(Self {

@@ -3,13 +3,14 @@
 //!
 //! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
 //! runtime/ops/BlockIndexer.cpp (`addProject`, `addTreePool`, `addCommit`,
-//! `addPool`, `addPending` and `addSelect`; Apache-2.0; see NOTICE). Changes:
-//! only a prompt's rows select.
+//! `addPool`, `addPending`, `addSelect`, `addTreeProjectPool` and
+//! `addTreeSelect`; Apache-2.0; see NOTICE). Changes: a row's selection is
+//! never sharded.
 
 use splash_metal::{Buffer, CommandGraph, Device, PipelineKey, Size3, Storage};
 
 use super::{GROUP_THREADS, MAX_LANES, dispatch, lane_bindings};
-use crate::qwen4::kv::KvStep;
+use crate::qwen4::kv::{KvLaneStep, KvStep};
 use crate::qwen4::weights::{AttentionWeights, Floats};
 use crate::{ModelError, Result};
 
@@ -57,7 +58,7 @@ struct ProjectParams {
 
 /// `BlockIndexerTreeParams`.
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct TreeParams {
     lanes: u32,
     first_position: [u32; MAX_LANES],
@@ -73,6 +74,31 @@ struct TreeParams {
 }
 
 const _: () = assert!(size_of::<TreeParams>() == 32 + 8 * MAX_LANES);
+
+impl TreeParams {
+    /// The pool's, for the step's lanes.
+    fn new(step: &KvStep) -> Self {
+        Self {
+            lanes: step.lanes.len() as u32,
+            first_position: first_positions(step),
+            counts: [KvStep::LANE_BLOCKS; MAX_LANES],
+            lane_records: KvStep::LANE_BLOCKS,
+            rope_scale: 1.0,
+            select_shards: 1,
+            ..Self::default()
+        }
+    }
+}
+
+/// `BlockIndexerTreeProjectParams`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct TreeProjectParams {
+    tree: TreeParams,
+    rows: u32,
+}
+
+const _: () = assert!(size_of::<TreeProjectParams>() == size_of::<TreeParams>() + 4);
 
 /// `BlockIndexerCommitParams`.
 #[repr(C)]
@@ -123,6 +149,8 @@ pub struct SelectionScratch {
     /// A bit for each block a row attends, `[row][word]`; of the words past a
     /// tile's history anything.
     pub masks: Buffer,
+    /// The rows of its lane each decode row attends, a u32 mask.
+    pub row_masks: Buffer,
     rows: u32,
     score_rows: u32,
     mask_words: u32,
@@ -145,6 +173,7 @@ impl SelectionScratch {
             queries: shared(rows, HEADS * DIMENSION * 2)?,
             scores: shared(score_rows, mask_words * WORD_BITS * 4)?,
             masks: shared(rows, mask_words * 4)?,
+            row_masks: shared(rows, 4)?,
             rows,
             score_rows,
             mask_words,
@@ -217,13 +246,9 @@ pub fn indexer_select(
     step: &KvStep,
     selection: &SelectionScratch,
 ) -> Result<()> {
-    let [lane] = step.lanes.as_slice() else {
-        return Err(ModelError::Unsupported("a prompt of many lanes".into()));
-    };
-    if layer >= step.layout.layers {
-        return Err(ModelError::Unsupported(format!("attention layer {layer}")));
-    }
+    let lane = prompt_lane(step)?;
     selection.holds(step)?;
+    let index_offset = index_offset(step, layer)?;
     let (first_position, rows) = (lane.committed, step.block.rows());
     let blocks = (first_position + rows) / BLOCK_TOKENS;
     graph.reach(&step.extent);
@@ -236,7 +261,7 @@ pub fn indexer_select(
             top_blocks,
             mask_words: selection.mask_words,
             score_stride: selection.mask_words * WORD_BITS,
-            index_offset: layer * step.layout.index_layer_bytes() as u32,
+            index_offset,
             rope_scale: 1.0,
         };
         // No row has more blocks than it takes.
@@ -268,6 +293,104 @@ pub fn indexer_select(
     Ok(())
 }
 
+/// Masks the blocks each decode row attends, as [`indexer_select`] does a
+/// prompt's, and the rows of its lane in them. A row's blocks are those of its
+/// lane's index and those the step's rows up to it end, whose keys
+/// [`indexer_project_pool`] leaves.
+pub fn indexer_select_rows(
+    graph: &mut CommandGraph,
+    layer: u32,
+    top_blocks: u32,
+    step: &KvStep,
+    selection: &SelectionScratch,
+) -> Result<()> {
+    selection.holds(step)?;
+    let rows = step.block.rows();
+    if step.block.is_prompt() || rows > selection.score_rows {
+        return Err(ModelError::Unsupported(format!(
+            "a decode selection of {rows} rows"
+        )));
+    }
+    let params = TreeParams {
+        top_blocks,
+        mask_words: selection.mask_words,
+        score_stride: selection.mask_words * WORD_BITS,
+        index_offset: index_offset(step, layer)?,
+        ..TreeParams::new(step)
+    };
+    let SelectionScratch {
+        queries,
+        scores,
+        masks,
+        row_masks,
+        ..
+    } = selection;
+    let (tree, lane_rows) = (&step.block.tree, &step.block.lane_rows);
+    let history = step.lanes.iter().map(|l| l.committed / BLOCK_TOKENS);
+    let history = history.max().unwrap_or(0);
+
+    let block_keys = step.layer_keys(&step.block_keys, layer)?;
+    let mut buffers = [queries, &block_keys, tree, lane_rows]
+        .map(Buffer::clone)
+        .to_vec();
+    buffers.extend(lanes_of(step, |l| &l.index_pages));
+    buffers.push(scores.clone());
+    graph.reach(&step.extent);
+    graph.push(dispatch(
+        PipelineKey::new("block_indexer_score_tree_sgf"),
+        buffers,
+        &params,
+        // The last tile of blocks is of those the rows end.
+        Size3::new(
+            history.div_ceil(SCORE_BLOCKS) + 1,
+            step.block.most_rows().div_ceil(SCORE_ROWS),
+            params.lanes,
+        ),
+        GROUP_THREADS,
+    ));
+    // The scores stand in for the scratch of a sharded selection.
+    let buffers = [scores, tree, lane_rows, masks, row_masks, scores];
+    graph.push(dispatch(
+        PipelineKey::new("block_indexer_select_tree"),
+        buffers.map(Buffer::clone).to_vec(),
+        &params,
+        Size3::new(step.block.most_rows(), params.lanes, 1),
+        SELECT_THREADS,
+    ));
+    Ok(())
+}
+
+/// The only lane of a prompt.
+fn prompt_lane(step: &KvStep) -> Result<&KvLaneStep> {
+    match step.lanes.as_slice() {
+        [lane] if step.block.is_prompt() => Ok(lane),
+        _ => Err(ModelError::Unsupported("a prompt of many lanes".into())),
+    }
+}
+
+/// Bytes of an index page before the layer's keys.
+fn index_offset(step: &KvStep, layer: u32) -> Result<u32> {
+    if layer >= step.layout.layers {
+        return Err(ModelError::Unsupported(format!("attention layer {layer}")));
+    }
+    Ok(layer * step.layout.index_layer_bytes() as u32)
+}
+
+/// A buffer of each lane, for the kernels' bindings.
+fn lanes_of(step: &KvStep, buffer: fn(&KvLaneStep) -> &Buffer) -> [Buffer; MAX_LANES] {
+    let buffers: Vec<Buffer> = step.lanes.iter().map(|l| buffer(l).clone()).collect();
+    lane_bindings(&buffers)
+}
+
+/// Each lane's open block of the layer, for the kernels' bindings.
+fn pending_of(step: &KvStep, layer: u32) -> Result<[Buffer; MAX_LANES]> {
+    let bytes = step.layout.pending_bytes;
+    let of_layer = |lane: &KvLaneStep| lane.pending.view(layer as usize * bytes, bytes);
+    let pending = step.lanes.iter().map(of_layer);
+    let pending: Vec<Buffer> = pending.collect::<std::result::Result<_, _>>()?;
+    Ok(lane_bindings(&pending))
+}
+
 fn first_positions(step: &KvStep) -> [u32; MAX_LANES] {
     let mut positions = [0; MAX_LANES];
     for (position, lane) in positions.iter_mut().zip(&step.lanes) {
@@ -284,19 +407,13 @@ pub fn indexer_pool(
     layer: u32,
     step: &KvStep,
 ) -> Result<()> {
-    let pending_bytes = step.layout.pending_bytes;
-    let pending = step.lanes.iter().map(|lane| {
-        lane.pending
-            .view(layer as usize * pending_bytes, pending_bytes)
-    });
-    let pending: Vec<Buffer> = pending.collect::<std::result::Result<_, _>>()?;
     let mut buffers = vec![
         step.blocks.clone(),
         step.layer_keys(&step.raw_keys, layer)?,
         step.block.tree.clone(),
         step.block.lane_rows.clone(),
     ];
-    buffers.extend(lane_bindings(&pending));
+    buffers.extend(pending_of(step, layer)?);
     buffers.extend([
         weights.indexer_key_norm.buffer.clone(),
         step.inverse_frequencies.clone(),
@@ -306,19 +423,55 @@ pub fn indexer_pool(
     graph.push(dispatch(
         PipelineKey::new("block_indexer_pool_tree_precise"),
         buffers,
-        &TreeParams {
-            lanes,
-            first_position: first_positions(step),
-            counts: [KvStep::LANE_BLOCKS; MAX_LANES],
-            lane_records: KvStep::LANE_BLOCKS,
-            top_blocks: 0,
-            mask_words: 0,
-            score_stride: 0,
-            index_offset: 0,
-            rope_scale: 1.0,
-            select_shards: 1,
-        },
+        &TreeParams::new(step),
         Size3::new(step.block.most_rows(), lanes, 1),
+        KEY_THREADS,
+    ));
+    Ok(())
+}
+
+/// [`indexer_project`] and [`indexer_pool`] in one, for decode rows.
+pub fn indexer_project_pool(
+    graph: &mut CommandGraph,
+    weights: &AttentionWeights,
+    layer: u32,
+    query: &Buffer,
+    key: &Buffer,
+    step: &KvStep,
+    selection: &SelectionScratch,
+) -> Result<()> {
+    selection.holds(step)?;
+    let raw_keys = step.layer_keys(&step.raw_keys, layer)?;
+    let mut buffers = [
+        query,
+        key,
+        &weights.indexer_query_norm.buffer,
+        &step.cosine,
+        &step.sine,
+        &selection.queries,
+        &raw_keys,
+        &step.block.lane_rows,
+        &step.blocks,
+        &step.block.tree,
+    ]
+    .map(Buffer::clone)
+    .to_vec();
+    buffers.extend(pending_of(step, layer)?);
+    buffers.extend([
+        weights.indexer_key_norm.buffer.clone(),
+        step.inverse_frequencies.clone(),
+        step.layer_keys(&step.block_keys, layer)?,
+    ]);
+    let tree = TreeParams::new(step);
+    graph.push(dispatch(
+        PipelineKey::new("block_indexer_project_pool_tree_precise"),
+        buffers,
+        &TreeProjectParams {
+            tree,
+            rows: step.block.rows(),
+        },
+        // A group for each query head, one for the key and one for its pool.
+        Size3::new(step.block.most_rows(), HEADS + 2, tree.lanes),
         KEY_THREADS,
     ));
     Ok(())
@@ -332,9 +485,7 @@ pub fn indexer_prompt(
     layer: u32,
     step: &KvStep,
 ) -> Result<()> {
-    let [lane] = step.lanes.as_slice() else {
-        return Err(ModelError::Unsupported("a prompt of many lanes".into()));
-    };
+    let lane = prompt_lane(step)?;
     let (first_position, rows) = (lane.committed, step.block.rows());
     let layout = &step.layout;
     let raw_keys = step.layer_keys(&step.raw_keys, layer)?;
@@ -389,19 +540,15 @@ pub fn indexer_prompt(
 /// Moves what each lane's accepted path (a u32 mask of its rows) completed
 /// into every layer's index, and the rest into its open block.
 pub fn indexer_commit(graph: &mut CommandGraph, step: &KvStep, paths: &Buffer) {
-    let of_lanes = |buffer: fn(&crate::qwen4::kv::KvLaneStep) -> &Buffer| {
-        let buffers: Vec<Buffer> = step.lanes.iter().map(|l| buffer(l).clone()).collect();
-        lane_bindings(&buffers)
-    };
     let mut buffers = vec![
         step.raw_keys.clone(),
         step.block_keys.clone(),
         paths.clone(),
         step.block.lane_rows.clone(),
     ];
-    buffers.extend(of_lanes(|l| &l.pending));
-    buffers.extend(of_lanes(|l| &l.next_pending));
-    buffers.extend(of_lanes(|l| &l.index_pages));
+    buffers.extend(lanes_of(step, |l| &l.pending));
+    buffers.extend(lanes_of(step, |l| &l.next_pending));
+    buffers.extend(lanes_of(step, |l| &l.index_pages));
     let lanes = step.lanes.len() as u32;
     graph.reach(&step.extent);
     graph.push(dispatch(

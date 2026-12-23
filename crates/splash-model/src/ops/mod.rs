@@ -18,13 +18,13 @@ pub(crate) use attention::KvLayer;
 pub use attention::{
     ATTENTION_PACKED, AttentionScratch, BlockLists, attention_block_lists, attention_rows,
 };
-pub use block::{Block, MAX_BLOCK_ROWS};
+pub use block::{Block, MAX_BLOCK_ROWS, MAX_PROMPT_ROWS};
 pub use embedding::embed_iq4_nl;
 pub use gdn::{GdnPrefillScratch, PACKED_STRIDE, gdn_decode, gdn_prefill};
 pub use hyper::{HyperMix, HyperOps, HyperScratch};
 pub use indexer::{
-    SelectionScratch, indexer_commit, indexer_pool, indexer_project, indexer_prompt,
-    indexer_select, prompt_score_rows,
+    SelectionScratch, indexer_commit, indexer_pool, indexer_project, indexer_project_pool,
+    indexer_prompt, indexer_select, indexer_select_rows, prompt_score_rows,
 };
 pub use linear::{Input, LinearOps, LinearScratch, ScratchSize, Target, float_projection};
 pub use moe::{MoePlan, MoeScratch, moe_combine, moe_experts, moe_route};

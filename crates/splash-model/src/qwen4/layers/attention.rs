@@ -11,7 +11,8 @@ use super::{Rows, linear_scratch, over_scratch};
 use crate::ops::{
     ATTENTION_PACKED, AttentionScratch, BlockLists, Input, LinearOps, LinearScratch,
     SelectionScratch, Target, attention_block_lists, attention_rows, float_projection,
-    indexer_pool, indexer_project, indexer_prompt, indexer_select, prompt_score_rows,
+    indexer_pool, indexer_project, indexer_project_pool, indexer_prompt, indexer_select,
+    indexer_select_rows, prompt_score_rows,
 };
 use crate::qwen4::Dimensions;
 use crate::qwen4::kv::KvStep;
@@ -34,7 +35,7 @@ pub struct AttentionLayerScratch {
     pub sparse: Option<SparseScratch>,
 }
 
-/// What the block selection of a prompt's rows takes.
+/// What the block selection of a step's rows takes.
 #[derive(Clone, Debug)]
 pub struct SparseScratch {
     /// The rows' indexer queries and keys, fp32 as projected.
@@ -78,7 +79,8 @@ impl AttentionLayer<'_> {
                 query: held.f32(weights.indexer_query.rows)?,
                 key: held.f32(weights.indexer_key.rows)?,
                 selection: SelectionScratch::new(device, tokens, rows, prompt_score_rows(tokens))?,
-                lists: BlockLists::new(device, top_blocks, rows.div_ceil(LANE_ROWS))?,
+                // Each lane may leave a tile short.
+                lists: BlockLists::new(device, top_blocks, rows / LANE_ROWS + lanes as u32)?,
             })
         });
         Ok(AttentionLayerScratch {
@@ -93,8 +95,8 @@ impl AttentionLayer<'_> {
 
     /// `output = mixer(input)` for the step's bf16 rows, after the step's
     /// [`KvStep::rope_tables`]. From three rows on both must hold whole lanes
-    /// of [`LANE_ROWS`] rows. A prompt past the dense attention's tokens reads
-    /// the blocks its rows select.
+    /// of [`LANE_ROWS`] rows. Once a lane is past the dense attention's
+    /// tokens, the rows of all read the blocks they select.
     pub fn decode(
         &self,
         graph: &mut CommandGraph,
@@ -105,7 +107,7 @@ impl AttentionLayer<'_> {
     ) -> Result<()> {
         let rows = step.block.rows();
         over_scratch("an attention step", rows, scratch.rows)?;
-        let selects = step.block.is_prompt() && step.most_tokens() > self.dims.dense_tokens();
+        let selects = step.most_tokens() > self.dims.dense_tokens();
         let sparse = scratch.sparse.as_ref().filter(|_| selects);
         if let Some(sparse) = sparse {
             self.select(graph, step, input, sparse)?;
@@ -146,7 +148,7 @@ impl AttentionLayer<'_> {
             packed,
             hidden,
             tabulated.then_some(linear),
-            sparse.map(|s| &s.lists),
+            sparse.map(|s| (&s.lists, &s.selection)),
             attention,
         )?;
         let hidden = if tabulated {
@@ -164,7 +166,7 @@ impl AttentionLayer<'_> {
         )
     }
 
-    /// Indexes a prompt's rows and lists the blocks they attend.
+    /// Indexes a step's rows and lists the blocks they attend.
     fn select(
         &self,
         graph: &mut CommandGraph,
@@ -183,10 +185,16 @@ impl AttentionLayer<'_> {
             let target = Target::f32(target, weights.rows);
             float_projection(graph, weights, input, target, step.block.rows())?;
         }
-        let query_norm = &w.indexer_query_norm;
-        indexer_project(graph, query_norm, self.index, query, key, step, selection)?;
-        indexer_prompt(graph, w, self.index, step)?;
-        indexer_select(graph, self.index, self.dims.top_blocks(), step, selection)?;
+        let top_blocks = self.dims.top_blocks();
+        if step.block.is_prompt() {
+            let query_norm = &w.indexer_query_norm;
+            indexer_project(graph, query_norm, self.index, query, key, step, selection)?;
+            indexer_prompt(graph, w, self.index, step)?;
+            indexer_select(graph, self.index, top_blocks, step, selection)?;
+        } else {
+            indexer_project_pool(graph, w, self.index, query, key, step, selection)?;
+            indexer_select_rows(graph, self.index, top_blocks, step, selection)?;
+        }
         attention_block_lists(graph, step, selection, lists)
     }
 

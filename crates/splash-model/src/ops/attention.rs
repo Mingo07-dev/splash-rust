@@ -320,9 +320,9 @@ fn page_tables(step: &KvStep) -> [Buffer; MAX_LANES] {
 /// `packed` rows of [`ATTENTION_PACKED`] columns, whose keys and values it
 /// stores in the lanes' pages, to bf16 `hidden` rows, or in their place
 /// `table` for the output projection's register tile. A row reads `selected`
-/// whole blocks at most and the open one: those `lists` has for its tile
-/// ([`attention_block_lists`] of a prompt), or without lists every one of its
-/// history, which must not hold more.
+/// whole blocks at most and the open one: those `lists` has for its tile, by
+/// the selection they were made of ([`attention_block_lists`]), or without
+/// lists every one of its history, which must not hold more.
 #[allow(clippy::too_many_arguments)]
 pub fn attention_rows(
     graph: &mut CommandGraph,
@@ -333,14 +333,15 @@ pub fn attention_rows(
     packed: &Buffer,
     hidden: &Buffer,
     table: Option<&LinearScratch>,
-    lists: Option<&BlockLists>,
+    lists: Option<(&BlockLists, &SelectionScratch)>,
     scratch: &AttentionScratch,
 ) -> Result<()> {
-    let plan = Plan::new(step, layer, selected, lists);
+    let plan = Plan::new(step, layer, selected, lists.map(|l| l.0));
     let rows = step.block.rows() as usize;
     let readable = match lists {
-        // A decode row's mask must name its lane's slots, which none does yet.
-        Some(lists) => step.block.is_prompt() && plan.params.tiles <= lists.tiles,
+        Some((lists, selection)) => {
+            plan.params.tiles <= lists.tiles && selection.holds(step).is_ok()
+        }
         None => step.most_tokens() / BLOCK_TOKENS <= selected,
     };
     let fits = weights.query_gate.rows == 2 * HIDDEN_WIDTH
@@ -388,13 +389,16 @@ pub fn attention_rows(
         GROUP_THREADS,
     ));
 
-    // The partials stand in for lists a step does not have, and for the masks
-    // that only decode rows read beside their lists.
-    let (entries, counts) = lists.map_or((partials, partials), |l| (&l.entries, &l.counts));
+    // The partials stand in for lists a step does not have. Only decode rows
+    // read their masks beside their lists.
+    let [entries, counts, row_masks] = match lists {
+        Some((lists, selection)) => [&lists.entries, &lists.counts, &selection.row_masks],
+        None => [partials; 3],
+    };
     let mut buffers = vec![queries.clone(), partials.clone(), statistics.clone()];
     buffers.extend(tables);
     buffers.extend([step.block.tree.clone(), lane_rows.clone()]);
-    buffers.extend([entries, counts, partials].map(Buffer::clone));
+    buffers.extend([entries, counts, row_masks].map(Buffer::clone));
     graph.push(dispatch(
         PipelineKey::new("attention_bf16_sparse_sgf_kv2_g8_vt"),
         buffers,

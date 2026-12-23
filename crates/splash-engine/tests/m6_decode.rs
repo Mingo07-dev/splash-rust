@@ -3,7 +3,8 @@
 //!
 //! Run: `SPLASH_RUST_M6_GGUF=<path> cargo test -p splash-engine --release
 //! --test m6_decode -- --ignored`, with the files of
-//! `scripts/oracle/dump_teacher_logits.py` in `testdata/oracle/decode/teacher`.
+//! `scripts/oracle/dump_teacher_logits.py` in `testdata/oracle/decode/teacher`
+//! and the streams of `scripts/oracle/dump_long.py` in `testdata/oracle/long`.
 
 // GPU tests need an Apple-silicon Mac; elsewhere they are not built.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -56,6 +57,43 @@ impl Teacher {
     }
 }
 
+/// The `count` likeliest tokens after `prompt`, one row a step.
+fn free_run(device: &Device, model: &Model, prompt: &[u32], count: usize) -> Vec<u32> {
+    let room = (prompt.len() + count) as u32;
+    let mut sequence = Sequence::new(device, model, room).unwrap();
+    let mut got = Vec::new();
+    let feed = |tokens: &[u32]| sequence.feed(tokens);
+    let finish = generate(prompt, count, &[], feed, |t| got.push(t)).unwrap();
+    assert_eq!(finish, Finish::Length);
+    got
+}
+
+/// How many tokens two streams share before they part.
+fn shared(got: &[u32], want: &[u32]) -> usize {
+    got.iter().zip(want).take_while(|(g, w)| g == w).count()
+}
+
+/// splash-m1's streams after the long prompts, whose rows all select their
+/// blocks. Where the two part is only reported, as for the short texts.
+fn long_free_runs(device: &Device, model: &Model) {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../testdata/oracle/long/streams.json"
+    );
+    let text = std::fs::read_to_string(path).expect("the long streams");
+    let value: Value = serde_json::from_str(&text).unwrap();
+    let ids = |v: &Value| -> Vec<u32> { serde_json::from_value(v.clone()).unwrap() };
+    let streams = value["streams"].as_array().unwrap();
+    assert!(!streams.is_empty(), "no long streams");
+    for stream in streams {
+        let want = ids(&stream["tokens"]);
+        let prompt = ids(&stream["prompt_tokens"]);
+        let got = free_run(device, model, &prompt, want.len());
+        let same = shared(&got, &want);
+        println!("{}: {same} of {} tokens", stream["name"], want.len());
+    }
+}
+
 /// Runs every text freely, one row a step. splash-m1 decodes in the larger
 /// steps of its draft, which round otherwise, so where the two part is
 /// reported and only a text without near ties must match to its end.
@@ -79,13 +117,8 @@ fn free_runs_leave_the_oracles_tokens() {
         let name = path.file_stem().unwrap().to_str().unwrap();
         let text = Teacher::read(&path);
         let want = &text.after;
-        let room = (text.prompt.len() + want.len()) as u32;
-        let mut sequence = Sequence::new(&device, &model, room).unwrap();
-        let mut got = Vec::new();
-        let feed = |tokens: &[u32]| sequence.feed(tokens);
-        let finish = generate(&text.prompt, want.len(), &[], feed, |t| got.push(t)).unwrap();
-        assert_eq!(finish, Finish::Length);
-        let same = got.iter().zip(want).take_while(|(g, w)| g == w).count();
+        let got = free_run(&device, &model, &text.prompt, want.len());
+        let same = shared(&got, want);
         let count = want.len();
         if same == count {
             println!("{name}: all {count} tokens");
@@ -102,4 +135,5 @@ fn free_runs_leave_the_oracles_tokens() {
         }
     }
     assert!(counted, "text_count is missing");
+    long_free_runs(&device, &model);
 }

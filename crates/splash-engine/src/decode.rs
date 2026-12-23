@@ -2,13 +2,13 @@
 
 use splash_metal::{CommandGraph, Device};
 use splash_model::Result;
-use splash_model::ops::MAX_BLOCK_ROWS;
+use splash_model::ops::{MAX_BLOCK_ROWS, MAX_PROMPT_ROWS};
 use splash_model::qwen4::graph::{Model, Scratch, States};
 use splash_model::reference::argmax;
 
 /// Rows of a prompt's steps, as upstream's: another size rounds otherwise, and
 /// smaller ones are slower (670 tokens/s with 512 rows, 740 with 2048).
-const PROMPT_ROWS: u32 = 2048;
+const PROMPT_ROWS: u32 = MAX_PROMPT_ROWS;
 
 /// Why a generation ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

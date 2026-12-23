@@ -8,7 +8,8 @@ use common::{BF16_ERROR, assert_close, read_bf16, relative_error, sample, to_bf1
 use splash_gguf::TensorType;
 use splash_metal::{CommandGraph, Device};
 use splash_model::ops::{
-    Block, BlockLists, SelectionScratch, attention_block_lists, indexer_project, indexer_select,
+    Block, BlockLists, MAX_PROMPT_ROWS, SelectionScratch, attention_block_lists, indexer_project,
+    indexer_select, indexer_select_rows,
 };
 use splash_model::qwen4::dimensions::QWEN4_35B;
 use splash_model::qwen4::kv::{KvStates, KvStep};
@@ -36,8 +37,9 @@ fn run(device: &Device, build: impl FnOnce(&mut CommandGraph)) {
 fn lanes_after(device: &Device, committed: &[u32]) -> KvStates {
     let mut states = KvStates::new(device, &QWEN4_35B, committed.len(), TOKENS).unwrap();
     for (lane, &tokens) in committed.iter().enumerate() {
-        if tokens > 0 {
-            let block = Block::prompt(device, tokens).unwrap();
+        for first in (0..tokens).step_by(MAX_PROMPT_ROWS as usize) {
+            let rows = MAX_PROMPT_ROWS.min(tokens - first);
+            let block = Block::prompt(device, rows).unwrap();
             let step = states.prefill(device, lane, block).unwrap();
             states.keep_prefill(&step);
         }
@@ -195,6 +197,98 @@ fn queries_are_normalized_and_rotated_by_their_positions() {
     assert!(keys == to_bf16(&key), "raw keys");
 }
 
+/// Selects for decode rows, each of `lanes` some rows after its first tokens,
+/// and checks their scores, masks and row masks. A lane's index holds the
+/// blocks before its rows, and the step's block keys those its rows end.
+fn check_decode(device: &Device, lanes: &[(u32, u32)], whole_keys: bool) {
+    let mut states = lanes_after(device, &lanes.iter().map(|l| l.0).collect::<Vec<_>>());
+    let block = Block::chains(device, &lanes.iter().map(|l| l.1).collect::<Vec<_>>()).unwrap();
+    let of_step: Vec<usize> = (0..lanes.len()).collect();
+    let step = states.step(device, &of_step, block).unwrap();
+    let rows = step.block.rows() as usize;
+    let make = |rows: usize| match whole_keys {
+        true => whole(rows, 37),
+        false => sample(rows + 1, WIDTH, 1.5)[WIDTH..].to_vec(),
+    };
+    let queries = make(rows * HEADS);
+
+    // The rows that end no block leave keys that would score highest.
+    let mut block_keys = vec![100.0; rows * WIDTH];
+    let mut keys = Vec::new();
+    let mut first_row = 0;
+    for (lane, &(first, of_lane)) in lanes.iter().enumerate() {
+        let of_blocks = make((first + of_lane) as usize / 4);
+        let (history, own) = of_blocks.split_at(first as usize / 4 * WIDTH);
+        if !history.is_empty() {
+            let at = step.layout.index(LAYER, lane as u32 * step.lane_pages);
+            let index = step.extent.view(at, history.len() * 2).unwrap();
+            index.write(&to_bf16(history)).unwrap();
+        }
+        let ends = (0..of_lane as usize).filter(|r| (first as usize + r + 1).is_multiple_of(4));
+        for (row, key) in ends.zip(own.as_chunks::<WIDTH>().0) {
+            block_keys[(first_row + row) * WIDTH..][..WIDTH].copy_from_slice(key);
+        }
+        first_row += of_lane as usize;
+        keys.push(of_blocks);
+    }
+    let from = (LAYER * step.layer_rows) as usize * step.layout.index_key;
+    let of_layer = step.block_keys.view(from, rows * WIDTH * 2).unwrap();
+    of_layer.write(&to_bf16(&block_keys)).unwrap();
+
+    let scratch = SelectionScratch::new(device, TOKENS, rows as u32, rows as u32).unwrap();
+    let words = scratch.mask_words() as usize;
+    scratch.queries.write(&to_bf16(&queries)).unwrap();
+    scratch.masks.write(&vec![UNWRITTEN; rows * words]).unwrap();
+    run(device, |g| {
+        indexer_select_rows(g, LAYER, TOP, &step, &scratch).unwrap()
+    });
+
+    let scores: Vec<f32> = scratch.scores.read().unwrap();
+    let masks: Vec<u32> = scratch.masks.read().unwrap();
+    let row_masks: Vec<u32> = scratch.row_masks.read().unwrap();
+    let mut row = 0;
+    for (&(first, of_lane), keys) in lanes.iter().zip(&keys) {
+        for of_row in 0..of_lane as usize {
+            let label = format!("row {of_row} of {of_lane} after {first}");
+            let complete = complete(first, of_row);
+            let query = &queries[row * HEADS * WIDTH..][..HEADS * WIDTH];
+            let want = block_scores(query, &keys[..complete * WIDTH], WIDTH);
+            let mut selected = select_blocks(&want, TOP as usize);
+            if complete > TOP as usize {
+                let scores = &scores[row * words * 32..][..complete];
+                assert_close(&label, scores, &want, 1e-5, 1e-5);
+                let by_kernel = select_blocks(scores, TOP as usize);
+                assert!(!whole_keys || by_kernel == selected, "{label}: other ties");
+                selected = by_kernel;
+            }
+            // An open block without tokens has no slot to name it.
+            if (first as usize + of_row + 1).is_multiple_of(4) {
+                assert_eq!(selected.pop(), Some(complete as u32));
+            }
+            let want = mask(&selected, complete, words);
+            assert!(masks[row * words..][..words] == want, "{label}: mask");
+            let path = (0..=of_row).filter(|&r| selected.contains(&((first + r as u32) / 4)));
+            let want = path.fold(0, |mask, r| mask | 1 << r);
+            assert_eq!(row_masks[row], want, "{label}: row mask");
+            row += 1;
+        }
+    }
+}
+
+#[test]
+fn decode_rows_select_from_their_index_and_the_blocks_they_end() {
+    let device = Device::new().unwrap();
+    for whole_keys in [false, true] {
+        // The second row is the first with more than 512 blocks.
+        check_decode(&device, &[(2050, 1)], whole_keys);
+        check_decode(&device, &[(2050, 16)], whole_keys);
+        check_decode(&device, &[(11_003, 1)], whole_keys);
+        // Beside lanes that keep every block, one of them empty.
+        let lanes = [(9001, 11), (100, 3), (2041, 16), (0, 5), (11_002, 2)];
+        check_decode(&device, &lanes, whole_keys);
+    }
+}
+
 #[test]
 fn rows_select_the_highest_scores() {
     let device = Device::new().unwrap();
@@ -308,6 +402,16 @@ fn selections_past_the_scratch_are_refused() {
         assert!(indexer_select(&mut graph, layer, TOP, &step, &scratch).is_err());
     }
     let scratch = SelectionScratch::new(&device, TOKENS, 8, 8).unwrap();
+    assert!(indexer_select_rows(&mut graph, LAYER, TOP, &step, &scratch).is_err());
+    let mut states = lanes_after(&device, &[9000]);
+    let block = Block::chains(&device, &[9]).unwrap();
+    let decode = states.step(&device, &[0], block).unwrap();
+    // Decode rows are scored all at once.
+    for (rows, score_rows, layer) in [(8, 8, LAYER), (9, 8, LAYER), (9, 9, 10)] {
+        let scratch = SelectionScratch::new(&device, TOKENS, rows, score_rows).unwrap();
+        assert!(indexer_select_rows(&mut graph, layer, TOP, &decode, &scratch).is_err());
+        assert!(indexer_select(&mut graph, layer, TOP, &decode, &scratch).is_err());
+    }
     let step = prompt_step(&device, 9000, 9);
     let lists = BlockLists::new(&device, TOP, 1).unwrap();
     assert!(attention_block_lists(&mut graph, &step, &scratch, &lists).is_err());

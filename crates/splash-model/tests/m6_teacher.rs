@@ -16,6 +16,7 @@ use std::time::Duration;
 use common::*;
 use serde_json::Value;
 use splash_metal::CommandGraph;
+use splash_model::ops::MAX_PROMPT_ROWS;
 use splash_model::qwen4::graph::{Model, States};
 use splash_model::reference::argmax;
 
@@ -31,8 +32,6 @@ const LOGIT_ERROR: f64 = 1e-4;
 const TWO_LANE_ERROR: f64 = 0.4;
 /// With two lanes, one row in so many may have another best token.
 const ROWS_A_MISS: usize = 20;
-/// The most rows of a long prompt's step, as the tool feeds them.
-const LONG_ROWS: usize = 2048;
 /// What macOS may give a command buffer, with room to spare.
 const LONGEST_BUFFER: Duration = Duration::from_secs(2);
 
@@ -163,19 +162,19 @@ fn check_logits(name: &str, text: &Teacher, rows: &[Vec<f32>], bound: f64) -> us
     misses.len()
 }
 
-/// Prompts past the dense attention's tokens, whose last row must have the
-/// oracle's logits. Its later rows are decode steps, which do not take the
-/// sparse attention yet; forced as prompts of one row they round otherwise.
-fn check_long_prompts(m6: &M6, model: &Model) {
+/// Prompts past the dense attention's tokens, then their rows in decode steps
+/// as the tool forces them, which select their blocks too.
+fn check_long_texts(m6: &M6, model: &Model) {
     let device = &m6.device;
-    let row = model.dims.vocabulary as usize * size_of::<f32>();
+    let vocabulary = model.dims.vocabulary as usize;
     for name in ["end_4096", "end_8192"] {
-        let mut text = Teacher::read("long", name);
-        text.top.truncate(1);
-        let tokens = text.prompt as u32;
-        let scratch = model.scratch(device, 1, LONG_ROWS as u32, tokens).unwrap();
+        let text = Teacher::read("long", name);
+        let ids = &text.ids[..text.prompt - 1 + text.top.len()];
+        let (prompt, forced) = ids.split_at(text.prompt);
+        let tokens = ids.len() as u32;
+        let scratch = model.scratch(device, 1, MAX_PROMPT_ROWS, tokens).unwrap();
         let mut states = States::new(device, &model.dims, 1, tokens).unwrap();
-        for chunk in text.ids[..text.prompt].chunks(LONG_ROWS) {
+        for chunk in prompt.chunks(MAX_PROMPT_ROWS as usize) {
             let step = model.prompt(device, &mut states, 0, chunk).unwrap();
             let mut graph = CommandGraph::new();
             model.decode(&mut graph, &step, &scratch).unwrap();
@@ -184,8 +183,23 @@ fn check_long_prompts(m6: &M6, model: &Model) {
             assert!(report.longest_buffer < LONGEST_BUFFER, "{name}: {report:?}");
             states.keep_prompt(&step);
         }
-        let logits = scratch.logits.view(0, row).unwrap().read().unwrap();
-        let misses = check_logits(name, &text, &[logits], LOGIT_ERROR);
+        let read = |rows: usize| -> Vec<Vec<f32>> {
+            let bytes = rows * vocabulary * size_of::<f32>();
+            let logits: Vec<f32> = scratch.logits.view(0, bytes).unwrap().read().unwrap();
+            logits
+                .chunks_exact(vocabulary)
+                .map(<[f32]>::to_vec)
+                .collect()
+        };
+        let mut logits = read(1);
+        for tokens in forced.chunks(ROWS) {
+            let step = model.step(device, &mut states, &[0], &[tokens]).unwrap();
+            m6.run(|g| model.decode(g, &step, &scratch).unwrap());
+            let path = (1 << tokens.len()) - 1;
+            m6.run(|g| states.accept(device, g, &step, &[path]).unwrap());
+            logits.extend(read(tokens.len()));
+        }
+        let misses = check_logits(name, &text, &logits, LOGIT_ERROR);
         assert_eq!(misses, 0, "{name}: another best token");
     }
 }
@@ -208,5 +222,5 @@ fn forced_texts_leave_the_oracles_logits() {
         TWO_LANE_ERROR,
     );
     assert!(run.misses * ROWS_A_MISS <= run.rows, "{} rows", run.misses);
-    check_long_prompts(&m6, &model);
+    check_long_texts(&m6, &model);
 }

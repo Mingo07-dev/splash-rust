@@ -101,6 +101,14 @@ impl KvLayout {
             && u32::try_from(self.keys(self.layers - 1, 0)).is_ok()
     }
 
+    /// The most tokens of an extent whose every page the kernels reach.
+    pub fn most_tokens(dims: &Dimensions) -> u32 {
+        let extents = (1..=MAX_EXTENT_PAGES / EXTENT_PAGES).rev();
+        let mut pages = extents.map(|extents| extents * EXTENT_PAGES);
+        let most = pages.find(|&pages| Self::new(dims, pages).addressable());
+        most.unwrap_or(0) * PAGE_TOKENS
+    }
+
     pub(crate) fn kv_layer(&self, layer: u32) -> KvLayer {
         KvLayer {
             extent_pages: self.extent_pages,
@@ -414,6 +422,7 @@ impl KvStates {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ops::MAX_PROMPT_ROWS;
     use crate::qwen4::dimensions::QWEN4_35B;
 
     #[test]
@@ -456,6 +465,7 @@ mod tests {
     fn an_extent_ends_where_a_layers_offset_does_not_fit() {
         // The last layer's keys start after 18 regions of 32 KiB pages.
         assert!(KvLayout::new(&QWEN4_35B, 7264).addressable());
+        assert_eq!(KvLayout::most_tokens(&QWEN4_35B), 7264 * PAGE_TOKENS);
         assert!(!KvLayout::new(&QWEN4_35B, 7296).addressable());
         // With fewer layers, where a page's index does not.
         let short = Dimensions {
@@ -557,6 +567,7 @@ mod tests {
             let block = Block::prompt(&device, 23).unwrap();
             assert!(states.prefill(&device, 1, block).is_err(), "a full lane");
             assert!(Block::prompt(&device, 0).is_err());
+            assert!(Block::prompt(&device, MAX_PROMPT_ROWS + 1).is_err());
         }
 
         #[test]
