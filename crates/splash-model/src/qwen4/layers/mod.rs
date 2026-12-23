@@ -17,7 +17,7 @@ use splash_metal::{Buffer, Device, Storage};
 
 use super::weights::Planes;
 use crate::ops::{LinearOps, LinearScratch, ScratchSize};
-use crate::selection::LANE_ROWS;
+use crate::selection::{DECODE_ROWS, LANE_ROWS, PREFILL_ROWS};
 use crate::{ModelError, Result};
 
 /// Buffers of whole lanes for `rows` rows, shared so that tests can read them.
@@ -52,7 +52,11 @@ pub(super) fn linear_scratch<'a>(
 ) -> Result<LinearScratch> {
     let mut size = ScratchSize::default();
     for (linear, segments, columns) in projections {
-        for rows in 1..=rows {
+        // Past the decode tiles the need grows with the tiles, but their splits
+        // shrink: every whole number of tiles counts.
+        let decode = 1..=rows.min(DECODE_ROWS + 1);
+        let tiles = (PREFILL_ROWS..=rows).step_by(PREFILL_ROWS as usize);
+        for rows in decode.chain(tiles).chain([rows]) {
             size = size.max(linear.scratch_size(&segments, columns, rows)?);
         }
     }

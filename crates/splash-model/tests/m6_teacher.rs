@@ -12,20 +12,20 @@ mod common;
 
 use common::*;
 use serde_json::Value;
-use splash_model::ops::MAX_BLOCK_ROWS;
 use splash_model::qwen4::graph::{Model, States};
 use splash_model::reference::argmax;
 
+/// The most rows of a prompt, which takes one step.
+const PROMPT_ROWS: usize = 512;
 /// Rows of a step after the prompt's, as the tool forces them.
 const ROWS: usize = 8;
-/// Mean error of a text's best logits. The rounding that a step's size changes
-/// is amplified along the text: our own logits with steps of 8 rows and of 1 are
-/// as far apart (0.31 on average) as ours and the oracle's (0.32).
-const LOGIT_ERROR: f64 = 0.6;
-/// One row in so many may have another best token than the oracle's. Of the
-/// 4972, 179 do; so do 182 of splash-m1's own stream, and 154 to 173 between
-/// two of our runs with steps of 8, 5 and 1 rows. Their leads reach 3.6, so no
-/// bound on the lead tells them from faults.
+/// Mean error of a text's best logits in the oracle's own steps (6.2e-6 at
+/// most when measured).
+const LOGIT_ERROR: f64 = 1e-4;
+/// The same with two lanes a step (0.22 when measured): its 16 rows take other
+/// kernels than the oracle's 8, which round otherwise.
+const TWO_LANE_ERROR: f64 = 0.4;
+/// With two lanes, one row in so many may have another best token.
 const ROWS_A_MISS: usize = 20;
 
 /// Every text of the oracle.
@@ -90,27 +90,31 @@ struct Run {
     misses: usize,
 }
 
-/// Forces each text along a lane of its own, all in the same steps.
-fn check(m6: &M6, model: &Model, names: &[&str]) -> Run {
+/// Forces each text along a lane of its own after its prompt, all in the same
+/// steps.
+fn check(m6: &M6, model: &Model, names: &[&str], bound: f64) -> Run {
     let texts: Vec<Teacher> = names.iter().map(|name| Teacher::read(name)).collect();
     let device = &m6.device;
     let lanes: Vec<usize> = (0..texts.len()).collect();
-    let scratch = model.scratch(device, lanes.len(), 32).unwrap();
+    let scratch = model
+        .scratch(device, lanes.len(), PROMPT_ROWS as u32)
+        .unwrap();
     let most = texts.iter().map(|t| t.ids.len()).max().unwrap();
     let mut states = States::new(device, &model.dims, lanes.len(), most as u32).unwrap();
     let vocabulary = model.dims.vocabulary as usize;
 
-    // The rows of each lane's steps: its prompt, in as few as can take it, then
-    // so many at a time. Texts forced together need equally many steps.
-    let steps: Vec<Vec<&[u32]>> = texts
-        .iter()
-        .map(|t| {
-            let (prompt, forced) = t.ids[..t.prompt - 1 + t.top.len()].split_at(t.prompt);
-            let prompt = prompt.chunks(MAX_BLOCK_ROWS as usize);
-            prompt.chain(forced.chunks(ROWS)).collect()
-        })
-        .collect();
     let mut logits = vec![Vec::new(); texts.len()];
+    let mut steps: Vec<Vec<&[u32]>> = Vec::new();
+    for (lane, text) in texts.iter().enumerate() {
+        let (prompt, forced) = text.ids[..text.prompt - 1 + text.top.len()].split_at(text.prompt);
+        let step = model.prompt(device, &mut states, lane, prompt).unwrap();
+        m6.run(|g| model.decode(g, &step, &scratch).unwrap());
+        states.keep_prompt(&step);
+        let last = scratch.logits.view(0, vocabulary * size_of::<f32>());
+        logits[lane].push(last.unwrap().read::<f32>().unwrap());
+        steps.push(forced.chunks(ROWS).collect());
+    }
+    // Texts forced together need equally many steps.
     for number in 0..steps[0].len() {
         let tokens: Vec<&[u32]> = steps.iter().map(|lane| lane[number]).collect();
         let step = model.step(device, &mut states, &lanes, &tokens).unwrap();
@@ -126,13 +130,13 @@ fn check(m6: &M6, model: &Model, names: &[&str]) -> Run {
     let mut run = Run::default();
     for ((name, text), logits) in names.iter().zip(&texts).zip(&logits) {
         run.rows += text.top.len();
-        run.misses += check_logits(name, text, &logits[text.prompt - 1..]);
+        run.misses += check_logits(name, text, logits, bound);
     }
     run
 }
 
-/// The oracle's best logits closely; the rows with another best token.
-fn check_logits(name: &str, text: &Teacher, rows: &[Vec<f32>]) -> usize {
+/// The oracle's best logits within `bound`; the rows with another best token.
+fn check_logits(name: &str, text: &Teacher, rows: &[Vec<f32>], bound: f64) -> usize {
     assert_eq!(rows.len(), text.top.len(), "{name}: rows");
     let mut total = 0.0;
     let mut misses = Vec::new();
@@ -145,7 +149,7 @@ fn check_logits(name: &str, text: &Teacher, rows: &[Vec<f32>]) -> usize {
     }
     let error = total / rows.len() as f64;
     println!("{name}: logits off by {error}, other best tokens (row, lead): {misses:?}");
-    assert!(error <= LOGIT_ERROR, "{name}: logits off by {error}");
+    assert!(error <= bound, "{name}: logits off by {error}");
     misses.len()
 }
 
@@ -154,12 +158,17 @@ fn check_logits(name: &str, text: &Teacher, rows: &[Vec<f32>]) -> usize {
 fn forced_texts_leave_the_oracles_logits() {
     let m6 = M6::open();
     let model = Model::load(&m6.device, &m6.file).unwrap();
-    let runs = TEXTS.map(|name| check(&m6, &model, &[name]));
+    let runs = TEXTS.map(|name| check(&m6, &model, &[name], LOGIT_ERROR));
     let misses: usize = runs.iter().map(|run| run.misses).sum();
     let rows: usize = runs.iter().map(|run| run.rows).sum();
     println!("{misses} of {rows} rows have another best token");
-    assert!(misses * ROWS_A_MISS <= rows, "{misses} of {rows} rows");
+    assert_eq!(misses, 0, "of {rows} rows");
     // Two lanes in the same steps.
-    let run = check(&m6, &model, &["text_letter", "text_quicksort"]);
+    let run = check(
+        &m6,
+        &model,
+        &["text_letter", "text_quicksort"],
+        TWO_LANE_ERROR,
+    );
     assert!(run.misses * ROWS_A_MISS <= run.rows, "{} rows", run.misses);
 }

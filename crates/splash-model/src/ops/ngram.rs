@@ -2,8 +2,8 @@
 //! stream, directly and through a dilated causal convolution.
 //!
 //! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
-//! runtime/ops/NgramEmbedding.cpp (Apache-2.0; see NOTICE). Changes: only decode steps,
-//! whose histories a commit moves on.
+//! runtime/ops/NgramEmbedding.cpp (Apache-2.0; see NOTICE). Changes: a decode step's
+//! histories are moved on by a commit, a prompt's by its convolution.
 
 use splash_metal::{Buffer, CommandGraph, PipelineKey, Size3};
 
@@ -78,7 +78,8 @@ pub fn ngram_gate(
 }
 
 /// Adds `gated` and the activated convolution of the step's inputs, each
-/// lane's after its history, to the streams.
+/// lane's after its history, to the streams. A prompt's next history is written
+/// too.
 pub fn ngram_convolution(
     graph: &mut CommandGraph,
     dims: &Dimensions,
@@ -87,11 +88,11 @@ pub fn ngram_convolution(
     gated: &Buffer,
     streams: &Buffer,
 ) {
-    let history = histories(step, |l| &l.history);
+    let prompt = step.block.is_prompt();
     let mut buffers = vec![step.convolution_input.clone()];
-    buffers.extend(history.clone());
-    // Not written: the commit does.
-    buffers.extend(history);
+    buffers.extend(histories(step, |l| &l.history));
+    // Not written after a decode step's rows: the commit does.
+    buffers.extend(histories(step, |l| &l.next_history));
     buffers.extend([
         weights.convolution.buffer.clone(),
         gated.clone(),
@@ -100,15 +101,18 @@ pub fn ngram_convolution(
         step.block.tree.clone(),
     ]);
     let params = NgramParams {
-        tree: 1,
+        tree: u32::from(!prompt),
+        write_history: u32::from(prompt),
         ..NgramParams::new(dims, step)
     };
+    // The history is written by rows past the last.
+    let past = if prompt { dims.ple_history_rows() } else { 0 };
     graph.push(dispatch(
         PipelineKey::new("ngram_embedding_conv"),
         buffers,
         &params,
         Size3::new(
-            step.block.most_rows(),
+            step.block.most_rows() + past,
             channel_groups(dims),
             params.sequences,
         ),

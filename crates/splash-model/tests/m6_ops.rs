@@ -23,12 +23,15 @@ use splash_model::reference;
 
 const STREAMS: usize = 4;
 
-/// Projects 1 to 32 rows through every tile and checks some of the outputs.
+/// Projects 1 to 130 rows through every tile and checks some of the outputs.
 fn check_planes(m6: &M6, name: &str, weights: &Planes, stored_row: impl Fn(usize) -> usize) {
     let (outputs, columns) = (weights.rows as usize, weights.columns as usize);
     let checked: Vec<usize> = (0..outputs).step_by((outputs / 300).max(1) | 1).collect();
     let dense = m6.stored(name, columns, checked.iter().map(|&r| stored_row(r)));
-    for rows in [1, 2, 3, 9, 17, 32] {
+    // The weights as the tile of more than 32 rows decodes them.
+    let halves: Vec<f32> = dense.iter().map(|&w| half_round(w)).collect();
+    for rows in [1, 2, 3, 9, 17, 32, 33, 64, 130] {
+        let dense = if rows > 32 { &halves } else { &dense };
         let input = sample(rows as usize, columns, 1.0);
         for (dtype, rounding) in [(TensorType::F32, 0.0), (TensorType::BF16, BF16_ERROR)] {
             let label = format!(
@@ -37,7 +40,7 @@ fn check_planes(m6: &M6, name: &str, weights: &Planes, stored_row: impl Fn(usize
                 dtype.name()
             );
             let got = m6.project(&[weights], &input, rows, dtype);
-            assert_projects(&label, &got, &input, &dense, outputs, &checked, rounding);
+            assert_projects(&label, &got, &input, dense, outputs, &checked, rounding);
         }
     }
 }
@@ -101,7 +104,7 @@ fn segments_of_one_input_are_written_side_by_side() {
         panic!("layer 1 is a GDN layer")
     };
     let segments = [&gdn.qkv, &gdn.gate, &gdn.beta_alpha];
-    for rows in [1, 2, 3, 16] {
+    for rows in [1, 2, 3, 16, 33, 130] {
         let input = sample(rows as usize, HIDDEN, 1.0);
         let fused = m6.project(&segments, &input, rows, TensorType::F32);
         let apart = segments.map(|s| m6.project(&[s], &input, rows, TensorType::F32));
@@ -246,7 +249,7 @@ fn check_mix(m6: &M6, stem: &str, fused: bool, weights: &HyperWeights, rows: usi
         m6.stored(&format!("{stem}_{part}.weight"), columns, range)
     };
     let norm = dense("norm", width, 0..1);
-    let scratch = HyperScratch::new(&m6.device).unwrap();
+    let scratch = HyperScratch::new(&m6.device, count).unwrap();
 
     let before: Vec<f32> = sample(rows, width, 2.0)
         .iter()
@@ -323,10 +326,6 @@ fn check_mix(m6: &M6, stem: &str, fused: bool, weights: &HyperWeights, rows: usi
         label("split norm")
     );
 
-    // The low-rank projections have no tile for more rows yet.
-    if rows > 32 {
-        return;
-    }
     let down = m6.project(&[&weights.down], &values, count, TensorType::BF16);
     let low_buffer = m6.device.buffer_with(&to_bf16(&down)).unwrap();
     m6.run(|g| ops.low(g, &low_buffer, count));
@@ -355,8 +354,9 @@ fn hyper_connections_match_the_reference_step_by_step() {
     let m6 = M6::open();
     let layer = m6.loader().layer(1).unwrap();
     let head = m6.loader().head().unwrap();
-    // More than 32 rows take the norm's two-row groups.
-    for rows in [1, 3, 32, 40] {
+    // The norm takes one-row groups, then two-row ones, then, over 64 rows,
+    // another kernel.
+    for rows in [1, 3, 32, 40, 64, 65, 130] {
         check_mix(&m6, "blk.1.hc_attn", true, &layer.mixer_hyper, rows);
         check_mix(&m6, "blk.1.hc_ffn", true, &layer.moe_hyper, rows);
         check_mix(&m6, "output_hc", false, &head.hyper, rows);

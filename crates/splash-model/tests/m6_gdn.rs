@@ -201,3 +201,63 @@ fn a_float_output_projection_takes_the_rows() {
     let steps = [(1, 1), (16, 10), (3, 3), (9, 4), (1, 1)].map(|s| vec![s]);
     check(&m6, 8, false, &steps);
 }
+
+/// The prompt's chunks, each continued from the cell before, and one decode row
+/// after them, against the recurrence.
+#[test]
+#[ignore = "needs the M6 GGUF (SPLASH_RUST_M6_GGUF)"]
+fn a_prompt_goes_into_the_state_at_once() {
+    let m6 = M6::open();
+    for (number, chunks) in [(0, vec![2, 40, 130, 1]), (8, vec![100, 9])] {
+        let weights = gdn_weights(&m6, number);
+        let layer = GdnLayer {
+            weights: &weights,
+            index: QWEN4_35B.gdn_index(number),
+            linear: LinearOps {
+                cores: m6.device.capabilities().gpu_cores,
+            },
+        };
+        let most = *chunks.iter().max().unwrap();
+        let scratch = GdnLayer::scratch(&[layer], &m6.device, most).unwrap();
+        let mut states = GdnStates::new(&m6.device, &QWEN4_35B, 1).unwrap();
+        let reference = reference_gdn(&m6, number);
+        let mut want = GdnState::new(&QWEN4_35B);
+        let (mut worst_hidden, mut worst_state) = (0f32, 0f32);
+        for rows in chunks {
+            let count = rows as usize;
+            let mut input = sample(count, HIDDEN, 1.0);
+            input.resize(count.next_multiple_of(8) * HIDDEN, 0.0);
+            let input = m6.device.buffer_with(&to_bf16(&input)).unwrap();
+            let output = m6.bf16(count.next_multiple_of(8) * HIDDEN);
+            let step = states.prefill(0, rows).unwrap();
+            m6.run(|g| layer.prefill(g, &step, &input, &output, &scratch).unwrap());
+            states.keep_prefill(0);
+
+            let packed = read_bf16(&scratch.packed);
+            let hidden = read_bf16(&scratch.hidden);
+            for row in 0..count {
+                let ahead = reference.step(&mut want, &packed[row * STRIDE..][..PACKED]);
+                let got = &hidden[row * VALUES..][..VALUES];
+                worst_hidden = worst_hidden.max(relative_error(got, &ahead, HEAD));
+            }
+            let cell = cell_state(&step.next, &step.layout, layer.index as usize);
+            assert_eq!(cell.history, want.history, "layer {number}, {rows} rows");
+            worst_state = worst_state.max(relative_error(&cell.memory, &want.memory, HEAD * HEAD));
+        }
+
+        let mut input = sample(1, HIDDEN, 1.0);
+        input.resize(8 * HIDDEN, 0.0);
+        let input = m6.device.buffer_with(&to_bf16(&input)).unwrap();
+        let output = m6.bf16(8 * HIDDEN);
+        let block = Block::chains(&m6.device, &[1]).unwrap();
+        let step = states.step(&[0], block).unwrap();
+        m6.run(|g| layer.decode(g, &step, &input, &output, &scratch).unwrap());
+        let ahead = reference.step(&mut want, &read_bf16(&scratch.packed)[..PACKED]);
+        let got = &read_bf16(&scratch.hidden)[..VALUES];
+        worst_hidden = worst_hidden.max(relative_error(got, &ahead, HEAD));
+
+        println!("layer {number}: hidden {worst_hidden:e}, state {worst_state:e}");
+        assert!(worst_hidden <= HIDDEN_ERROR, "layer {number}: hidden");
+        assert!(worst_state <= STATE_ERROR, "layer {number}: state");
+    }
+}

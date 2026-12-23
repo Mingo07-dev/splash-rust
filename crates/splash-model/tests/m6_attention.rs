@@ -1,4 +1,4 @@
-//! M6's attention layers over decode steps, against the CPU attention.
+//! M6's attention layers over decode steps and prompts, against the CPU attention.
 //!
 //! Run: `SPLASH_RUST_M6_GGUF=<path> cargo test -p splash-model --release --test m6_attention -- --ignored`
 
@@ -21,14 +21,33 @@ const WIDTH: usize = 4096;
 const HEAD: usize = 256;
 const KV_HEADS: usize = 2;
 const INDEX_KEY: usize = 128;
-/// Tokens a lane holds: three pages.
-const TOKENS: u32 = 96;
+/// Tokens a lane holds: eight pages.
+const TOKENS: u32 = 256;
 /// Error of a head's row, relative to its norm.
 const KEY_ERROR: f32 = 1e-2;
 const HIDDEN_ERROR: f32 = 1e-2;
 
 /// Rows a lane steps and how many of them it accepts.
 type LaneStep = (u32, u32);
+
+enum Step {
+    Decode(Vec<LaneStep>),
+    /// Rows of the only lane's prompt.
+    Prompt(u32),
+}
+
+impl Step {
+    fn lanes(&self) -> Vec<LaneStep> {
+        match self {
+            Self::Decode(lanes) => lanes.clone(),
+            Self::Prompt(rows) => vec![(*rows, *rows)],
+        }
+    }
+
+    fn rows(&self) -> u32 {
+        self.lanes().iter().map(|l| l.0).sum()
+    }
+}
 
 /// What one step left, its rows and then each lane's.
 #[derive(PartialEq)]
@@ -77,7 +96,7 @@ fn stored_history(step: &KvStep, index: u32, lane: usize, tokens: u32) -> Attent
 }
 
 /// Runs the steps from empty lanes, each on rows of its own.
-fn run(m6: &M6, weights: &AttentionWeights, layer: u32, steps: &[Vec<LaneStep>]) -> Vec<Outcome> {
+fn run(m6: &M6, weights: &AttentionWeights, layer: u32, steps: &[Step]) -> Vec<Outcome> {
     let index = QWEN4_35B.attention_index(layer);
     let layer = AttentionLayer {
         dims: &QWEN4_35B,
@@ -87,26 +106,34 @@ fn run(m6: &M6, weights: &AttentionWeights, layer: u32, steps: &[Vec<LaneStep>])
             cores: m6.device.capabilities().gpu_cores,
         },
     };
-    let count = |lanes: &[LaneStep]| lanes.iter().map(|l| l.0).sum::<u32>();
-    let total: u32 = steps.iter().map(|lanes| count(lanes)).sum();
+    let total: u32 = steps.iter().map(Step::rows).sum();
     let inputs = sample(total as usize, HIDDEN, 1.0);
-    let lanes: Vec<usize> = (0..steps[0].len()).collect();
-    let most = steps.iter().map(|lanes| count(lanes)).max().unwrap();
+    let lanes: Vec<usize> = (0..steps[0].lanes().len()).collect();
+    let most = steps.iter().map(Step::rows).max().unwrap();
     let scratch = AttentionLayer::scratch(&[layer], &m6.device, lanes.len(), most).unwrap();
     let mut states = KvStates::new(&m6.device, &QWEN4_35B, lanes.len(), TOKENS).unwrap();
 
     let mut first = 0;
     let mut outcomes = Vec::new();
-    for lane_steps in steps {
-        let rows: Vec<u32> = lane_steps.iter().map(|l| l.0).collect();
-        let count = count(lane_steps) as usize;
+    for of_lanes in steps {
+        let rows: Vec<u32> = of_lanes.lanes().iter().map(|l| l.0).collect();
+        let count = of_lanes.rows() as usize;
         let mut input = inputs[first * HIDDEN..][..count * HIDDEN].to_vec();
         first += count;
         input.resize(count.next_multiple_of(8) * HIDDEN, 0.0);
         let input = m6.device.buffer_with(&to_bf16(&input)).unwrap();
         let output = m6.bf16(count.next_multiple_of(8) * HIDDEN);
-        let block = Block::chains(&m6.device, &rows).unwrap();
-        let step = states.step(&m6.device, &lanes, block).unwrap();
+        let step = match of_lanes {
+            Step::Decode(_) => {
+                let block = Block::chains(&m6.device, &rows).unwrap();
+                states.step(&m6.device, &lanes, block)
+            }
+            Step::Prompt(rows) => {
+                let block = Block::prompt(&m6.device, *rows).unwrap();
+                states.prefill(&m6.device, 0, block)
+            }
+        };
+        let step = step.unwrap();
         m6.run(|g| {
             step.rope_tables(g);
             layer.decode(g, &step, &input, &output, &scratch).unwrap()
@@ -124,8 +151,13 @@ fn run(m6: &M6, weights: &AttentionWeights, layer: u32, steps: &[Vec<LaneStep>])
             raw_keys: rows_of(&step.raw_keys, INDEX_KEY, raw_from),
             lanes: Vec::new(),
         };
-        let paths: Vec<u32> = lane_steps.iter().map(|l| (1 << l.1) - 1).collect();
-        m6.run(|g| states.accept(&m6.device, g, &step, &paths).unwrap());
+        match of_lanes {
+            Step::Decode(lanes) => {
+                let paths: Vec<u32> = lanes.iter().map(|l| (1 << l.1) - 1).collect();
+                m6.run(|g| states.accept(&m6.device, g, &step, &paths).unwrap());
+            }
+            Step::Prompt(_) => states.keep_prefill(&step),
+        }
         for (lane, of_step) in step.lanes.iter().enumerate() {
             let layout = &step.layout;
             let view = |buffer: &Buffer, at, bytes| read_bf16(&buffer.view(at, bytes).unwrap());
@@ -158,7 +190,7 @@ struct LaneReference {
 /// Checks the steps' rows, pages and indexes, each from what the GPU projected
 /// for it. `tables`: whether the layer's output projection reads a table,
 /// which the attention then fills, from three rows on.
-fn check(m6: &M6, layer: u32, tables: bool, steps: &[Vec<LaneStep>]) {
+fn check(m6: &M6, layer: u32, tables: bool, steps: &[Step]) {
     let weights = attention_weights(m6, layer);
     let linear = LinearOps {
         cores: m6.device.capabilities().gpu_cores,
@@ -174,12 +206,12 @@ fn check(m6: &M6, layer: u32, tables: bool, steps: &[Vec<LaneStep>]) {
     let checked: Vec<usize> = (0..HIDDEN).step_by(7).collect();
     let name = format!("blk.{layer}.attn_output.weight");
     let dense = m6.stored(&name, WIDTH, checked.iter().copied());
-    let mut lanes = vec![LaneReference::default(); steps[0].len()];
+    let mut lanes = vec![LaneReference::default(); steps[0].lanes().len()];
     let (mut worst_hidden, mut worst_key, mut worst_index) = (0f32, 0f32, 0f32);
-    for (number, (lane_steps, outcome)) in steps.iter().zip(&outcomes).enumerate() {
+    for (number, (of_lanes, outcome)) in steps.iter().zip(&outcomes).enumerate() {
         let label = format!("layer {layer}, step {number}");
         let mut first = 0;
-        for (lane, &(rows, accepted)) in lane_steps.iter().enumerate() {
+        for (lane, &(rows, accepted)) in of_lanes.lanes().iter().enumerate() {
             let label = format!("{label}, lane {lane}");
             let LaneReference { history, raw_keys } = &mut lanes[lane];
             let committed = history.keys.len();
@@ -235,7 +267,7 @@ fn check(m6: &M6, layer: u32, tables: bool, steps: &[Vec<LaneStep>]) {
 fn raw_indexer_keys_are_the_projected_rows() {
     let m6 = M6::open();
     let weights = attention_weights(&m6, 3);
-    let steps = [vec![(5, 5)]];
+    let steps = [Step::Decode(vec![(5, 5)])];
     let outcome = &run(&m6, &weights, 3, &steps)[0];
     let outputs: Vec<usize> = (0..INDEX_KEY).collect();
     let dense = m6.stored("blk.3.indexer.k_proj.weight", HIDDEN, 0..INDEX_KEY);
@@ -251,9 +283,29 @@ fn raw_indexer_keys_are_the_projected_rows() {
 fn single_rows_then_blocks_attend_across_pages() {
     let m6 = M6::open();
     // Single rows over the first page's end, a block over the second's.
-    let mut steps = vec![vec![(1, 1)]; 35];
-    steps.extend([(8, 5), (3, 3), (16, 10), (2, 2), (16, 16), (7, 1), (9, 9)].map(|s| vec![s]));
+    let mut lanes = vec![(1, 1); 35];
+    lanes.extend([(8, 5), (3, 3), (16, 10), (2, 2), (16, 16), (7, 1), (9, 9)]);
+    let steps: Vec<Step> = lanes.iter().map(|&l| Step::Decode(vec![l])).collect();
     check(&m6, 3, true, &steps);
+}
+
+#[test]
+#[ignore = "needs the M6 GGUF (SPLASH_RUST_M6_GGUF)"]
+fn a_prompt_goes_into_the_pages_at_once() {
+    let m6 = M6::open();
+    let decode = |rows, accepted| Step::Decode(vec![(rows, accepted)]);
+    // Chunks that leave a block open, end one, and end none.
+    let steps = [
+        Step::Prompt(42),
+        Step::Prompt(130),
+        Step::Prompt(1),
+        Step::Prompt(33),
+        decode(5, 3),
+        Step::Prompt(2),
+        decode(16, 16),
+    ];
+    check(&m6, 3, true, &steps);
+    check(&m6, 11, false, &steps);
 }
 
 #[test]
@@ -265,7 +317,8 @@ fn lanes_of_one_step_keep_to_their_own_pages() {
         vec![(12, 9), (1, 1), (3, 3)],
         vec![(2, 2), (16, 16), (14, 1)],
         vec![(1, 1), (5, 4), (1, 1)],
-    ];
+    ]
+    .map(Step::Decode);
     // Q8_0 output planes, then F16 ones, which read rows and no table.
     check(&m6, 7, true, &steps);
     check(&m6, 11, false, &steps);

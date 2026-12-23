@@ -1,7 +1,8 @@
-//! The rows of a decode step: each lane's block of them.
+//! The rows of a step: each lane's block of them, or a part of one's prompt.
 //!
 //! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
-//! runtime/metal/abi/VerifyTree.h (Apache-2.0; see NOTICE). Changes: only chains.
+//! runtime/metal/abi/VerifyTree.h (Apache-2.0; see NOTICE). Changes: only chains
+//! and prompts.
 
 use splash_metal::{Buffer, Device};
 
@@ -14,14 +15,16 @@ pub const MAX_BLOCK_ROWS: u32 = 16;
 const NO_PARENT: u32 = 0xFFFF;
 
 /// The blocks of a step's lanes, one after another, each row following the one
-/// before it.
+/// before it. A prompt's rows are all kept, so they are no tree to choose from
+/// and may be any number.
 #[derive(Clone, Debug)]
 pub struct Block {
     lanes: Vec<LaneRows>,
     /// `SplashLaneRows` a lane.
     pub(super) lane_rows: Buffer,
-    /// `SplashTreeRow` a row.
+    /// `SplashTreeRow` a row; of a prompt, which has none, any buffer.
     pub(super) tree: Buffer,
+    prompt: bool,
 }
 
 impl Block {
@@ -51,7 +54,26 @@ impl Block {
             lanes,
             lane_rows: device.buffer_with(&lane_rows)?,
             tree: device.buffer_with(&tree)?,
+            prompt: false,
         })
+    }
+
+    /// One lane's next `rows` rows of a prompt.
+    pub fn prompt(device: &Device, rows: u32) -> Result<Self> {
+        if rows == 0 {
+            return Err(ModelError::Unsupported("a prompt of no rows".into()));
+        }
+        let lane_rows = device.buffer_with(&[0, rows])?;
+        Ok(Self {
+            lanes: vec![LaneRows { first: 0, rows }],
+            tree: lane_rows.clone(),
+            lane_rows,
+            prompt: true,
+        })
+    }
+
+    pub fn is_prompt(&self) -> bool {
+        self.prompt
     }
 
     pub fn lanes(&self) -> &[LaneRows] {

@@ -229,6 +229,49 @@ impl PleStates {
         tokens: &[u32],
         block: Block,
     ) -> Result<PleStep> {
+        let inputs = self.convolution_input.clone();
+        let step = self.rows_after(device, table, lanes, tokens, block, inputs)?;
+        for of_step in &step.lanes {
+            self.lanes[of_step.lane].stepped = of_step.tokens.len();
+        }
+        Ok(step)
+    }
+
+    /// The next rows of a lane's prompt, those of a [`Block::prompt`], which
+    /// hold `tokens`. Its layer writes the next history;
+    /// [`Self::keep_prefill`] keeps it.
+    pub fn prefill(
+        &mut self,
+        device: &Device,
+        table: &PleTable<'_>,
+        lane: usize,
+        tokens: &[u32],
+        block: Block,
+    ) -> Result<PleStep> {
+        let bytes = tokens.len() * self.dims.stream_width() as usize * 2;
+        let inputs = device.buffer(bytes, Storage::Private)?;
+        let step = self.rows_after(device, table, &[lane], tokens, block, inputs)?;
+        self.lanes[lane].stepped = 0;
+        Ok(step)
+    }
+
+    /// Goes on from the rows of the last [`Self::prefill`].
+    pub fn keep_prefill(&mut self, step: &PleStep) {
+        for of_step in &step.lanes {
+            self.go_on(of_step.lane, &of_step.tokens);
+        }
+    }
+
+    /// Rows of `lanes` after their tokens, whose convolution reads `inputs`.
+    fn rows_after(
+        &self,
+        device: &Device,
+        table: &PleTable<'_>,
+        lanes: &[usize],
+        tokens: &[u32],
+        block: Block,
+        inputs: Buffer,
+    ) -> Result<PleStep> {
         let distinct = (1..lanes.len()).all(|i| !lanes[..i].contains(&lanes[i]));
         let known = lanes.iter().all(|&l| l < self.lanes.len());
         let matched = lanes.len() == block.lanes().len() && tokens.len() == block.rows() as usize;
@@ -251,17 +294,13 @@ impl PleStates {
             });
         }
         let slots: Vec<u32> = (0..rows.len() as u32).collect();
-        let step = PleStep {
+        Ok(PleStep {
             block,
             table_rows: device.buffer_with(&table.gather(&rows))?,
             slots: device.buffer_with(&slots)?,
-            convolution_input: self.convolution_input.clone(),
+            convolution_input: inputs,
             lanes: steps,
-        };
-        for of_step in &step.lanes {
-            self.lanes[of_step.lane].stepped = of_step.tokens.len();
-        }
-        Ok(step)
+        })
     }
 
     /// Keeps rows of each lane of the last step, a bit each: a path from its
@@ -287,17 +326,21 @@ impl PleStates {
             )));
         }
         ngram_commit(graph, &self.dims, step, &device.buffer_with(paths)?);
-        let context = self.dims.ple_ngram as usize - 1;
         for (of_step, path) in step.lanes.iter().zip(paths) {
-            let lane = &mut self.lanes[of_step.lane];
-            let accepted = &of_step.tokens[..path.count_ones() as usize];
-            lane.before.extend(accepted);
-            let old = lane.before.len().saturating_sub(context);
-            lane.before.drain(..old);
-            lane.turn = 1 - lane.turn;
-            lane.stepped = 0;
+            self.go_on(of_step.lane, &of_step.tokens[..path.count_ones() as usize]);
         }
         Ok(())
+    }
+
+    /// Turns a lane to its next history, after `tokens` more.
+    fn go_on(&mut self, lane: usize, tokens: &[u32]) {
+        let context = self.dims.ple_ngram as usize - 1;
+        let lane = &mut self.lanes[lane];
+        lane.before.extend(tokens);
+        let old = lane.before.len().saturating_sub(context);
+        lane.before.drain(..old);
+        lane.turn = 1 - lane.turn;
+        lane.stepped = 0;
     }
 }
 
@@ -408,6 +451,23 @@ mod tests {
             for path in [0, 0b10, 0b101, 0b111] {
                 assert!(advance(&[0], &[2], &[path]).is_err(), "{path:#b}");
             }
+        }
+
+        #[test]
+        fn a_prompt_is_kept_whole() {
+            let device = Device::new().unwrap();
+            let bytes = [0; 72];
+            let table = table(&bytes);
+            let mut states = PleStates::new(&device, &QWEN4_35B, 1).unwrap();
+            let tokens: Vec<u32> = (100..140).collect();
+            let block = Block::prompt(&device, 40).unwrap();
+            let step = states.prefill(&device, &table, 0, &tokens, block).unwrap();
+            let mut graph = CommandGraph::new();
+            let refused = states.accept(&device, &mut graph, &step, &[1]);
+            assert!(refused.is_err(), "a prompt has no path");
+            states.keep_prefill(&step);
+            assert_eq!(states.lanes[0].before, [138, 139]);
+            assert_eq!(states.lanes[0].turn, 1);
         }
     }
 }

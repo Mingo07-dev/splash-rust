@@ -2,7 +2,7 @@
 //! adds its branch to each stream by an injection weight.
 //!
 //! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
-//! runtime/ops/HyperConnection.cpp (Apache-2.0; see NOTICE). Changes: only decode's rows at a
+//! runtime/ops/HyperConnection.cpp (Apache-2.0; see NOTICE). Changes: only a
 //! hidden width of 2048; the low-rank projections between the dispatches are
 //! the caller's.
 
@@ -11,12 +11,13 @@ use splash_metal::{Buffer, CommandGraph, Device, PipelineKey, Size3, Storage};
 use super::{GROUP_THREADS, dispatch};
 use crate::{ModelError, Result};
 
-/// The most rows of one mix.
-const MAX_ROWS: u32 = 64;
 /// The hidden width the norm kernels are built for.
 const HIDDEN: u32 = 2048;
 /// Residual streams the kernels take.
 const STREAMS: u32 = 4;
+/// The most rows normalized with a threadgroup for each stream; the kernel for
+/// more (a prompt's) sums the injection logits in another order.
+const STREAM_ROWS: u32 = 64;
 
 /// `HyperConnectionParams`.
 #[repr(C)]
@@ -45,15 +46,19 @@ struct StreamMeanParams {
 /// it as they find it: zero.
 #[derive(Clone, Debug)]
 pub struct HyperScratch {
+    rows: u32,
     partials: Buffer,
     counters: Buffer,
 }
 
 impl HyperScratch {
-    pub fn new(device: &Device) -> Result<Self> {
-        let partials = (MAX_ROWS * STREAMS * STREAMS) as usize * size_of::<f32>();
-        let counters = MAX_ROWS as usize * size_of::<u32>();
+    /// Scratch for mixes of up to `rows` rows.
+    pub fn new(device: &Device, rows: u32) -> Result<Self> {
+        let summed = rows.min(STREAM_ROWS);
+        let partials = (summed * STREAMS * STREAMS) as usize * size_of::<f32>();
+        let counters = summed as usize * size_of::<u32>();
         Ok(Self {
+            rows,
             partials: device.buffer(partials, Storage::Shared)?,
             counters: device.buffer(counters, Storage::Shared)?,
         })
@@ -100,7 +105,7 @@ impl HyperOps {
         scratch: &HyperScratch,
         rows: u32,
     ) -> Result<()> {
-        if rows > MAX_ROWS {
+        if rows > scratch.rows {
             return Err(ModelError::Unsupported(format!("a mix of {rows} rows")));
         }
         if mix.weights.is_none() && (mix.branch.is_some() || mix.inject.is_some()) {
@@ -108,36 +113,41 @@ impl HyperOps {
                 "a mix without its branch weights".into(),
             ));
         }
-        // One row a group while that leaves no more than four groups a core.
-        let group_rows = if rows * STREAMS <= 4 * self.cores {
-            1
-        } else {
-            2
-        };
         let combine = if mix.branch.is_some() { "combine_" } else { "" };
         // The kernel reads nothing from the arguments a mix lacks.
         let unused = mix.norm;
-        let (partials, counters) = match mix.inject {
-            Some(_) => (&scratch.partials, &scratch.counters),
-            None => (unused, unused),
-        };
-        let buffers = [
+        let mut buffers = [
             mix.streams,
             mix.norm,
             mix.inject.unwrap_or(unused),
             mix.normalized,
             mix.weights.unwrap_or(unused),
             mix.branch.unwrap_or(unused),
-            partials,
-            counters,
-        ];
+        ]
+        .map(Buffer::clone)
+        .to_vec();
+        let (shape, groups) = if rows > STREAM_ROWS {
+            ("loaded".to_owned(), Size3::linear(rows))
+        } else {
+            let (partials, counters) = match mix.inject {
+                Some(_) => (&scratch.partials, &scratch.counters),
+                None => (unused, unused),
+            };
+            buffers.extend([partials.clone(), counters.clone()]);
+            // One row a group while that leaves no more than four groups a core.
+            let group_rows = if rows * STREAMS <= 4 * self.cores {
+                1
+            } else {
+                2
+            };
+            let groups = Size3::new(STREAMS, rows.div_ceil(group_rows), 1);
+            (format!("streams{group_rows}"), groups)
+        };
         graph.push(dispatch(
-            PipelineKey::new(format!(
-                "hyper_connection_{combine}norm_streams{group_rows}_{HIDDEN}"
-            )),
-            buffers.map(Buffer::clone).to_vec(),
+            PipelineKey::new(format!("hyper_connection_{combine}norm_{shape}_{HIDDEN}")),
+            buffers,
             &self.params(rows, mix.inject.is_some()),
-            Size3::new(STREAMS, rows.div_ceil(group_rows), 1),
+            groups,
             GROUP_THREADS,
         ));
         Ok(())

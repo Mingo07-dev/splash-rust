@@ -1,9 +1,9 @@
-//! Projections: quantized weights on the decode tiles, float weights as they
-//! are.
+//! Projections: quantized weights on the decode and prefill tiles, float
+//! weights as they are.
 //!
 //! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
 //! runtime/ops/Linear.cpp and LinearGguf.cpp (Apache-2.0; see NOTICE).
-//! Changes: only the Apple7/8 tiles of up to 32 rows, one tensor a dispatch.
+//! Changes: only the Apple7/8 tiles, one tensor a dispatch.
 //! Tensors that share an input take the tile and K splits of their joint width,
 //! as upstream's fused dispatch does, so that they sum in the same order.
 
@@ -13,7 +13,7 @@ use splash_metal::{Buffer, CommandGraph, Device, Dispatch, PipelineKey, Size3, S
 use super::{GROUP_THREADS, dispatch};
 use crate::quant::TILE_ROWS;
 use crate::qwen4::weights::{Floats, Planes};
-use crate::selection::{DecodeTile, LANE_ROWS, decode_tile};
+use crate::selection::{LANE_ROWS, LinearTile, PREFILL_ROWS, linear_tile};
 use crate::{ModelError, Result};
 
 /// Outputs a column tile's threadgroup computes.
@@ -22,6 +22,7 @@ const COLUMN_OUTPUTS: u32 = 32;
 const PREPARE_INPUTS: u32 = 32;
 const REGISTER_THREADS: u32 = 128;
 const MMA_THREADS: u32 = 64;
+const PREFILL_THREADS: u32 = 128;
 /// Outputs and rows a float projection's threadgroup computes.
 const FLOAT_OUTPUTS: u32 = 8;
 const FLOAT_ROWS: u32 = 32;
@@ -47,6 +48,24 @@ struct DecodeParams {
     out_stride: u32,
     out_offset: u32,
     spread: u32,
+}
+
+/// `GgufPrefillParams`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PrefillParams {
+    input_size: u32,
+    rows: u32,
+    out_stride: u32,
+    out_offset: u32,
+}
+
+/// `GgufPrefillSplitParams`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PrefillSplitParams {
+    prefill: PrefillParams,
+    splits: u32,
 }
 
 /// `GgufFloatParams`: up to two projections of the same input.
@@ -191,26 +210,33 @@ impl LinearOps {
             }
         };
         Ok(match self.tile(segments, shape, rows)? {
-            DecodeTile::Column => ScratchSize::default(),
-            DecodeTile::Register { lanes, splits } => ScratchSize {
+            LinearTile::Column => ScratchSize::default(),
+            LinearTile::Register { lanes, splits } => ScratchSize {
                 table: floats(lanes * LANE_ROWS * shape.inputs),
                 sums: floats(lanes * LANE_ROWS * (shape.inputs / 16 + shape.inputs / 32)),
                 ..split(lanes, splits)
             },
-            DecodeTile::Mma { lanes, splits } => split(lanes, splits),
+            LinearTile::Mma { lanes, splits } => split(lanes, splits),
+            LinearTile::Prefill { splits: 1, .. } => ScratchSize::default(),
+            LinearTile::Prefill { tiles, splits } => ScratchSize {
+                partials: floats(splits * tiles * PREFILL_ROWS * columns),
+                counters: floats(tiles * columns / TILE_ROWS),
+                ..ScratchSize::default()
+            },
         })
     }
 
     /// Whether `rows` rows of the projection read the scratch's table.
     pub fn takes_table(&self, segments: &[&Planes], rows: u32) -> Result<bool> {
         let tile = self.tile(segments, Shape::of(segments)?, rows)?;
-        Ok(matches!(tile, DecodeTile::Register { .. }))
+        Ok(matches!(tile, LinearTile::Register { .. }))
     }
 
     /// `target = input * weights` for `rows` rows, where each target row holds
-    /// the outputs of every segment in turn. From three rows on the input and
-    /// target must hold whole lanes of [`LANE_ROWS`] rows; what the rows past
-    /// `rows` hold is computed and left there.
+    /// the outputs of every segment in turn. From three rows to the most the
+    /// decode tiles take, the input and target must hold whole lanes of
+    /// [`LANE_ROWS`] rows; what the rows past `rows` hold is computed and left
+    /// there.
     pub fn project(
         &self,
         graph: &mut CommandGraph,
@@ -229,8 +255,8 @@ impl LinearOps {
         let shape = Shape::of(segments)?;
         let tile = self.tile(segments, shape, rows)?;
         let held_rows = match tile {
-            DecodeTile::Column => rows,
-            DecodeTile::Register { lanes, .. } | DecodeTile::Mma { lanes, .. } => lanes * LANE_ROWS,
+            LinearTile::Column | LinearTile::Prefill { .. } => rows,
+            LinearTile::Register { lanes, .. } | LinearTile::Mma { lanes, .. } => lanes * LANE_ROWS,
         };
         let suffix = if target.is_f32()? { "_f32" } else { "" };
         let value = if target.is_f32()? { 4 } else { 2 };
@@ -247,12 +273,12 @@ impl LinearOps {
                 return Err(ModelError::Unsupported("an input of partial lanes".into()));
             }
             Input::Rows(buffer) => Some(buffer),
-            Input::Table if !matches!(tile, DecodeTile::Register { .. }) => {
+            Input::Table if !matches!(tile, LinearTile::Register { .. }) => {
                 return Err(ModelError::Unsupported("a table without its tile".into()));
             }
             Input::Table => None,
         };
-        if let (DecodeTile::Register { lanes, .. }, Some(input)) = (tile, input) {
+        if let (LinearTile::Register { lanes, .. }, Some(input)) = (tile, input) {
             graph.push(prepare(input, shape.inputs, lanes, scratch));
         }
         let mut out_offset = 0;
@@ -266,11 +292,14 @@ impl LinearOps {
                 scratch,
             };
             graph.push(match (tile, input) {
-                (DecodeTile::Column, Some(input)) => segment.column(input, rows),
-                (DecodeTile::Mma { lanes, splits }, Some(input)) => {
+                (LinearTile::Column, Some(input)) => segment.column(input, rows),
+                (LinearTile::Mma { lanes, splits }, Some(input)) => {
                     segment.mma(input, lanes, splits)
                 }
-                (DecodeTile::Register { lanes, splits }, _) => segment.register(lanes, splits),
+                (LinearTile::Prefill { tiles, splits }, Some(input)) => {
+                    segment.prefill(input, rows, tiles, splits)
+                }
+                (LinearTile::Register { lanes, splits }, _) => segment.register(lanes, splits),
                 (_, None) => unreachable!("only the register tile reads the table"),
             });
             out_offset += weights.rows;
@@ -278,9 +307,9 @@ impl LinearOps {
         Ok(())
     }
 
-    fn tile(&self, segments: &[&Planes], shape: Shape, rows: u32) -> Result<DecodeTile> {
+    fn tile(&self, segments: &[&Planes], shape: Shape, rows: u32) -> Result<LinearTile> {
         let formats: Vec<_> = segments.iter().map(|s| s.format).collect();
-        decode_tile(&formats, rows, shape.outputs, shape.inputs, self.cores).ok_or_else(|| {
+        linear_tile(&formats, rows, shape.outputs, shape.inputs, self.cores).ok_or_else(|| {
             let names: Vec<_> = formats.iter().map(|f| f.name).collect();
             ModelError::Unsupported(format!(
                 "{rows} rows by {} {} x {} weights",
@@ -365,6 +394,32 @@ impl Segment<'_> {
     fn mma(&self, input: &Buffer, lanes: u32, splits: u32) -> Dispatch {
         let kernel = format!("mma_{}_m{}", self.weights.format.name, lanes * LANE_ROWS);
         self.decode(&kernel, &[input], splits, MMA_THREADS)
+    }
+
+    fn prefill(&self, input: &Buffer, rows: u32, tiles: u32, splits: u32) -> Dispatch {
+        let format = self.weights.format.name;
+        let mut buffers = vec![input.clone()];
+        buffers.extend(self.weights_to_counters());
+        let params = PrefillParams {
+            input_size: self.weights.columns,
+            rows,
+            out_stride: self.out_stride,
+            out_offset: self.out_offset,
+        };
+        let groups = Size3::new(tiles, self.weights.rows / TILE_ROWS, splits);
+        let kernel = |split: &str| {
+            PipelineKey::new(format!("gguf_prefill_mma_{split}{format}_a{}", self.suffix))
+        };
+        if splits == 1 {
+            // Without splits there are no partials and counters.
+            buffers.truncate(5);
+            return dispatch(kernel(""), buffers, &params, groups, PREFILL_THREADS);
+        }
+        // The epilogue's operand, which a plain one lacks.
+        buffers.push(self.target.clone());
+        let prefill = params;
+        let params = PrefillSplitParams { prefill, splits };
+        dispatch(kernel("split_"), buffers, &params, groups, PREFILL_THREADS)
     }
 
     fn decode(&self, kernel: &str, inputs: &[&Buffer], splits: u32, threads: u32) -> Dispatch {

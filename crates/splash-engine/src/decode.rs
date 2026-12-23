@@ -6,6 +6,10 @@ use splash_model::ops::MAX_BLOCK_ROWS;
 use splash_model::qwen4::graph::{Model, Scratch, States};
 use splash_model::reference::argmax;
 
+/// Rows of a prompt's steps, as upstream's: another size rounds otherwise, and
+/// smaller ones are slower (670 tokens/s with 512 rows, 740 with 2048).
+const PROMPT_ROWS: u32 = 2048;
+
 /// Why a generation ended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Finish {
@@ -29,13 +33,13 @@ impl<'a> Sequence<'a> {
         Ok(Self {
             device,
             model,
-            scratch: model.scratch(device, 1, MAX_BLOCK_ROWS)?,
+            scratch: model.scratch(device, 1, tokens.clamp(MAX_BLOCK_ROWS, PROMPT_ROWS))?,
             states: States::new(device, &model.dims, 1, tokens)?,
         })
     }
 
-    /// Appends `tokens`, in steps of as many rows as a decode step takes, and
-    /// returns the likeliest token after them.
+    /// Appends `tokens` and returns the likeliest token after them. Many take
+    /// a prompt's steps, but only before the first decode step.
     ///
     /// # Panics
     ///
@@ -43,13 +47,29 @@ impl<'a> Sequence<'a> {
     pub fn feed(&mut self, tokens: &[u32]) -> Result<u32> {
         assert!(!tokens.is_empty(), "no tokens to feed");
         let mut last = 0;
-        for tokens in tokens.chunks(MAX_BLOCK_ROWS as usize) {
-            self.step(tokens)?;
-            last = tokens.len() - 1;
+        if tokens.len() > 1 && self.states.takes_prompt(0) {
+            for tokens in tokens.chunks(PROMPT_ROWS as usize) {
+                self.prompt(tokens)?;
+            }
+        } else {
+            for tokens in tokens.chunks(MAX_BLOCK_ROWS as usize) {
+                self.step(tokens)?;
+                last = tokens.len() - 1;
+            }
         }
         let row = self.model.dims.vocabulary as usize * size_of::<f32>();
         let logits = self.scratch.logits.view(last * row, row)?;
         Ok(argmax(&logits.read::<f32>()?))
+    }
+
+    fn prompt(&mut self, tokens: &[u32]) -> Result<()> {
+        let (device, states) = (self.device, &mut self.states);
+        let step = self.model.prompt(device, states, 0, tokens)?;
+        let mut graph = CommandGraph::new();
+        self.model.decode(&mut graph, &step, &self.scratch)?;
+        device.run(&graph)?;
+        states.keep_prompt(&step);
+        Ok(())
     }
 
     fn step(&mut self, tokens: &[u32]) -> Result<()> {

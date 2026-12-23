@@ -13,7 +13,7 @@ use common::*;
 use splash_gguf::TensorType;
 use splash_model::float::bf16_round;
 use splash_model::qwen4::dimensions::QWEN4_35B;
-use splash_model::qwen4::graph::{Model, Scratch, States};
+use splash_model::qwen4::graph::{Model, Scratch, States, Step};
 use splash_model::qwen4::ple::PleTable;
 use splash_model::qwen4::weights::{HyperWeights, MixerWeights, Planes};
 use splash_model::reference::{self, Attention, AttentionHistory, Gdn, GdnState, Ple};
@@ -196,6 +196,51 @@ fn streams_after(model: &Model, layer: usize, scratch: &Scratch, rows: usize) ->
         .collect()
 }
 
+/// Runs the first layers of a step: the streams each leaves.
+fn streams_of(
+    m6: &M6,
+    model: &Model,
+    step: &Step,
+    scratch: &Scratch,
+    layers: usize,
+) -> Vec<Vec<f32>> {
+    m6.run(|g| model.embed(g, step, scratch));
+    let run = |layer| {
+        m6.run(|g| model.decode_layer(g, layer, step, scratch).unwrap());
+        streams_after(model, layer, scratch, step.block.rows() as usize)
+    };
+    (0..layers).map(run).collect()
+}
+
+/// The chunks of a prompt one after another through the first `layers`,
+/// against a chain on its own streams.
+fn check_prompt(m6: &M6, model: &Model, chunks: &[&[u32]], layers: usize) {
+    let device = &m6.device;
+    let tokens = chunks.concat();
+    let rows = tokens.len() as u32;
+    let scratch = model.scratch(device, 1, rows).unwrap();
+    let mut states = States::new(device, &model.dims, 1, rows).unwrap();
+    let mut got = vec![Vec::new(); layers];
+    for chunk in chunks {
+        let step = model.prompt(device, &mut states, 0, chunk).unwrap();
+        let streams = streams_of(m6, model, &step, &scratch, layers);
+        for (got, streams) in got.iter_mut().zip(streams) {
+            got.extend(streams);
+        }
+        states.keep_prompt(&step);
+    }
+    let mut chain = Chain::new(m6, model, layers as u32, &tokens);
+    let mut want: Vec<Vec<f32>> = tokens.iter().map(|&t| chain.embed(t)).collect();
+    for (layer, got) in got.iter().enumerate() {
+        for (token, row) in want.iter_mut().enumerate() {
+            *row = chain.layer(layer, token, std::mem::take(row));
+        }
+        let error = relative_error(got, &want.concat(), HIDDEN);
+        println!("a prompt of {rows} rows, layer {layer}: streams {error:e}");
+        assert!(error <= ERROR, "prompt, layer {layer}: {error}");
+    }
+}
+
 /// Steps the tokens of each lane at once through the first `layers`, the GPU
 /// and a chain a lane each on their own streams, and through the head after
 /// the last layer.
@@ -219,14 +264,12 @@ fn check(m6: &M6, model: &Model, lanes: &[&[u32]], layers: usize) {
         .map(|&(lane, token)| chains[lane].embed(lanes[lane][token]))
         .collect();
     let case = format!("{} lanes, {rows} rows", lanes.len());
-    m6.run(|g| model.embed(g, &step, &scratch));
-    for layer in 0..layers {
-        m6.run(|g| model.decode_layer(g, layer, &step, &scratch).unwrap());
+    let streams = streams_of(m6, model, &step, &scratch, layers);
+    for (layer, got) in streams.iter().enumerate() {
         for (&(lane, token), row) in places.iter().zip(&mut want) {
             *row = chains[lane].layer(layer, token, std::mem::take(row));
         }
-        let got = streams_after(model, layer, &scratch, rows);
-        let error = relative_error(&got, &want.concat(), HIDDEN);
+        let error = relative_error(got, &want.concat(), HIDDEN);
         println!("{case}, layer {layer}: streams {error:e}");
         assert!(error <= ERROR, "{case}, layer {layer}: {error}");
     }
@@ -252,6 +295,8 @@ fn layers_and_logits_match_the_reference_chain() {
     // More rows than the n-gram convolution's reach of nine.
     let text = [29664, 22413, 6436, 11, 271, 40, 1044, 4237, 310, 3668, 364];
     check(&m6, &model, &[&text], 4);
+    // The second chunk reads the first's n-grams, state and keys.
+    check_prompt(&m6, &model, &[&text[..6], &text[6..]], 4);
     // A lane's rows do not depend on its neighbour's.
     let other = [40, 1044, 4237, 29664, 22413];
     check(&m6, &model, &[&text, &other], 4);

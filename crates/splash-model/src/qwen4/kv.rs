@@ -128,8 +128,8 @@ pub struct KvStep {
     /// The rows' raw indexer keys, and the keys of the blocks they complete.
     pub raw_keys: Buffer,
     pub block_keys: Buffer,
-    /// `BlockIndexerBlock` of the blocks each lane's rows may complete,
-    /// [`Self::LANE_BLOCKS`] a lane.
+    /// `BlockIndexerBlock` of the blocks each lane's rows may complete, in a
+    /// decode step [`Self::LANE_BLOCKS`] a lane.
     pub blocks: Buffer,
     pub inverse_frequencies: Buffer,
     /// The rows' rotary tables, which [`Self::rope_tables`] fills.
@@ -139,7 +139,7 @@ pub struct KvStep {
 }
 
 impl KvStep {
-    /// Blocks a lane's rows may end in.
+    /// Blocks a lane's rows of a decode step may end in.
     pub const LANE_BLOCKS: u32 = MAX_BLOCK_ROWS / 4 + 1;
 
     /// Fills the tables all layers of the graph read; before the first one.
@@ -180,11 +180,35 @@ pub struct KvStates {
     extent: Buffer,
     lane_pages: u32,
     lanes: Vec<Lane>,
+    inverse_frequencies: Buffer,
+    /// What the rows of all decode steps share.
+    rows: RowBuffers,
+}
+
+/// What the layers compute for a step's rows.
+#[derive(Clone, Debug)]
+struct RowBuffers {
+    /// Rows a layer's part of the keys holds.
+    rows: u32,
     raw_keys: Buffer,
     block_keys: Buffer,
-    inverse_frequencies: Buffer,
     cosine: Buffer,
     sine: Buffer,
+}
+
+impl RowBuffers {
+    fn new(device: &Device, layout: &KvLayout, rows: u32) -> Result<Self> {
+        let shared = |bytes: usize| device.buffer(bytes, Storage::Shared);
+        let keys = || shared((layout.layers * rows) as usize * layout.index_key);
+        let rope = || shared((rows * TARGET_PAIRS) as usize * size_of::<f32>());
+        Ok(Self {
+            rows,
+            raw_keys: keys()?,
+            block_keys: keys()?,
+            cosine: rope()?,
+            sine: rope()?,
+        })
+    }
 }
 
 impl KvStates {
@@ -225,18 +249,12 @@ impl KvStates {
                 stepped: 0,
             })
         };
-        let rows = lanes * MAX_BLOCK_ROWS as usize;
-        let keys = || shared(layout.layers as usize * rows * layout.index_key);
-        let rope = || shared(rows * TARGET_PAIRS as usize * size_of::<f32>());
         Ok(Self {
             layout,
             lane_pages,
             lanes: (0..lanes).map(lane).collect::<Result<_>>()?,
-            raw_keys: keys()?,
-            block_keys: keys()?,
             inverse_frequencies: device.buffer_with(&dims.inverse_frequencies())?,
-            cosine: rope()?,
-            sine: rope()?,
+            rows: RowBuffers::new(device, &layout, lanes as u32 * MAX_BLOCK_ROWS)?,
             extent,
         })
     }
@@ -250,6 +268,39 @@ impl KvStates {
     /// [`Self::accept`], another step of a lane replaces this one. All steps
     /// share the buffers of their rows' keys and tables.
     pub fn step(&mut self, device: &Device, lanes: &[usize], block: Block) -> Result<KvStep> {
+        let step = self.rows_after(device, lanes, block, self.rows.clone())?;
+        for (&index, rows) in lanes.iter().zip(step.block.lanes()) {
+            self.lanes[index].stepped = rows.rows;
+        }
+        Ok(step)
+    }
+
+    /// The next rows of a lane's prompt, those of a [`Block::prompt`]. Its
+    /// layers write what the lane carries on; [`Self::keep_prefill`] keeps it.
+    pub fn prefill(&mut self, device: &Device, lane: usize, block: Block) -> Result<KvStep> {
+        let rows = RowBuffers::new(device, &self.layout, block.rows())?;
+        let step = self.rows_after(device, &[lane], block, rows)?;
+        self.lanes[lane].stepped = 0;
+        Ok(step)
+    }
+
+    /// Goes on from the rows of the last [`Self::prefill`].
+    pub fn keep_prefill(&mut self, step: &KvStep) {
+        for (of_step, rows) in step.lanes.iter().zip(step.block.lanes()) {
+            let lane = &mut self.lanes[of_step.lane];
+            lane.committed = of_step.committed + rows.rows;
+            lane.turn = 1 - lane.turn;
+        }
+    }
+
+    /// Rows of `lanes` after their tokens, computed in `buffers`.
+    fn rows_after(
+        &self,
+        device: &Device,
+        lanes: &[usize],
+        block: Block,
+        buffers: RowBuffers,
+    ) -> Result<KvStep> {
         let distinct = (1..lanes.len()).all(|i| !lanes[..i].contains(&lanes[i]));
         let known = lanes.iter().all(|&l| l < self.lanes.len());
         if !distinct || !known || lanes.len() != block.lanes().len() {
@@ -258,6 +309,11 @@ impl KvStates {
             )));
         }
         let held = self.lane_pages * PAGE_TOKENS;
+        let lane_blocks = if block.is_prompt() {
+            block.rows() / self.layout.block_tokens + 1
+        } else {
+            KvStep::LANE_BLOCKS
+        };
         let mut steps = Vec::with_capacity(lanes.len());
         let (mut positions, mut blocks) = (Vec::new(), Vec::new());
         for (&index, rows) in lanes.iter().zip(block.lanes()) {
@@ -272,7 +328,7 @@ impl KvStates {
             positions.extend((committed..committed + rows.rows).flat_map(|p| [p; 3]));
             // A block's record: its first token's position and rotary axes.
             let open = committed / self.layout.block_tokens;
-            let of_lane = open..open + KvStep::LANE_BLOCKS;
+            let of_lane = open..open + lane_blocks;
             blocks.extend(of_lane.flat_map(|b| [b * self.layout.block_tokens; 4]));
             steps.push(KvLaneStep {
                 lane: index,
@@ -283,25 +339,21 @@ impl KvStates {
                 next_pending: lane.pending[1 - lane.turn].clone(),
             });
         }
-        let step = KvStep {
+        Ok(KvStep {
             layout: self.layout,
             extent: self.extent.clone(),
             lane_pages: self.lane_pages,
             lanes: steps,
-            layer_rows: self.lanes.len() as u32 * MAX_BLOCK_ROWS,
-            raw_keys: self.raw_keys.clone(),
-            block_keys: self.block_keys.clone(),
+            layer_rows: buffers.rows,
+            raw_keys: buffers.raw_keys,
+            block_keys: buffers.block_keys,
             blocks: device.buffer_with(&blocks)?,
             inverse_frequencies: self.inverse_frequencies.clone(),
-            cosine: self.cosine.clone(),
-            sine: self.sine.clone(),
+            cosine: buffers.cosine,
+            sine: buffers.sine,
             positions: device.buffer_with(&positions)?,
             block,
-        };
-        for (&index, rows) in lanes.iter().zip(step.block.lanes()) {
-            self.lanes[index].stepped = rows.rows;
-        }
-        Ok(step)
+        })
     }
 
     /// Keeps rows of each lane of the last step, a bit each: a path from its
@@ -384,9 +436,9 @@ mod tests {
                 let rows: Vec<u16> = (0..32).flat_map(row).collect();
                 let bytes = rows.len() * 2;
                 let keys = if from < 100 {
-                    &states.raw_keys
+                    &states.rows.raw_keys
                 } else {
-                    &states.block_keys
+                    &states.rows.block_keys
                 };
                 let part = keys.view(layer * bytes, bytes).unwrap();
                 part.write(&rows).unwrap();
@@ -422,6 +474,30 @@ mod tests {
             let step = states.step(&device, &[1, 0], block(&[1, 1])).unwrap();
             assert_eq!(pending(&step, 0), [3, 0, 0]);
             assert_eq!(pending(&step, 1), [8, 4, 0]);
+        }
+
+        #[test]
+        fn a_prompt_is_kept_whole() {
+            let device = Device::new().unwrap();
+            let mut states = KvStates::new(&device, &QWEN4_35B, 2, 64).unwrap();
+            let block = Block::prompt(&device, 42).unwrap();
+            let step = states.prefill(&device, 1, block).unwrap();
+            assert_eq!(step.layer_rows, 42);
+            let mut graph = CommandGraph::new();
+            let refused = states.accept(&device, &mut graph, &step, &[1]);
+            assert!(refused.is_err(), "a prompt has no path");
+            states.keep_prefill(&step);
+            assert_eq!([0, 1].map(|l| states.committed(l)), [0, 42]);
+
+            // What the prompt left open is what the next rows read.
+            let block = Block::chains(&device, &[1]).unwrap();
+            let next = states.step(&device, &[1], block).unwrap();
+            assert_eq!(next.lanes[0].committed, 42);
+            step.lanes[0].next_pending.write(&[7u16]).unwrap();
+            assert_eq!(firsts(&next.lanes[0].pending)[0], 7);
+            let block = Block::prompt(&device, 23).unwrap();
+            assert!(states.prefill(&device, 1, block).is_err(), "a full lane");
+            assert!(Block::prompt(&device, 0).is_err());
         }
 
         #[test]

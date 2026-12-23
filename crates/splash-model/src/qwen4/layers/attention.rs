@@ -10,8 +10,8 @@ use splash_metal::{Buffer, CommandGraph, Device};
 use super::{Rows, linear_scratch, over_scratch};
 use crate::Result;
 use crate::ops::{
-    ATTENTION_PACKED, AttentionScratch, Input, LinearOps, LinearScratch, Target, attention_decode,
-    float_projection, indexer_pool,
+    ATTENTION_PACKED, AttentionScratch, Input, LinearOps, LinearScratch, Target, attention_rows,
+    float_projection, indexer_pool, indexer_prompt,
 };
 use crate::qwen4::Dimensions;
 use crate::qwen4::kv::KvStep;
@@ -40,8 +40,8 @@ pub struct AttentionLayer<'a> {
 }
 
 impl AttentionLayer<'_> {
-    /// Scratch for steps of up to `lanes` lanes, and `rows` rows in all, of
-    /// any of `layers`.
+    /// Scratch for steps of up to `lanes` lanes, and `rows` rows in all, or
+    /// prompts of as many, of any of `layers`.
     pub fn scratch(
         layers: &[Self],
         device: &Device,
@@ -61,7 +61,7 @@ impl AttentionLayer<'_> {
             rows,
             packed: held.bf16(ATTENTION_PACKED)?,
             hidden: held.bf16(output.columns)?,
-            attention: AttentionScratch::new(device, lanes)?,
+            attention: AttentionScratch::new(device, lanes, rows)?,
             linear: linear_scratch(device, projections, rows)?,
         })
     }
@@ -82,7 +82,11 @@ impl AttentionLayer<'_> {
         let raw_keys = step.layer_keys(&step.raw_keys, self.index)?;
         let key = &self.weights.indexer_key;
         float_projection(graph, key, input, Target::bf16(&raw_keys, key.rows), rows)?;
-        indexer_pool(graph, self.weights, self.index, step)?;
+        if step.block.is_prompt() {
+            indexer_prompt(graph, self.weights, self.index, step)?;
+        } else {
+            indexer_pool(graph, self.weights, self.index, step)?;
+        }
 
         let AttentionLayerScratch {
             packed,
@@ -101,7 +105,7 @@ impl AttentionLayer<'_> {
         )?;
         let last = [&self.weights.output];
         let tabulated = self.linear.takes_table(&last, rows)?;
-        attention_decode(
+        attention_rows(
             graph,
             self.weights,
             self.index,

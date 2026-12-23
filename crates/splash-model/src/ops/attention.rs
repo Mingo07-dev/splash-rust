@@ -1,4 +1,4 @@
-//! The gated attention over a decode step's rows and the pages before them.
+//! The gated attention over a step's rows and the pages before them.
 //!
 //! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
 //! runtime/ops/PagedAttention.cpp and runtime/ops/AttentionPlanning.hpp
@@ -25,8 +25,6 @@ pub const ATTENTION_PACKED: u32 = 2 * HIDDEN_WIDTH + 2 * KV_HEADS * HEAD;
 
 /// Rows of a tile, whose splits each read a part of its history.
 const TILE_ROWS: u32 = 8;
-/// Rows from one KV head's staged queries to the next one's: whole pages.
-const CHUNK_STRIDE: u32 = MAX_BLOCK_ROWS.next_multiple_of(PAGE_TOKENS);
 /// Tokens of a block, and blocks of a partition and of a split.
 const BLOCK_TOKENS: u32 = 4;
 const PARTITION_BLOCKS: u32 = 8;
@@ -98,6 +96,12 @@ fn lane_splits(committed: u32, rows: u32, selected: u32) -> u32 {
         .min(by_blocks.clamp(1, MAX_SPLITS))
 }
 
+/// Rows from one KV head's staged queries of a lane of `rows` rows to the next
+/// one's: whole pages.
+fn chunk_stride(rows: u32) -> u32 {
+    rows.next_multiple_of(PAGE_TOKENS)
+}
+
 /// How a step's rows are cut into tiles and splits.
 struct Plan {
     params: Params,
@@ -105,20 +109,23 @@ struct Plan {
     splits: u32,
     /// Partials of all tiles: one a split and KV head.
     slots: u32,
+    /// Rows of staged queries, of all KV heads.
+    staged: u32,
 }
 
 impl Plan {
     fn new(step: &KvStep, layer: u32, selected: u32) -> Self {
         let mut sequence = [Sequence::default(); MAX_LANES];
-        let (mut tiles, mut slots, mut splits) = (0, 0, 0);
+        let (mut tiles, mut slots, mut splits, mut staged) = (0, 0, 0, 0);
         let lanes = step.lanes.iter().zip(step.block.lanes());
         for (i, (lane, rows)) in lanes.enumerate() {
             let of_tile = lane_splits(lane.committed, rows.rows, selected);
+            let stride = chunk_stride(rows.rows);
             sequence[i] = Sequence {
                 committed_tokens: lane.committed,
                 row_bound: rows.rows,
-                stage_row: i as u32 * KV_HEADS * CHUNK_STRIDE,
-                chunk_stride: CHUNK_STRIDE,
+                stage_row: staged,
+                chunk_stride: stride,
                 page_table_entries: step.lane_pages,
                 split_count: of_tile,
                 first_tile: tiles,
@@ -126,6 +133,7 @@ impl Plan {
                 ..Sequence::default()
             };
             let of_lane = rows.rows.div_ceil(TILE_ROWS);
+            staged += KV_HEADS * stride;
             tiles += of_lane;
             slots += of_lane * KV_HEADS * of_tile;
             splits = splits.max(of_tile);
@@ -136,13 +144,14 @@ impl Plan {
                 first_sequence: 0,
                 rows: step.block.rows(),
                 tiles,
-                trees: 1,
+                trees: u32::from(!step.block.is_prompt()),
                 last_rows: 0,
                 kv: step.layout.kv_layer(layer),
                 sequence,
             },
             splits,
             slots,
+            staged,
         }
     }
 }
@@ -155,24 +164,27 @@ pub struct AttentionScratch {
     /// Each split's weighted values, and their scores' maximum and sum.
     partials: Buffer,
     statistics: Buffer,
-    lanes: usize,
     slots: u32,
+    staged: u32,
 }
 
 impl AttentionScratch {
-    /// For steps of up to `lanes` lanes.
-    pub fn new(device: &Device, lanes: usize) -> Result<Self> {
-        // No dense history takes a lane past the splits its tiles share.
-        let slots = lanes as u32 * KV_HEADS * SHARED_SPLITS;
+    /// For steps of up to `lanes` lanes, and prompts of up to `rows` rows.
+    pub fn new(device: &Device, lanes: usize, rows: u32) -> Result<Self> {
+        let lanes = lanes as u32;
+        // No dense history takes a lane past the splits its tiles share, or
+        // one for each of more tiles.
+        let slots = KV_HEADS * (lanes * SHARED_SPLITS).max(rows.div_ceil(TILE_ROWS));
+        let staged = KV_HEADS * (lanes * chunk_stride(MAX_BLOCK_ROWS)).max(chunk_stride(rows));
         let slot_rows = (slots * TILE_ROWS * GROUP) as usize;
-        let staged = lanes * (KV_HEADS * CHUNK_STRIDE * GROUP * HEAD) as usize;
+        let queries = (staged * GROUP * HEAD) as usize;
         let private = |bytes: usize| device.buffer(bytes, Storage::Private);
         Ok(Self {
-            queries: private(staged * 2)?,
+            queries: private(queries * 2)?,
             partials: private(slot_rows * HEAD as usize * size_of::<f32>())?,
             statistics: private(slot_rows * 2 * size_of::<f32>())?,
-            lanes,
             slots,
+            staged,
         })
     }
 }
@@ -188,7 +200,7 @@ fn page_tables(step: &KvStep) -> [Buffer; MAX_LANES] {
 /// `table` for the output projection's register tile. A row reads `selected`
 /// blocks at most, which the step's histories must not exceed.
 #[allow(clippy::too_many_arguments)]
-pub fn attention_decode(
+pub fn attention_rows(
     graph: &mut CommandGraph,
     weights: &AttentionWeights,
     layer: u32,
@@ -209,7 +221,7 @@ pub fn attention_decode(
         && [&weights.query_norm, &weights.key_norm].map(|n| n.dtype) == [TensorType::F32; 2]
         && layer < step.layout.layers
         && dense.is_some_and(|tokens| tokens <= selected * BLOCK_TOKENS)
-        && step.lanes.len() <= scratch.lanes
+        && plan.staged <= scratch.staged
         && plan.slots <= scratch.slots
         && packed.len() >= rows * ATTENTION_PACKED as usize * 2
         && hidden.len() >= rows * HIDDEN_WIDTH as usize * 2;
@@ -304,6 +316,10 @@ mod tests {
                 let slots = rows.div_ceil(TILE_ROWS) * lane_splits(committed, rows, 512);
                 assert!(slots <= SHARED_SPLITS, "{rows} rows after {committed}");
             }
+            let rows = 2048 - committed;
+            let tiles = rows.div_ceil(TILE_ROWS);
+            let slots = tiles * lane_splits(committed, rows, 512);
+            assert!(slots <= tiles.max(SHARED_SPLITS), "a prompt of {rows} rows");
         }
     }
 }

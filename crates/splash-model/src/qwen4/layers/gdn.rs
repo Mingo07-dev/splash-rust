@@ -8,8 +8,11 @@ use splash_metal::{Buffer, CommandGraph, Device};
 
 use super::{Rows, linear_scratch, over_scratch};
 use crate::Result;
-use crate::ops::{Input, LinearOps, LinearScratch, PACKED_STRIDE, Target, gdn_decode};
-use crate::qwen4::state::GdnStep;
+use crate::ops::{
+    GdnPrefillScratch, Input, LinearOps, LinearScratch, PACKED_STRIDE, Target, gdn_decode,
+    gdn_prefill,
+};
+use crate::qwen4::state::{GdnPrefill, GdnStep};
 use crate::qwen4::weights::{GdnWeights, Planes};
 
 /// What the GDN layers of one command graph share.
@@ -21,6 +24,7 @@ pub struct GdnScratch {
     pub packed: Buffer,
     /// The rows the output projection takes.
     pub hidden: Buffer,
+    prefill: GdnPrefillScratch,
     linear: LinearScratch,
 }
 
@@ -48,6 +52,7 @@ impl GdnLayer<'_> {
             rows,
             packed: held.bf16(PACKED_STRIDE)?,
             hidden: held.bf16(output.columns)?,
+            prefill: GdnPrefillScratch::new(device, rows)?,
             linear: linear_scratch(device, projections, rows)?,
         })
     }
@@ -70,16 +75,7 @@ impl GdnLayer<'_> {
             linear,
             ..
         } = scratch;
-        let input = Input::Rows(input);
-        self.linear.project(
-            graph,
-            &self.packed(),
-            input,
-            Target::bf16(packed, PACKED_STRIDE),
-            rows,
-            linear,
-        )?;
-
+        self.project_packed(graph, rows, input, scratch)?;
         let last = [&self.weights.output];
         let tabulated = self.linear.takes_table(&last, rows)?;
         let table = tabulated.then_some(linear);
@@ -89,14 +85,64 @@ impl GdnLayer<'_> {
         } else {
             Input::Rows(hidden)
         };
-        self.linear.project(
-            graph,
-            &last,
+        self.project_output(graph, rows, hidden, output, scratch)
+    }
+
+    /// [`Self::decode`] for a prompt's rows.
+    pub fn prefill(
+        &self,
+        graph: &mut CommandGraph,
+        step: &GdnPrefill,
+        input: &Buffer,
+        output: &Buffer,
+        scratch: &GdnScratch,
+    ) -> Result<()> {
+        let rows = step.rows;
+        over_scratch("a GDN prompt", rows, scratch.rows)?;
+        self.project_packed(graph, rows, input, scratch)?;
+        let GdnScratch {
+            packed,
             hidden,
-            Target::bf16(output, self.weights.output.rows),
-            rows,
-            linear,
-        )
+            prefill,
+            ..
+        } = scratch;
+        gdn_prefill(
+            graph,
+            self.weights,
+            self.index,
+            step,
+            packed,
+            hidden,
+            prefill,
+        )?;
+        self.project_output(graph, rows, Input::Rows(hidden), output, scratch)
+    }
+
+    fn project_packed(
+        &self,
+        graph: &mut CommandGraph,
+        rows: u32,
+        input: &Buffer,
+        scratch: &GdnScratch,
+    ) -> Result<()> {
+        let target = Target::bf16(&scratch.packed, PACKED_STRIDE);
+        let input = Input::Rows(input);
+        self.linear
+            .project(graph, &self.packed(), input, target, rows, &scratch.linear)
+    }
+
+    fn project_output(
+        &self,
+        graph: &mut CommandGraph,
+        rows: u32,
+        hidden: Input<'_>,
+        output: &Buffer,
+        scratch: &GdnScratch,
+    ) -> Result<()> {
+        let weights = &self.weights.output;
+        let target = Target::bf16(output, weights.rows);
+        self.linear
+            .project(graph, &[weights], hidden, target, rows, &scratch.linear)
     }
 
     /// The projections side by side in a packed row.

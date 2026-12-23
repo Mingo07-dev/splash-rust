@@ -55,7 +55,7 @@ impl<'l> MixLayer<'l> {
             normalized: held.bf16(first.down.columns)?,
             low: held.bf16(first.down.rows)?,
             gate: held.bf16(first.up.rows)?,
-            hyper: HyperScratch::new(device)?,
+            hyper: HyperScratch::new(device, rows)?,
             linear: linear_scratch(device, projections, rows)?,
         })
     }

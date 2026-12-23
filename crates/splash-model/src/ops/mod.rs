@@ -15,12 +15,12 @@ mod rope;
 mod sampling;
 
 pub(crate) use attention::KvLayer;
-pub use attention::{ATTENTION_PACKED, AttentionScratch, attention_decode};
+pub use attention::{ATTENTION_PACKED, AttentionScratch, attention_rows};
 pub use block::{Block, MAX_BLOCK_ROWS};
 pub use embedding::embed_iq4_nl;
-pub use gdn::{PACKED_STRIDE, gdn_decode};
+pub use gdn::{GdnPrefillScratch, PACKED_STRIDE, gdn_decode, gdn_prefill};
 pub use hyper::{HyperMix, HyperOps, HyperScratch};
-pub use indexer::{indexer_commit, indexer_pool};
+pub use indexer::{indexer_commit, indexer_pool, indexer_prompt};
 pub use linear::{Input, LinearOps, LinearScratch, ScratchSize, Target, float_projection};
 pub use moe::{MoePlan, MoeScratch, moe_combine, moe_experts, moe_route};
 pub use ngram::{ngram_commit, ngram_convolution, ngram_gate};

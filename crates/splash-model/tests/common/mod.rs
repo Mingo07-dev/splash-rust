@@ -262,7 +262,7 @@ pub fn reference_expert(m6: &M6, layer: u32, up: u32, id: usize) -> Expert {
 }
 
 /// The nearest half, the even one on a tie.
-fn half_round(value: f32) -> f32 {
+pub fn half_round(value: f32) -> f32 {
     let exponent = value.abs().log2().floor().max(-14.0);
     let step = (exponent - 10.0).exp2();
     (value / step).round_ties_even() * step

@@ -82,6 +82,16 @@ pub struct GdnStep {
     pub lanes: Vec<GdnLaneStep>,
 }
 
+/// The next rows of one lane's prompt, folded into its state at once: every
+/// GDN layer of the graph reads `current` and writes `next`.
+#[derive(Clone, Debug)]
+pub struct GdnPrefill {
+    pub layout: GdnLayout,
+    pub rows: u32,
+    pub current: Buffer,
+    pub next: Buffer,
+}
+
 #[derive(Debug)]
 struct Lane {
     cells: [Buffer; 2],
@@ -90,6 +100,13 @@ struct Lane {
     pending_path: u32,
     /// Rows of the last step, until some are accepted.
     stepped: u32,
+}
+
+impl Lane {
+    /// A pending path is applied by the next decode step only.
+    fn takes_prompt(&self) -> bool {
+        self.pending_path == 0
+    }
 }
 
 /// The states of a number of lanes, all zero at first.
@@ -152,6 +169,35 @@ impl GdnStates {
         })
     }
 
+    /// The next `rows` rows of a lane's prompt. The lane must have no accepted
+    /// rows of a [`Self::step`]: only a later step folds those in.
+    pub fn prefill(&mut self, lane: usize, rows: u32) -> Result<GdnPrefill> {
+        let refused = || ModelError::Unsupported(format!("a prompt of {rows} rows in lane {lane}"));
+        let lane = self.lanes.get_mut(lane).ok_or_else(refused)?;
+        if rows == 0 || !lane.takes_prompt() {
+            return Err(refused());
+        }
+        // The cell a step wrote is written over.
+        lane.stepped = 0;
+        Ok(GdnPrefill {
+            layout: self.layout,
+            rows,
+            current: lane.cells[lane.turn].clone(),
+            next: lane.cells[1 - lane.turn].clone(),
+        })
+    }
+
+    /// Whether the lane takes a [`Self::prefill`]: not after a decode step.
+    pub fn takes_prompt(&self, lane: usize) -> bool {
+        self.lanes[lane].takes_prompt()
+    }
+
+    /// Goes on from what the lane's last [`Self::prefill`] wrote.
+    pub fn keep_prefill(&mut self, lane: usize) {
+        let lane = &mut self.lanes[lane];
+        lane.turn = 1 - lane.turn;
+    }
+
     /// Keeps rows of the lane's last step, a bit each: a path from its first
     /// row on.
     pub fn accept(&mut self, lane: usize, path: u32) -> Result<()> {
@@ -208,5 +254,25 @@ mod tests {
         assert_eq!(after.step_slot, first.pending_slot);
         assert!(after.current.same_allocation(&first.next));
         assert!(after.next.same_allocation(&first.current));
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn a_prompt_leaves_nothing_pending_and_goes_before_the_steps() {
+        let device = Device::new().unwrap();
+        let mut states = GdnStates::new(&device, &QWEN4_35B, 1).unwrap();
+        let first = states.prefill(0, 40).unwrap();
+        states.keep_prefill(0);
+        let second = states.prefill(0, 7).unwrap();
+        assert!(second.current.same_allocation(&first.next));
+        assert!(second.next.same_allocation(&first.current));
+        states.keep_prefill(0);
+
+        let block = Block::chains(&device, &[1]).unwrap();
+        let step = states.step(&[0], block).unwrap().lanes.remove(0);
+        assert_eq!(step.pending_path, 0);
+        assert!(step.current.same_allocation(&second.next));
+        states.accept(0, 1).unwrap();
+        assert!(states.prefill(0, 1).is_err(), "a row is still pending");
     }
 }

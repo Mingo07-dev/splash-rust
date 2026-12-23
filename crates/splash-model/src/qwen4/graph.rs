@@ -1,8 +1,8 @@
 //! The whole model: tokens in, a row of logits for each out.
 //!
 //! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
-//! runtime/model/Qwen4ExpTarget.cpp (Apache-2.0; see NOTICE). Changes: only
-//! decode steps, which also feed a prompt; the submission splits the graph.
+//! runtime/model/Qwen4ExpTarget.cpp (Apache-2.0; see NOTICE). Changes: a
+//! prompt goes a lane at a time; the submission splits the graph.
 
 use splash_gguf::GgufFile;
 use splash_metal::{Buffer, CommandGraph, Device};
@@ -14,10 +14,11 @@ use super::layers::{
     PleLayer, PleScratch, Residual, Rows, linear_scratch,
 };
 use super::ple::{PleStates, PleStep, PleTable};
-use super::state::{GdnStates, GdnStep};
+use super::state::{GdnPrefill, GdnStates, GdnStep};
 use super::weights::{HeadWeights, HyperWeights, LayerWeights, MixerWeights, WeightLoader};
 use crate::ops::{
-    Block, HyperOps, Input, LinearOps, LinearScratch, MoeScratch, Target, embed_iq4_nl,
+    Block, HyperOps, Input, LinearOps, LinearScratch, MAX_BLOCK_ROWS, MoeScratch, Target,
+    embed_iq4_nl,
 };
 use crate::{ModelError, Result};
 
@@ -40,11 +41,18 @@ pub struct States {
     pub ple: PleStates,
 }
 
-/// A step of some lanes.
+/// The GDN layers' part of a step.
+#[derive(Clone, Debug)]
+pub enum GdnRows {
+    Decode(GdnStep),
+    Prompt(GdnPrefill),
+}
+
+/// A decode step of some lanes, or a part of one's prompt.
 #[derive(Clone, Debug)]
 pub struct Step {
     pub block: Block,
-    pub gdn: GdnStep,
+    pub gdn: GdnRows,
     pub kv: KvStep,
     pub ple: PleStep,
     tokens: Buffer,
@@ -54,7 +62,8 @@ pub struct Step {
 #[derive(Clone, Debug)]
 pub struct Scratch {
     pub residual: Residual,
-    /// f32, a row of the vocabulary for each row of the step.
+    /// f32, a row of the vocabulary for each row of a decode step, or one for
+    /// a prompt's last row.
     pub logits: Buffer,
     /// The embedded tokens, then every branch's input: bf16.
     mixed: Buffer,
@@ -93,6 +102,21 @@ impl States {
         }
         Ok(())
     }
+
+    /// Whether the lane takes a [`Model::prompt`]: not after a decode step.
+    pub fn takes_prompt(&self, lane: usize) -> bool {
+        self.gdn.takes_prompt(lane)
+    }
+
+    /// Goes on from the rows of the last [`Model::prompt`], whose graph writes
+    /// all they leave.
+    pub fn keep_prompt(&mut self, step: &Step) {
+        self.kv.keep_prefill(&step.kv);
+        self.ple.keep_prefill(&step.ple);
+        for of_step in &step.kv.lanes {
+            self.gdn.keep_prefill(of_step.lane);
+        }
+    }
 }
 
 impl<'a> Model<'a> {
@@ -111,7 +135,8 @@ impl<'a> Model<'a> {
         })
     }
 
-    /// Scratch for steps of up to `lanes` lanes, and `rows` rows in all.
+    /// Scratch for steps of up to `lanes` lanes, and `rows` rows in all, or
+    /// prompts of as many.
     pub fn scratch(&self, device: &Device, lanes: usize, rows: u32) -> Result<Scratch> {
         let mixes = self
             .layers
@@ -139,6 +164,11 @@ impl<'a> Model<'a> {
         }
         let head = [(self.linear(), vec![&self.head.output], self.dims.vocabulary)];
         let held = Rows { device, rows };
+        let logit_rows = rows.min(lanes as u32 * MAX_BLOCK_ROWS);
+        let logits = Rows {
+            device,
+            rows: logit_rows,
+        };
         let ple = self.layers.iter().find_map(|l| self.ple(l));
         Ok(Scratch {
             residual: Residual {
@@ -146,14 +176,14 @@ impl<'a> Model<'a> {
                 weights: held.f32(self.dims.streams)?,
                 branch: held.bf16(self.dims.hidden)?,
             },
-            logits: held.f32(self.dims.vocabulary)?,
+            logits: logits.f32(self.dims.vocabulary)?,
             mixed: held.bf16(self.dims.hidden)?,
             mix: MixLayer::scratch(&mixes, device, rows)?,
             gdn: GdnLayer::scratch(&gdn, device, rows)?,
             attention: AttentionLayer::scratch(&attention, device, lanes, rows)?,
             moe: MoeScratch::new(device, &self.dims, rows)?,
             ple: ple.map(|l| l.scratch(device, rows)).transpose()?,
-            head: linear_scratch(device, head.into_iter(), rows)?,
+            head: linear_scratch(device, head.into_iter(), logit_rows)?,
         })
     }
 
@@ -168,14 +198,12 @@ impl<'a> Model<'a> {
     ) -> Result<Step> {
         let rows: Vec<u32> = tokens.iter().map(|t| t.len() as u32).collect();
         let tokens = tokens.concat();
-        if let Some(token) = tokens.iter().find(|&&t| t >= self.dims.vocabulary) {
-            return Err(ModelError::Unsupported(format!("token {token}")));
-        }
+        self.check_tokens(&tokens)?;
         let block = Block::chains(device, &rows)?;
         let table = &self.table;
         Ok(Step {
             kv: states.kv.step(device, lanes, block.clone())?,
-            gdn: states.gdn.step(lanes, block.clone())?,
+            gdn: GdnRows::Decode(states.gdn.step(lanes, block.clone())?),
             ple: states
                 .ple
                 .step(device, table, lanes, &tokens, block.clone())?,
@@ -184,7 +212,38 @@ impl<'a> Model<'a> {
         })
     }
 
-    /// The logits of every row of the step.
+    /// The next `tokens` of a lane's prompt, as many as the scratch has rows.
+    /// The lane must take one ([`States::takes_prompt`]). Until
+    /// [`States::keep_prompt`], another step of the lane replaces this one.
+    pub fn prompt(
+        &self,
+        device: &Device,
+        states: &mut States,
+        lane: usize,
+        tokens: &[u32],
+    ) -> Result<Step> {
+        self.check_tokens(tokens)?;
+        let block = Block::prompt(device, tokens.len() as u32)?;
+        let table = &self.table;
+        Ok(Step {
+            kv: states.kv.prefill(device, lane, block.clone())?,
+            gdn: GdnRows::Prompt(states.gdn.prefill(lane, block.rows())?),
+            ple: states
+                .ple
+                .prefill(device, table, lane, tokens, block.clone())?,
+            tokens: device.buffer_with(tokens)?,
+            block,
+        })
+    }
+
+    fn check_tokens(&self, tokens: &[u32]) -> Result<()> {
+        match tokens.iter().find(|&&t| t >= self.dims.vocabulary) {
+            Some(token) => Err(ModelError::Unsupported(format!("token {token}"))),
+            None => Ok(()),
+        }
+    }
+
+    /// The logits of every row of a decode step, or of a prompt's last.
     pub fn decode(&self, graph: &mut CommandGraph, step: &Step, scratch: &Scratch) -> Result<()> {
         self.embed(graph, step, scratch);
         for index in 0..self.layers.len() {
@@ -241,12 +300,18 @@ impl<'a> Model<'a> {
         )?;
         let linear = self.linear();
         match &layer.mixer {
-            MixerWeights::Gdn(weights) => GdnLayer {
-                weights,
-                index: self.dims.gdn_index(index as u32),
-                linear,
+            MixerWeights::Gdn(weights) => {
+                let layer = GdnLayer {
+                    weights,
+                    index: self.dims.gdn_index(index as u32),
+                    linear,
+                };
+                let (output, scratch) = (&residual.branch, &scratch.gdn);
+                match &step.gdn {
+                    GdnRows::Decode(step) => layer.decode(graph, step, mixed, output, scratch)?,
+                    GdnRows::Prompt(step) => layer.prefill(graph, step, mixed, output, scratch)?,
+                }
             }
-            .decode(graph, &step.gdn, mixed, &residual.branch, &scratch.gdn)?,
             MixerWeights::Attention(weights) => AttentionLayer {
                 dims: &self.dims,
                 weights,
@@ -273,17 +338,22 @@ impl<'a> Model<'a> {
         Ok(())
     }
 
-    /// The logits after the last layer.
+    /// The logits after the last layer: of a prompt, only its last row's.
     pub fn decode_head(
         &self,
         graph: &mut CommandGraph,
         step: &Step,
         scratch: &Scratch,
     ) -> Result<()> {
-        let rows = step.block.rows();
         let Scratch {
             residual, mixed, ..
         } = scratch;
+        let rows = step.block.rows();
+        let (rows, residual) = if step.block.is_prompt() {
+            (1, &self.residual_row(residual, rows - 1)?)
+        } else {
+            (rows, residual)
+        };
         let combines = self.defers_combine(self.layers.len() - 1);
         self.mix(&self.head.hyper)
             .decode(graph, rows, residual, combines, mixed, &scratch.mix)?;
@@ -295,6 +365,19 @@ impl<'a> Model<'a> {
             rows,
             &scratch.head,
         )
+    }
+
+    /// One row of the residual.
+    fn residual_row(&self, residual: &Residual, row: u32) -> Result<Residual> {
+        let view = |buffer: &Buffer, columns: u32, element: usize| {
+            let bytes = columns as usize * element;
+            buffer.view(row as usize * bytes, bytes)
+        };
+        Ok(Residual {
+            streams: view(&residual.streams, self.dims.stream_width(), 4)?,
+            weights: view(&residual.weights, self.dims.streams, 4)?,
+            branch: view(&residual.branch, self.dims.hidden, 2)?,
+        })
     }
 
     /// Whether the mix after a layer adds the layer's last branch, folded into
