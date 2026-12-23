@@ -9,14 +9,16 @@ P3: the Qwen4 graph and greedy decode of M6 Cyber on the M1 Max GPU, checked aga
 
 ## State
 
-- P3 step 0 (decode oracles in `testdata/oracle/decode/`) is done (`d25face`).
-- P3 S1 (weights and op kernels) is done (`d2088a4`).
-- P3 S2 (GDN layer) is done, in `crates/splash-model` and `crates/splash-metal`.
-  - `ops/{block,gdn}.rs`, `qwen4/state.rs` (`GdnStates`: two cells per lane, `step`, `accept`), `qwen4/layers/gdn.rs` (`GdnLayer`, `GdnScratch`), `reference/gdn.rs` (CPU recurrence).
-  - The S2 leftovers of S1 are settled: F16 weights take the MMA tile from 3 rows on, and `Capabilities.gpu_cores` comes from the IORegistry.
-  - `Target.columns` is the stride of a projection's rows, and `scratch_size` takes it too. The packed GDN row has 12352 columns, 12544 apart; scratch sized by the outputs overflowed and gave a varying last row.
-  - `cargo test --workspace --release -- --include-ignored`: 130 passed, 0 failed; `m6_gdn` passed 15 more runs in a row; clippy and fmt clean.
-  - Not proved: that the 6.4e-3 state error of one head of layer 0 is a single bf16 rounding of its beta (bound 1e-2 in `tests/m6_gdn.rs`).
+- P3 step 0 (decode oracles, `d25face`), S1 (weights and op kernels, `d2088a4`) and S2 (GDN layer, `a216e83`) are done.
+- P3 S3 (attention layer and KV) is done, in `crates/splash-model` and `crates/splash-metal`.
+  - `ops/{attention,indexer}.rs`, `qwen4/kv.rs` (`KvStates`: `step`, `accept`), `qwen4/layers/attention.rs` (`AttentionLayer`, `AttentionLayerScratch`), `reference/attention.rs` (CPU attention).
+  - KV pages are reached by GPU address only: `CommandGraph::reach` lists them and the encoder calls `useResource`.
+  - Partial slots count per KV head; a lane's `first_slot` advances by tiles x KV heads x splits. Without the KV heads the lanes overlapped and the output varied from run to run.
+  - `KvStates` refuses non-chain paths and more than 2048 tokens (tree verify and sparse attention come later).
+  - A projection takes at most 32 rows in all, over every lane.
+  - `cargo test --workspace --release -- --include-ignored`: 144 passed, 0 failed; clippy and fmt clean. Worst errors against the CPU: hidden 4.45e-3, keys 7.2e-4 (bounds 1e-2 in `tests/m6_attention.rs`).
+  - Not covered: `blk.40`, whose attention tensors are Q5_K; only layers 3, 7 and 11 are run.
+- Not proved since S2: that the 6.4e-3 state error of one head of layer 0 is a single bf16 rounding of its beta (`tests/m6_gdn.rs`).
 - Left for S4: experts load as one projection of the 256 experts' rows; the layout is not yet checked against `ImageBuilder::expertPlanes` (`R/model/GgufImage.cpp:1212`).
 - The suite's rustfmt hook checks with edition 2021 and reports false differences; the project is edition 2024 and `cargo fmt --check` is the authority. Not reported to Mingo-Suite yet (offered to the user).
 - No local model is running.
@@ -24,36 +26,16 @@ P3: the Qwen4 graph and greedy decode of M6 Cyber on the M1 Max GPU, checked aga
 
 .:
 - Branch: dev, nothing pushed this session
-- Last commit: the S2 commit, which includes this handoff
+- Last commit: the S3 commit, followed by this handoff's
 - Uncommitted: none
 
-reference/incoai-splash-1.8.2:
-- Detached at dc47951, clean.
-
-reference/paperniuk-splash-1.8.2-m1:
-- Detached at 9fbac1e, clean.
+reference/ clones: untouched, clean.
 
 ## Next step
 
-P3 S3 (attention layer and KV, plan step 3): `layers/{attention,indexer}.rs`, `blk.3` with bf16 paged KV (32-token pages, upstream's in-page offsets, one extent, identity page table), QKV store and commit, dense attention with the gate, pooled indexer keys. Check against the CPU attention over positions 1..80, which crosses two page boundaries. Read the attention part of `research-p3-decode.md` first. Upstream's packed attention row has no padding (`R/ops/PagedAttention.cpp:191`).
+P3 S4 (MoE layer, plan step 4): `layers/moe.rs` with router, `moe_route_select_f32`, group, gather, gate_up/down (or chained) passes with upstream's tile plan, shared expert and combine, all experts resident; bool function constants in `splash-metal`. The top-8 ids must match the CPU reference exactly, the outputs within bf16 tolerance. Read the MoE part of `research-p3-decode.md` first, and check the expert layout before anything else.
 
 ## Open questions
 
 - Before P5: what "token-identical to splash-m1" should mean, since splash-m1's own greedy output depends on its decode path with the draft (182 of 4,972 rows are not its target's argmax). Either match that path, numerics included, or require our speculative output to equal our target-only greedy and compare with splash-m1 up to its deviations. See "Oracle findings" in the P3 plan.
 - Still not acted on: `mingo project setup --apply` (checkers for javascript, shell and swift, the dependency scanner).
-
-## Files touched
-
-.:
-- .agents/handoff.md: this handoff.
-- AGENTS.md: status line (S2 done, S3 next) and the `splash-model` entry of the codebase map.
-- crates/splash-metal/: `gpu_cores.rs`, `device.rs` and its test.
-- crates/splash-model/src/: the files above, plus `ops/linear.rs` and `selection.rs` (F16 tile, strides, tables).
-- crates/splash-model/tests/: `m6_gdn.rs`, `common/` (helpers moved out of `m6_ops.rs`), `m6_ops.rs`.
-- The P3 plan (local only): S2 marked done.
-
-reference/incoai-splash-1.8.2:
-- untouched.
-
-reference/paperniuk-splash-1.8.2-m1:
-- untouched.
