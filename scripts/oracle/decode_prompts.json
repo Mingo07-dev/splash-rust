@@ -1,0 +1,26 @@
+{
+ "chats": [
+  {"name": "chat_story_en", "enable_thinking": false, "messages": [{"role": "user", "content": "Write a long story about a lighthouse keeper who finds a message in a bottle."}]},
+  {"name": "chat_explain_it", "enable_thinking": false, "messages": [{"role": "user", "content": "Spiegami in dettaglio come funziona la fotosintesi."}]},
+  {"name": "chat_code_rust", "enable_thinking": false, "messages": [{"role": "user", "content": "Write a Rust function that parses one CSV line with quoted fields, with unit tests."}]},
+  {"name": "chat_math_think", "enable_thinking": true, "messages": [{"role": "user", "content": "How many positive integers below 1000 are divisible by 3 or 5 but not by 15?"}]},
+  {"name": "chat_trip_think", "enable_thinking": true, "messages": [{"role": "user", "content": "Plan a three-day trip to Kyoto for someone who loves gardens."}]},
+  {"name": "chat_history_en", "enable_thinking": false, "messages": [{"role": "user", "content": "Describe the causes and consequences of the fall of the Western Roman Empire."}]},
+  {"name": "chat_history_zh", "enable_thinking": false, "messages": [{"role": "user", "content": "请详细介绍长城的历史。"}]},
+  {"name": "chat_sql_joins", "enable_thinking": false, "messages": [{"role": "user", "content": "Explain the difference between INNER JOIN, LEFT JOIN and FULL OUTER JOIN, with examples."}]},
+  {"name": "chat_poem_sea", "enable_thinking": false, "messages": [{"role": "user", "content": "Write a poem of twenty stanzas about the sea in winter."}]},
+  {"name": "chat_system_list", "enable_thinking": false, "messages": [{"role": "system", "content": "You are a terse assistant that answers in numbered lists."}, {"role": "user", "content": "List twenty uses of a paperclip."}]},
+  {"name": "chat_multiturn", "enable_thinking": false, "messages": [{"role": "user", "content": "What is a hash table?"}, {"role": "assistant", "content": "A hash table maps keys to values through a hash function."}, {"role": "user", "content": "Explain collisions and how to handle them, in depth."}]},
+  {"name": "chat_canary_think", "enable_thinking": true, "messages": [{"role": "user", "content": "Explain how a stack buffer overflow works and how stack canaries mitigate it."}]}
+ ],
+ "texts": [
+  {"name": "text_industrial", "text": "The Industrial Revolution began in Great Britain in the late 18th century and"},
+  {"name": "text_quicksort", "text": "def quicksort(items):\n    \"\"\"Sort a list with quicksort.\"\"\"\n"},
+  {"name": "text_count", "text": "1, 2, 3, 4, 5, 6, 7, 8, 9, 10,"},
+  {"name": "text_fiaba_it", "text": "C'era una volta, in un piccolo paese di montagna,"},
+  {"name": "text_json", "text": "{\"users\": [{\"id\": 1, \"name\": \"Alice\", \"email\": \"alice@example.com\"},"},
+  {"name": "text_html", "text": "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n"},
+  {"name": "text_recipe", "text": "Recipe: classic margherita pizza\n\nIngredients:\n"},
+  {"name": "text_letter", "text": "Dear hiring manager,\n\nI am writing to apply for"}
+ ]
+}

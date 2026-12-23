@@ -1,0 +1,260 @@
+#!/usr/bin/env python3
+"""Run teacher-logits on the streams of ``streams.json``, keeping each row's top logits.
+
+Run ``dump_decode.py`` first, and build the tool with
+``scripts/oracle/build-teacher-logits.sh``. LLMBar's model must be down (stop it in LLM
+Control, or wait for its idle stop): splash-m1 and the tool do not fit in 64 GB together.
+Each stream is one cold window that prefills the prompt and teacher-forces up to ``--rows``
+generated ids in 8-row cycles. The raw logits (about 255 MB per stream) are read from a
+temporary directory and deleted. Outputs are gitignored: they derive from the model.
+
+Usage: .venv-oracle/bin/python -I scripts/oracle/dump_teacher_logits.py [--only NAME]
+       [--rows 256] [--top 32]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import tempfile
+from pathlib import Path
+
+import numpy as np
+
+ROOT = Path(__file__).resolve().parents[2]
+STREAMS = ROOT / "testdata" / "oracle" / "decode" / "streams.json"
+OUTPUT = STREAMS.parent / "teacher"
+TOOL = (
+    ROOT / "reference" / "paperniuk-splash-1.8.2-m1" / "build" / "engine-tests" /
+    "teacher-logits"
+)
+METALLIB = (
+    Path.home() / "Library" / "Application Support" / "Splash-M1" / "current" / "engine" /
+    "splash.metallib"
+)
+FLAGS = [
+    "--kv-format", "bf16",
+    "--state-format", "fp32",
+    "--activations", "bf16",
+    "--weights", "original",
+]
+TIMEOUT_S = 3600
+
+
+def _model_root(gguf: Path) -> Path:
+    data = Path(
+        os.environ.get("SPLASH_DATA_DIR")
+        or str(Path.home() / "Library" / "Application Support" / "Splash")
+    )
+    target = gguf.resolve()
+    best: Path | None = None
+    best_mtime = -1.0
+    for manifest in sorted((data / "models" / ".resolved").glob("*/model.json")):
+        if Path(json.loads(manifest.read_text())["model"]).resolve() != target:
+            continue
+        mtime = manifest.stat().st_mtime
+        if mtime > best_mtime:
+            best = manifest.parent
+            best_mtime = mtime
+    if best is None:
+        raise SystemExit(f"error: no splash-m1 model root for {gguf.name}")
+    return best
+
+
+def _window(
+    prompt: list[int], generated: list[int], rows_max: int
+) -> tuple[list[int], int, int] | None:
+    rows = min(rows_max, (len(generated) - 1) // 8 * 8)
+    if rows < 8:
+        return None
+    ids = prompt + generated[: rows + 1]
+    return (ids, len(prompt) + rows, rows)
+
+
+def _run_tool(
+    args: argparse.Namespace,
+    root: Path,
+    ids: list[int],
+    end: int,
+    rows: int,
+    work: Path,
+) -> dict[str, str]:
+    np.asarray(ids, dtype="<u4").tofile(work / "ids.u32")
+    command = [
+        str(args.tool),
+        str(args.metallib),
+        str(root),
+        str(work / "ids.u32"),
+        str(work / "logits"),
+        "--window",
+        f"{end}:{rows}",
+        *FLAGS,
+    ]
+    result = subprocess.run(
+        command, capture_output=True, text=True, timeout=TIMEOUT_S, check=False
+    )
+    if result.returncode:
+        tail = [line.strip() for line in result.stderr.splitlines() if line.strip()][-3:]
+        raise RuntimeError(" | ".join(tail) if tail else f"exit {result.returncode}")
+    line = next(
+        (out for out in result.stdout.splitlines() if out.startswith("window ")), None
+    )
+    if line is None:
+        raise RuntimeError(f"no window line on stdout: {result.stdout.strip()[-300:]}")
+    return dict(re.findall(r"(\w+)=(\S+)", line))
+
+
+def _rows(
+    path: Path, targets: list[int], top: int
+) -> tuple[list[dict], int, float, float]:
+    flat = np.fromfile(path, dtype="<f4")
+    if flat.size % len(targets):
+        raise RuntimeError(
+            f"{path.name}: {flat.size} logits, not a multiple of {len(targets)} rows"
+        )
+    logits = flat.reshape(len(targets), -1)
+    vocab = int(logits.shape[1])
+    order = np.argsort(-logits, axis=1, kind="stable")[:, :top]
+    records: list[dict] = []
+    total_nll = 0.0
+    top1_true = 0
+    for r in range(len(targets)):
+        row = logits[r].astype(np.float64)
+        if not np.isfinite(row).all():
+            raise RuntimeError(f"{path.name}: row {r} holds non-finite logits")
+        t = targets[r]
+        shift = row.max()
+        lse = float(shift + np.log(np.exp(row - shift).sum()))
+        nll = lse - float(logits[r, t])
+        rank = int((logits[r] > logits[r, t]).sum())
+        total_nll += nll
+        top1_true += int(rank == 0)
+        records.append(
+            {
+                "target": t,
+                "target_logit": float(logits[r, t]),
+                "rank": rank,
+                "nll": float(nll),
+                "top": [[int(i), float(logits[r, i])] for i in order[r]],
+            }
+        )
+    return records, vocab, total_nll / len(targets), top1_true / len(targets)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--tool", type=Path, default=TOOL)
+    parser.add_argument("--metallib", type=Path, default=METALLIB)
+    parser.add_argument(
+        "--gguf", type=Path, default=os.environ.get("SPLASH_RUST_M6_GGUF")
+    )
+    parser.add_argument("--model-root", type=Path, default=None)
+    parser.add_argument("--rows", type=int, default=256)
+    parser.add_argument("--top", type=int, default=32)
+    parser.add_argument("--only", type=str, action="append")
+    args = parser.parse_args()
+    if args.gguf is None:
+        parser.error("--gguf is required, or set SPLASH_RUST_M6_GGUF")
+    if args.rows < 8 or args.rows % 8:
+        parser.error("--rows must be a positive multiple of 8")
+    if args.top < 1:
+        parser.error("--top must be at least 1")
+    for label, path in (("--tool", args.tool), ("--metallib", args.metallib)):
+        if not path.exists():
+            parser.error(f"{label} does not exist: {path}")
+    if not STREAMS.exists():
+        parser.error(f"no streams file, run dump_decode.py first: {STREAMS}")
+
+    streams = json.loads(STREAMS.read_text())["streams"]
+    root = args.model_root or _model_root(args.gguf)
+    OUTPUT.mkdir(parents=True, exist_ok=True)
+    summary: list[dict] = []
+    for stream in streams:
+        name = stream["name"]
+        if args.only and name not in args.only:
+            continue
+        prompt = stream["prompt_tokens"]
+        window = _window(prompt, stream["tokens"], args.rows)
+        if window is None:
+            entry = {"name": name, "ok": False, "error": "fewer than 9 generated ids"}
+            summary.append(entry)
+            print(entry)
+            continue
+        ids, end, rows = window
+        try:
+            with tempfile.TemporaryDirectory(prefix="teacher-") as directory:
+                work = Path(directory)
+                stats = _run_tool(args, root, ids, end, rows, work)
+                records, vocab, nll, top1 = _rows(
+                    work / f"logits-{end}.f32",
+                    ids[end - rows : end + 1],
+                    args.top,
+                )
+        except (RuntimeError, subprocess.TimeoutExpired) as error:
+            summary.append({"name": name, "ok": False, "error": str(error)})
+            print(f"{name}: FAILED: {error}")
+            continue
+        first = next((r for r, rec in enumerate(records) if rec["rank"] > 0), None)
+        (OUTPUT / f"{name}.json").write_text(
+            json.dumps(
+                {
+                    "name": name,
+                    "kind": stream["kind"],
+                    "prompt_len": len(prompt),
+                    "end": end,
+                    "rows": rows,
+                    "vocab": vocab,
+                    "flags": FLAGS,
+                    "tool": stats,
+                    "nll": nll,
+                    "top1_true": top1,
+                    "first_nongreedy": first,
+                    "ids": ids,
+                    "rows_data": records,
+                },
+                indent=None,
+                separators=(",", ":"),
+            )
+        )
+        summary.append(
+            {
+                "name": name,
+                "ok": True,
+                "end": end,
+                "rows": rows,
+                "nll": nll,
+                "top1_true": top1,
+                "first_nongreedy": first,
+                "prefill_s": stats.get("prefill_s"),
+                "decode_s": stats.get("decode_s"),
+            }
+        )
+        print(
+            f"{name}: end {end}, rows {rows}, nll {nll:.4f} (tool {stats.get('nll')}), "
+            f"top1_true {top1:.4f} (tool {stats.get('top1_true')}), "
+            f"first non-greedy row {first}, "
+            f"prefill {stats.get('prefill_s')} s, decode {stats.get('decode_s')} s"
+        )
+
+    (OUTPUT / "summary.json").write_text(
+        json.dumps(
+            {
+                "model_root": root.name,
+                "metallib": args.metallib.name,
+                "flags": FLAGS,
+                "rows": args.rows,
+                "top": args.top,
+                "windows": summary,
+            },
+            indent=1,
+        )
+    )
+    ok = sum(1 for entry in summary if entry["ok"])
+    print(f"{ok} of {len(summary)} windows written -> {OUTPUT.relative_to(ROOT)}")
+
+
+if __name__ == "__main__":
+    main()

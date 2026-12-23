@@ -1,6 +1,7 @@
 {
   "tdd": "on",
   "allowedProviders": ["llama"],
+  "appsecExternalLlm": "code",
   "commitPlans": false,
   "commit": "auto-local"
 }
