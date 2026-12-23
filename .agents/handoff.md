@@ -34,7 +34,7 @@ reference/ clones: untouched, clean.
 
 ## Next step
 
-Plan P4 (`mingo-core:project`), starting from how upstream leaves dense attention at 2048 tokens: the sparse (QSA) path over the indexer keys, KV growth and prefill in several commands. The prefill target is met only at 2040 tokens so far.
+P4 is planned: `.agents/plans/2026-12-19-rust-port/p4-long-context.md` (draft), research in `research-p4-long-context.md`. Get the user's answers to D1-D4 there, then slice 0 (long oracle text and teacher-logits windows at 4K-128K).
 
 ## Open questions
 
