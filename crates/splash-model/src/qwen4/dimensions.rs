@@ -169,9 +169,18 @@ impl Dimensions {
         self.gdn_index(self.layers)
     }
 
+    pub fn attention_layers(&self) -> u32 {
+        self.attention_index(self.layers)
+    }
+
+    /// Attention layers before `layer`.
+    pub fn attention_index(&self, layer: u32) -> u32 {
+        layer / self.full_attention_period
+    }
+
     /// GDN layers before `layer`.
     pub fn gdn_index(&self, layer: u32) -> u32 {
-        layer - layer / self.full_attention_period
+        layer - self.attention_index(layer)
     }
 
     /// Columns of the attention's queries (and of its gate).
@@ -235,7 +244,9 @@ mod tests {
             .collect();
         assert_eq!(full, [3, 7, 11]);
         assert_eq!([0, 2, 4, 8].map(|l| QWEN4_35B.gdn_index(l)), [0, 2, 3, 6]);
+        assert_eq!([3, 7].map(|l| QWEN4_35B.attention_index(l)), [0, 1]);
         assert_eq!(QWEN4_35B.gdn_layers(), 30);
+        assert_eq!(QWEN4_35B.attention_layers(), 10);
     }
 
     #[test]

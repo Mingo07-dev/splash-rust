@@ -62,6 +62,11 @@ impl Block {
     pub fn rows(&self) -> u32 {
         self.lanes.iter().map(|l| l.rows).sum()
     }
+
+    /// Rows of the largest lane.
+    pub fn most_rows(&self) -> u32 {
+        self.lanes.iter().map(|l| l.rows).max().unwrap_or(0)
+    }
 }
 
 /// A `SplashTreeRow` as two words: the path to the row, itself included, then

@@ -1,6 +1,7 @@
 //! The Qwen4-35B-A3B family (`qwen4exp`).
 
 pub mod dimensions;
+pub mod kv;
 pub mod layers;
 pub mod state;
 pub mod weights;

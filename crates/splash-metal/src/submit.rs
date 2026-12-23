@@ -9,9 +9,10 @@ use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
     MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
-    MTLComputeCommandEncoder, MTLComputePipelineState, MTLSize,
+    MTLComputeCommandEncoder, MTLComputePipelineState, MTLResourceUsage, MTLSize,
 };
 
+use crate::buffer::Buffer;
 use crate::device::{Device, Pipeline};
 use crate::error::{MetalError, Result};
 use crate::graph::{CommandGraph, Dispatch, Grid, Size3};
@@ -80,7 +81,7 @@ impl Device {
                 let first = part * per_buffer;
                 let notify = (part + 1 == parts).then_some(&completion);
                 let pipelines = &pipelines[first..first + chunk.len()];
-                committed.push(self.encode(chunk, pipelines, notify)?);
+                committed.push(self.encode(chunk, pipelines, graph.reached(), notify)?);
             }
             Ok(committed)
         })?;
@@ -108,18 +109,23 @@ impl Device {
             .collect()
     }
 
-    /// Encodes `dispatches` into one command buffer and commits it; `completion`, if
-    /// given, is signalled when it completes.
+    /// Encodes `dispatches` into one command buffer, for which it makes `reached`
+    /// resident, and commits it; `completion`, if given, is signalled when it completes.
     fn encode(
         &self,
         dispatches: &[Dispatch],
         pipelines: &[Pipeline],
+        reached: &[Buffer],
         completion: Option<&Completion>,
     ) -> Result<CommandBuffer> {
         let command = self.queue.commandBuffer().ok_or(MetalError::Encoding)?;
         let encoder = command
             .computeCommandEncoder()
             .ok_or(MetalError::Encoding)?;
+        let usage = MTLResourceUsage::Read | MTLResourceUsage::Write;
+        for buffer in reached {
+            encoder.useResource_usage(ProtocolObject::from_ref(buffer.raw()), usage);
+        }
         for (dispatch, pipeline) in dispatches.iter().zip(pipelines) {
             encode_dispatch(&encoder, dispatch, pipeline);
         }

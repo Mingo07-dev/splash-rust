@@ -1,0 +1,452 @@
+//! What the attention layers carry from step to step: the lanes' keys and
+//! values in pages, and the indexer's keys.
+//!
+//! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
+//! runtime/metal/abi/KvExtent.h, runtime/ops/PageStorage.cpp and
+//! runtime/ops/BlockIndexer.cpp (Apache-2.0; see NOTICE). Changes: one extent
+//! of bf16 pages, of which each lane owns a run.
+//!
+//! A step writes its rows' keys and values in their positions' slots before it
+//! attends. A lane's rows follow one another, so those it accepts are already
+//! in place and the next step overwrites the others.
+
+use splash_metal::{Buffer, CommandGraph, Device, Storage};
+
+use super::Dimensions;
+use crate::ops::{
+    Block, KvLayer, MAX_BLOCK_ROWS, MAX_LANES, TARGET_PAIRS, indexer_commit, target_rope_tables,
+};
+use crate::{ModelError, Result};
+
+/// Tokens of a page (`SPLASH_TARGET_KV_BLOCK_TOKENS`).
+pub const PAGE_TOKENS: u32 = 32;
+/// An extent holds a multiple of these, which keeps every layer's part of it
+/// aligned.
+const EXTENT_PAGES: u32 = 32;
+/// Alignment of the addresses in a page table, whose low bits hold the page.
+const ADDRESS_ALIGNMENT: u64 = 16 * 1024;
+const BF16: usize = 2;
+
+/// Where the pages of the attention layers are in the extent, in bytes: each
+/// layer's keys, then its values, `[page][head][token][dimension]`; after all
+/// layers' the indexer's keys, `[layer][page][block][dimension]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KvLayout {
+    pub layers: u32,
+    pub extent_pages: u32,
+    /// A page of keys, or of values, of a layer.
+    pub page_bytes: usize,
+    /// A page of the indexer's keys of a layer.
+    pub index_page_bytes: usize,
+    /// The raw indexer keys of a layer's open block, all tokens but the last.
+    pub pending_bytes: usize,
+    pub block_tokens: u32,
+    /// Bytes of an indexer key.
+    pub index_key: usize,
+}
+
+impl KvLayout {
+    pub fn new(dims: &Dimensions, pages: u32) -> Self {
+        let index_key = dims.indexer_head as usize * BF16;
+        Self {
+            layers: dims.attention_layers(),
+            extent_pages: pages.next_multiple_of(EXTENT_PAGES),
+            page_bytes: (PAGE_TOKENS * dims.kv_width()) as usize * BF16,
+            index_page_bytes: (PAGE_TOKENS / dims.block_tokens) as usize * index_key,
+            pending_bytes: (dims.block_tokens - 1) as usize * index_key,
+            block_tokens: dims.block_tokens,
+            index_key,
+        }
+    }
+
+    fn region(&self) -> usize {
+        self.extent_pages as usize * self.page_bytes
+    }
+
+    pub fn keys(&self, layer: u32, page: u32) -> usize {
+        2 * layer as usize * self.region() + page as usize * self.page_bytes
+    }
+
+    pub fn values(&self, layer: u32, page: u32) -> usize {
+        self.region() + self.keys(layer, page)
+    }
+
+    /// Where the indexer's plane starts.
+    pub fn index_plane(&self) -> usize {
+        self.keys(self.layers, 0)
+    }
+
+    /// The indexer's keys of a layer.
+    pub fn index_layer_bytes(&self) -> usize {
+        self.extent_pages as usize * self.index_page_bytes
+    }
+
+    pub fn index(&self, layer: u32, page: u32) -> usize {
+        self.index_plane()
+            + layer as usize * self.index_layer_bytes()
+            + page as usize * self.index_page_bytes
+    }
+
+    fn bytes(&self) -> usize {
+        self.index(self.layers, 0)
+    }
+
+    pub(crate) fn kv_layer(&self, layer: u32) -> KvLayer {
+        KvLayer {
+            extent_pages: self.extent_pages,
+            offset: self.keys(layer, 0) as u32,
+        }
+    }
+}
+
+/// One lane's part of a step.
+#[derive(Clone, Debug)]
+pub struct KvLaneStep {
+    pub lane: usize,
+    /// Tokens before the step's rows, and so the first one's position.
+    pub committed: u32,
+    /// The lane's pages: an entry each, for keys and values and for the index.
+    pub pages: Buffer,
+    pub index_pages: Buffer,
+    /// The open blocks' raw indexer keys, a layer after another: before the
+    /// step, and where accepting its rows writes them.
+    pub pending: Buffer,
+    pub next_pending: Buffer,
+}
+
+/// A step of some lanes, which every attention layer of its graph takes part
+/// in.
+#[derive(Clone, Debug)]
+pub struct KvStep {
+    pub layout: KvLayout,
+    pub extent: Buffer,
+    pub lane_pages: u32,
+    pub block: Block,
+    pub lanes: Vec<KvLaneStep>,
+    /// Rows from one layer's part of `raw_keys` and `block_keys` to the next's.
+    pub layer_rows: u32,
+    /// The rows' raw indexer keys, and the keys of the blocks they complete.
+    pub raw_keys: Buffer,
+    pub block_keys: Buffer,
+    /// `BlockIndexerBlock` of the blocks each lane's rows may complete,
+    /// [`Self::LANE_BLOCKS`] a lane.
+    pub blocks: Buffer,
+    pub inverse_frequencies: Buffer,
+    /// The rows' rotary tables, which [`Self::rope_tables`] fills.
+    pub cosine: Buffer,
+    pub sine: Buffer,
+    positions: Buffer,
+}
+
+impl KvStep {
+    /// Blocks a lane's rows may end in.
+    pub const LANE_BLOCKS: u32 = MAX_BLOCK_ROWS / 4 + 1;
+
+    /// Fills the tables all layers of the graph read; before the first one.
+    pub fn rope_tables(&self, graph: &mut CommandGraph) {
+        target_rope_tables(
+            graph,
+            &self.positions,
+            &self.inverse_frequencies,
+            &self.cosine,
+            &self.sine,
+            self.block.rows(),
+        );
+    }
+
+    /// A layer's part of the raw keys or block keys.
+    pub(crate) fn layer_keys(&self, keys: &Buffer, layer: u32) -> Result<Buffer> {
+        let bytes = self.layer_rows as usize * self.layout.index_key;
+        Ok(keys.view(layer as usize * bytes, bytes)?)
+    }
+}
+
+#[derive(Debug)]
+struct Lane {
+    pages: Buffer,
+    index_pages: Buffer,
+    pending: [Buffer; 2],
+    /// Which pending keys the next step reads; accepting writes the others.
+    turn: usize,
+    committed: u32,
+    /// Rows of the last step, until some are accepted.
+    stepped: u32,
+}
+
+/// The attention states of a number of lanes, empty at first.
+#[derive(Debug)]
+pub struct KvStates {
+    layout: KvLayout,
+    extent: Buffer,
+    lane_pages: u32,
+    lanes: Vec<Lane>,
+    raw_keys: Buffer,
+    block_keys: Buffer,
+    inverse_frequencies: Buffer,
+    cosine: Buffer,
+    sine: Buffer,
+}
+
+impl KvStates {
+    /// Lanes of up to `tokens` tokens each, no more than the dense attention
+    /// reads.
+    pub fn new(device: &Device, dims: &Dimensions, lanes: usize, tokens: u32) -> Result<Self> {
+        let blocks_fit = dims.block_tokens == 4 && tokens <= dims.indexer_tokens;
+        if !blocks_fit || tokens == 0 || !(1..=MAX_LANES).contains(&lanes) {
+            return Err(ModelError::Unsupported(format!(
+                "attention states of {lanes} lanes of {tokens} tokens"
+            )));
+        }
+        let lane_pages = tokens.div_ceil(PAGE_TOKENS);
+        let layout = KvLayout::new(dims, lane_pages * lanes as u32);
+        // Shared storage starts zeroed.
+        let shared = |bytes: usize| device.buffer(bytes, Storage::Shared);
+        let extent = shared(layout.bytes())?;
+        let address = extent.gpu_address();
+        if !address.is_multiple_of(ADDRESS_ALIGNMENT) {
+            return Err(ModelError::Unsupported(format!(
+                "an extent at {address:#x}"
+            )));
+        }
+        let table = |lane: usize, plane: usize| {
+            let first = lane as u32 * lane_pages;
+            let entry = |page: u32| (address + plane as u64) | u64::from(page);
+            let entries: Vec<u64> = (first..first + lane_pages).map(entry).collect();
+            device.buffer_with(&entries)
+        };
+        let pending = || shared(layout.layers as usize * layout.pending_bytes);
+        let lane = |lane: usize| -> Result<Lane> {
+            Ok(Lane {
+                pages: table(lane, 0)?,
+                index_pages: table(lane, layout.index_plane())?,
+                pending: [pending()?, pending()?],
+                turn: 0,
+                committed: 0,
+                stepped: 0,
+            })
+        };
+        let rows = lanes * MAX_BLOCK_ROWS as usize;
+        let keys = || shared(layout.layers as usize * rows * layout.index_key);
+        let rope = || shared(rows * TARGET_PAIRS as usize * size_of::<f32>());
+        Ok(Self {
+            layout,
+            lane_pages,
+            lanes: (0..lanes).map(lane).collect::<Result<_>>()?,
+            raw_keys: keys()?,
+            block_keys: keys()?,
+            inverse_frequencies: device.buffer_with(&dims.inverse_frequencies())?,
+            cosine: rope()?,
+            sine: rope()?,
+            extent,
+        })
+    }
+
+    /// Tokens the lane has accepted.
+    pub fn committed(&self, lane: usize) -> u32 {
+        self.lanes[lane].committed
+    }
+
+    /// The next step of `lanes`, whose rows are the block's in turn. Until
+    /// [`Self::accept`], another step of a lane replaces this one. All steps
+    /// share the buffers of their rows' keys and tables.
+    pub fn step(&mut self, device: &Device, lanes: &[usize], block: Block) -> Result<KvStep> {
+        let distinct = (1..lanes.len()).all(|i| !lanes[..i].contains(&lanes[i]));
+        let known = lanes.iter().all(|&l| l < self.lanes.len());
+        if !distinct || !known || lanes.len() != block.lanes().len() {
+            return Err(ModelError::Unsupported(format!(
+                "a step of lanes {lanes:?}"
+            )));
+        }
+        let held = self.lane_pages * PAGE_TOKENS;
+        let mut steps = Vec::with_capacity(lanes.len());
+        let (mut positions, mut blocks) = (Vec::new(), Vec::new());
+        for (&index, rows) in lanes.iter().zip(block.lanes()) {
+            let lane = &self.lanes[index];
+            let committed = lane.committed;
+            if committed + rows.rows > held {
+                return Err(ModelError::Unsupported(format!(
+                    "{} rows after {committed} tokens in a lane of {held}",
+                    rows.rows
+                )));
+            }
+            positions.extend((committed..committed + rows.rows).flat_map(|p| [p; 3]));
+            // A block's record: its first token's position and rotary axes.
+            let open = committed / self.layout.block_tokens;
+            let of_lane = open..open + KvStep::LANE_BLOCKS;
+            blocks.extend(of_lane.flat_map(|b| [b * self.layout.block_tokens; 4]));
+            steps.push(KvLaneStep {
+                lane: index,
+                committed,
+                pages: lane.pages.clone(),
+                index_pages: lane.index_pages.clone(),
+                pending: lane.pending[lane.turn].clone(),
+                next_pending: lane.pending[1 - lane.turn].clone(),
+            });
+        }
+        let step = KvStep {
+            layout: self.layout,
+            extent: self.extent.clone(),
+            lane_pages: self.lane_pages,
+            lanes: steps,
+            layer_rows: self.lanes.len() as u32 * MAX_BLOCK_ROWS,
+            raw_keys: self.raw_keys.clone(),
+            block_keys: self.block_keys.clone(),
+            blocks: device.buffer_with(&blocks)?,
+            inverse_frequencies: self.inverse_frequencies.clone(),
+            cosine: self.cosine.clone(),
+            sine: self.sine.clone(),
+            positions: device.buffer_with(&positions)?,
+            block,
+        };
+        for (&index, rows) in lanes.iter().zip(step.block.lanes()) {
+            self.lanes[index].stepped = rows.rows;
+        }
+        Ok(step)
+    }
+
+    /// Keeps rows of each lane of the last step, a bit each: a path from its
+    /// first row on. Their indexer keys move when `graph` runs, which must be
+    /// after the step's own graph and before the next step's layers.
+    pub fn accept(
+        &mut self,
+        device: &Device,
+        graph: &mut CommandGraph,
+        step: &KvStep,
+        paths: &[u32],
+    ) -> Result<()> {
+        let refused = || ModelError::Unsupported(format!("paths {paths:x?} of the step"));
+        if paths.len() != step.lanes.len() {
+            return Err(refused());
+        }
+        for (of_step, &path) in step.lanes.iter().zip(paths) {
+            let lane = self.lanes.get(of_step.lane).ok_or_else(refused)?;
+            // Rows of a chain: none is kept without those before it.
+            let chain = path & 1 == 1 && path & (path + 1) == 0;
+            let current = lane.committed == of_step.committed;
+            if !chain || !current || path >> lane.stepped != 0 {
+                return Err(refused());
+            }
+        }
+        indexer_commit(graph, step, &device.buffer_with(paths)?);
+        for (of_step, path) in step.lanes.iter().zip(paths) {
+            let lane = &mut self.lanes[of_step.lane];
+            lane.committed += path.count_ones();
+            lane.turn = 1 - lane.turn;
+            lane.stepped = 0;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::qwen4::dimensions::QWEN4_35B;
+
+    #[test]
+    fn the_layers_parts_follow_each_other() {
+        let layout = KvLayout::new(&QWEN4_35B, 3);
+        assert_eq!((layout.layers, layout.extent_pages), (10, 32));
+        assert_eq!(layout.page_bytes, 2 * 32 * 256 * 2);
+        assert_eq!(layout.values(0, 0), 32 * 32768);
+        assert_eq!(layout.keys(1, 2), 32 * 65536 + 2 * 32768);
+        assert_eq!(layout.index_plane(), 10 * 32 * 65536);
+        assert_eq!(layout.index(1, 1), layout.index_plane() + 33 * 2048);
+        assert_eq!(layout.pending_bytes, 3 * 256);
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    mod gpu {
+        use super::*;
+
+        const KEY: usize = 128;
+
+        fn accept(device: &Device, states: &mut KvStates, step: &KvStep, paths: &[u32]) {
+            let mut graph = CommandGraph::new();
+            states.accept(device, &mut graph, step, paths).unwrap();
+            device.run(&graph).unwrap();
+        }
+
+        /// The first value of each key in a buffer.
+        fn firsts(buffer: &Buffer) -> Vec<u16> {
+            let values: Vec<u16> = buffer.read().unwrap();
+            values.iter().step_by(KEY).copied().collect()
+        }
+
+        #[test]
+        fn accepted_rows_fill_the_index_and_the_open_block() {
+            let device = Device::new().unwrap();
+            let mut states = KvStates::new(&device, &QWEN4_35B, 2, 64).unwrap();
+            let layer = 3;
+            // Row r's raw key is r + 1, the key of a block it ends 100 + r.
+            let mark = |states: &KvStates, from: u16| {
+                let row = |r: usize| vec![from + r as u16; KEY];
+                let rows: Vec<u16> = (0..32).flat_map(row).collect();
+                let bytes = rows.len() * 2;
+                let keys = if from < 100 {
+                    &states.raw_keys
+                } else {
+                    &states.block_keys
+                };
+                let part = keys.view(layer * bytes, bytes).unwrap();
+                part.write(&rows).unwrap();
+            };
+            mark(&states, 1);
+            mark(&states, 100);
+            let block = |rows: &[u32]| Block::chains(&device, rows).unwrap();
+
+            // Lane 1 first: six of its seven rows, then lane 0's only one.
+            let step = states.step(&device, &[1, 0], block(&[7, 1])).unwrap();
+            accept(&device, &mut states, &step, &[0b11_1111, 0b1]);
+            assert_eq!([0, 1].map(|l| states.committed(l)), [1, 6]);
+            let pending = |step: &KvStep, lane: usize| {
+                let bytes = step.layout.pending_bytes;
+                let pending = &step.lanes[lane].pending;
+                firsts(&pending.view(layer * bytes, bytes).unwrap())
+            };
+            let step = states.step(&device, &[1, 0], block(&[3, 1])).unwrap();
+            assert_eq!(pending(&step, 0), [5, 6, 0]);
+            assert_eq!(pending(&step, 1), [8, 0, 0]);
+
+            // Rows 0 and 1 end lane 1's second block, whose key is row 1's.
+            accept(&device, &mut states, &step, &[0b111, 0b1]);
+            let index = |page: u32| {
+                let layout = &step.layout;
+                let at = layout.index(layer as u32, page);
+                let page = step.extent.view(at, layout.index_page_bytes);
+                firsts(&page.unwrap())
+            };
+            // Lane 1's pages come after lane 0's two.
+            assert_eq!(index(2), [103, 101, 0, 0, 0, 0, 0, 0]);
+            assert_eq!(index(0), [0; 8]);
+            let step = states.step(&device, &[1, 0], block(&[1, 1])).unwrap();
+            assert_eq!(pending(&step, 0), [3, 0, 0]);
+            assert_eq!(pending(&step, 1), [8, 4, 0]);
+        }
+
+        #[test]
+        fn a_lane_takes_only_what_it_stepped_and_holds() {
+            let device = Device::new().unwrap();
+            let mut states = KvStates::new(&device, &QWEN4_35B, 1, 32).unwrap();
+            let block = |rows: u32| Block::chains(&device, &[rows]).unwrap();
+            let step = states.step(&device, &[0], block(16)).unwrap();
+            let mut graph = CommandGraph::new();
+            for path in [0, 0b10, 0b101, 0x1FFFF] {
+                let refused = states.accept(&device, &mut graph, &step, &[path]);
+                assert!(refused.is_err(), "{path:#b}");
+            }
+            accept(&device, &mut states, &step, &[0xFFFF]);
+            assert!(
+                states.accept(&device, &mut graph, &step, &[1]).is_err(),
+                "a step accepted before"
+            );
+            let step = states.step(&device, &[0], block(1)).unwrap();
+            accept(&device, &mut states, &step, &[1]);
+            assert!(
+                states.step(&device, &[0], block(16)).is_err(),
+                "a full lane"
+            );
+            assert!(KvStates::new(&device, &QWEN4_35B, 1, 2049).is_err());
+        }
+    }
+}

@@ -1,19 +1,24 @@
 //! Kernel dispatches of the graph's operations: each function appends to a
 //! command graph, whose dispatches see the writes of those before them.
 
+mod attention;
 mod block;
 mod embedding;
 mod gdn;
 mod hyper;
+mod indexer;
 mod linear;
 mod normalization;
 mod rope;
 mod sampling;
 
+pub(crate) use attention::KvLayer;
+pub use attention::{ATTENTION_PACKED, AttentionScratch, attention_decode};
 pub use block::{Block, MAX_BLOCK_ROWS};
 pub use embedding::embed_iq4_nl;
 pub use gdn::{PACKED_STRIDE, gdn_decode};
 pub use hyper::{HyperMix, HyperOps, HyperScratch};
+pub use indexer::{indexer_commit, indexer_pool};
 pub use linear::{Input, LinearOps, LinearScratch, ScratchSize, Target, float_projection};
 pub use normalization::rms_norm;
 pub use rope::{TARGET_PAIRS, target_rope_tables};
@@ -23,6 +28,12 @@ use splash_metal::{Buffer, Dispatch, Grid, PipelineKey, Size3};
 
 /// Threads of the kernels' usual threadgroup.
 const GROUP_THREADS: u32 = 256;
+
+/// A binding for each lane a kernel may take: those the step lacks repeat the
+/// first one's.
+fn lane_bindings(lanes: &[Buffer]) -> [Buffer; MAX_LANES] {
+    std::array::from_fn(|i| lanes.get(i).unwrap_or(&lanes[0]).clone())
+}
 
 /// A dispatch of `groups` threadgroups of `threads` threads.
 fn dispatch<P: Copy>(

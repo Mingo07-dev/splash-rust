@@ -121,18 +121,6 @@ fn run(m6: &M6, weights: &GdnWeights, layer: u32, steps: &[Vec<LaneStep>]) -> Ve
     outcomes
 }
 
-/// The largest error of a chunk of `width` values, relative to its norm.
-fn relative_error(got: &[f32], want: &[f32], width: usize) -> f32 {
-    assert_eq!(got.len(), want.len());
-    let norm = |values: &mut dyn Iterator<Item = f32>| values.map(|x| x * x).sum::<f32>().sqrt();
-    let chunks = got.chunks_exact(width).zip(want.chunks_exact(width));
-    let errors = chunks.map(|(g, w)| {
-        let error = norm(&mut g.iter().zip(w).map(|(g, w)| g - w));
-        error / norm(&mut w.iter().copied()).max(f32::MIN_POSITIVE)
-    });
-    errors.fold(0.0, |most, e| if e > most || e.is_nan() { e } else { most })
-}
-
 /// Checks the steps' states and rows, each from what the GPU projected for it.
 /// `tables`: whether the layer's output projection reads a table, which the
 /// recurrence then fills, from three rows on.

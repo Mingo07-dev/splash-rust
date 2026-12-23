@@ -83,6 +83,7 @@ impl Dispatch {
 #[derive(Clone, Debug, Default)]
 pub struct CommandGraph {
     dispatches: Vec<Dispatch>,
+    reached: Vec<Buffer>,
 }
 
 impl CommandGraph {
@@ -97,6 +98,20 @@ impl CommandGraph {
 
     pub fn dispatches(&self) -> &[Dispatch] {
         &self.dispatches
+    }
+
+    /// Declares a buffer whose GPU address kernels read from another one and then
+    /// read or write through: Metal keeps only bound buffers resident by itself.
+    pub fn reach(&mut self, buffer: &Buffer) -> &mut Self {
+        if !self.reached.iter().any(|b| b.same_allocation(buffer)) {
+            self.reached.push(buffer.clone());
+        }
+        self
+    }
+
+    /// The buffers declared by [`Self::reach`], one an allocation.
+    pub fn reached(&self) -> &[Buffer] {
+        &self.reached
     }
 
     pub fn len(&self) -> usize {

@@ -165,6 +165,18 @@ pub fn assert_close(label: &str, got: &[f32], want: &[f32], relative: f32, absol
     }
 }
 
+/// The largest error of a chunk of `width` values, relative to its norm.
+pub fn relative_error(got: &[f32], want: &[f32], width: usize) -> f32 {
+    assert_eq!(got.len(), want.len());
+    let norm = |values: &mut dyn Iterator<Item = f32>| values.map(|x| x * x).sum::<f32>().sqrt();
+    let chunks = got.chunks_exact(width).zip(want.chunks_exact(width));
+    let errors = chunks.map(|(g, w)| {
+        let error = norm(&mut g.iter().zip(w).map(|(g, w)| g - w));
+        error / norm(&mut w.iter().copied()).max(f32::MIN_POSITIVE)
+    });
+    errors.fold(0.0, |most, e| if e > most || e.is_nan() { e } else { most })
+}
+
 /// `got`, a projection of `input` to `outputs` values a row, at the outputs
 /// `checked`, whose weights are `dense`.
 pub fn assert_projects(

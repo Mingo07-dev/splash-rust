@@ -1,8 +1,10 @@
 //! The operations in plain f32 on the CPU: slow, written from the model's
 //! formulas and not from the kernels, which the tests check against them.
 
+mod attention;
 mod gdn;
 
+pub use attention::{Attention, AttentionHistory};
 pub use gdn::{Gdn, GdnState};
 
 use crate::float::bf16_round;

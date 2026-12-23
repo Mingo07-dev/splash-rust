@@ -1,0 +1,282 @@
+//! M6's attention layers over decode steps, against the CPU attention.
+//!
+//! Run: `SPLASH_RUST_M6_GGUF=<path> cargo test -p splash-model --release --test m6_attention -- --ignored`
+
+// GPU tests need an Apple-silicon Mac; elsewhere they are not built.
+#![cfg(all(target_os = "macos", target_arch = "aarch64"))]
+
+mod common;
+
+use common::*;
+use splash_metal::Buffer;
+use splash_model::ops::{ATTENTION_PACKED, Block, LinearOps};
+use splash_model::qwen4::dimensions::QWEN4_35B;
+use splash_model::qwen4::kv::{KvStates, KvStep, PAGE_TOKENS};
+use splash_model::qwen4::layers::AttentionLayer;
+use splash_model::qwen4::weights::{AttentionWeights, MixerWeights};
+use splash_model::reference::{Attention, AttentionHistory};
+
+const PACKED: usize = ATTENTION_PACKED as usize;
+const WIDTH: usize = 4096;
+const HEAD: usize = 256;
+const KV_HEADS: usize = 2;
+const INDEX_KEY: usize = 128;
+/// Tokens a lane holds: three pages.
+const TOKENS: u32 = 96;
+/// Error of a head's row, relative to its norm.
+const KEY_ERROR: f32 = 1e-2;
+const HIDDEN_ERROR: f32 = 1e-2;
+
+/// Rows a lane steps and how many of them it accepts.
+type LaneStep = (u32, u32);
+
+/// What one step left, its rows and then each lane's.
+#[derive(PartialEq)]
+struct Outcome {
+    packed: Vec<f32>,
+    hidden: Vec<f32>,
+    output: Vec<f32>,
+    raw_keys: Vec<f32>,
+    lanes: Vec<LaneOutcome>,
+}
+
+/// A lane's tokens after the step's rows, and its index and open block after
+/// those it accepted.
+#[derive(PartialEq)]
+struct LaneOutcome {
+    history: AttentionHistory,
+    index: Vec<f32>,
+    pending: Vec<f32>,
+}
+
+fn attention_weights(m6: &M6, layer: u32) -> AttentionWeights {
+    match m6.loader().layer(layer).unwrap().mixer {
+        MixerWeights::Attention(weights) => weights,
+        MixerWeights::Gdn(_) => panic!("layer {layer} is a GDN layer"),
+    }
+}
+
+fn reference_layer(m6: &M6, layer: u32) -> Attention<'static> {
+    let norm = |name: &str, columns| m6.stored(&format!("blk.{layer}.{name}"), columns, 0..1);
+    Attention {
+        dims: &QWEN4_35B,
+        query_norm: norm("attn_q_norm.weight", HEAD),
+        key_norm: norm("attn_k_norm.weight", HEAD),
+        indexer_key_norm: norm("indexer.k_norm.weight", INDEX_KEY),
+    }
+}
+
+/// The first `tokens` tokens of the lane in its pages.
+fn stored_history(step: &KvStep, index: u32, lane: usize, tokens: u32) -> AttentionHistory {
+    let layout = &step.layout;
+    let first_page = lane as u32 * step.lane_pages;
+    let row = |token: u32, tensor: &dyn Fn(u32, u32) -> usize| -> Vec<f32> {
+        let page = tensor(index, first_page + token / PAGE_TOKENS);
+        let slot = |head: usize| {
+            let row = head * PAGE_TOKENS as usize + (token % PAGE_TOKENS) as usize;
+            read_bf16(&step.extent.view(page + row * HEAD * 2, HEAD * 2).unwrap())
+        };
+        (0..KV_HEADS).flat_map(slot).collect()
+    };
+    let keys = |layer, page| layout.keys(layer, page);
+    let values = |layer, page| layout.values(layer, page);
+    AttentionHistory {
+        keys: (0..tokens).map(|t| row(t, &keys)).collect(),
+        values: (0..tokens).map(|t| row(t, &values)).collect(),
+    }
+}
+
+/// Runs the steps from empty lanes, each on rows of its own.
+fn run(m6: &M6, weights: &AttentionWeights, layer: u32, steps: &[Vec<LaneStep>]) -> Vec<Outcome> {
+    let index = QWEN4_35B.attention_index(layer);
+    let layer = AttentionLayer {
+        dims: &QWEN4_35B,
+        weights,
+        index,
+        linear: LinearOps {
+            cores: m6.device.capabilities().gpu_cores,
+        },
+    };
+    let count = |lanes: &[LaneStep]| lanes.iter().map(|l| l.0).sum::<u32>();
+    let total: u32 = steps.iter().map(|lanes| count(lanes)).sum();
+    let inputs = sample(total as usize, HIDDEN, 1.0);
+    let lanes: Vec<usize> = (0..steps[0].len()).collect();
+    let most = steps.iter().map(|lanes| count(lanes)).max().unwrap();
+    let scratch = layer.scratch(&m6.device, lanes.len(), most).unwrap();
+    let mut states = KvStates::new(&m6.device, &QWEN4_35B, lanes.len(), TOKENS).unwrap();
+
+    let mut first = 0;
+    let mut outcomes = Vec::new();
+    for lane_steps in steps {
+        let rows: Vec<u32> = lane_steps.iter().map(|l| l.0).collect();
+        let count = count(lane_steps) as usize;
+        let mut input = inputs[first * HIDDEN..][..count * HIDDEN].to_vec();
+        first += count;
+        input.resize(count.next_multiple_of(8) * HIDDEN, 0.0);
+        let input = m6.device.buffer_with(&to_bf16(&input)).unwrap();
+        let output = m6.bf16(count.next_multiple_of(8) * HIDDEN);
+        let block = Block::chains(&m6.device, &rows).unwrap();
+        let step = states.step(&m6.device, &lanes, block).unwrap();
+        m6.run(|g| {
+            step.rope_tables(g);
+            layer.decode(g, &step, &input, &output, &scratch).unwrap()
+        });
+
+        let rows_of = |buffer: &Buffer, columns: usize, from: usize| {
+            let row = columns * 2;
+            read_bf16(&buffer.view(from * row, count * row).unwrap())
+        };
+        let raw_from = (index * step.layer_rows) as usize;
+        let mut outcome = Outcome {
+            packed: rows_of(&scratch.packed, PACKED, 0),
+            hidden: rows_of(&scratch.hidden, WIDTH, 0),
+            output: rows_of(&output, HIDDEN, 0),
+            raw_keys: rows_of(&step.raw_keys, INDEX_KEY, raw_from),
+            lanes: Vec::new(),
+        };
+        let paths: Vec<u32> = lane_steps.iter().map(|l| (1 << l.1) - 1).collect();
+        m6.run(|g| states.accept(&m6.device, g, &step, &paths).unwrap());
+        for (lane, of_step) in step.lanes.iter().enumerate() {
+            let layout = &step.layout;
+            let view = |buffer: &Buffer, at, bytes| read_bf16(&buffer.view(at, bytes).unwrap());
+            let page = lane as u32 * step.lane_pages;
+            let blocks = (states.committed(lane) / 4) as usize;
+            let pending = index as usize * layout.pending_bytes;
+            outcome.lanes.push(LaneOutcome {
+                history: stored_history(&step, index, lane, of_step.committed + rows[lane]),
+                index: view(
+                    &step.extent,
+                    layout.index(index, page),
+                    blocks * layout.index_key,
+                ),
+                pending: view(&of_step.next_pending, pending, layout.pending_bytes),
+            });
+        }
+        outcomes.push(outcome);
+    }
+    outcomes
+}
+
+/// What the reference holds for a lane.
+#[derive(Clone, Default)]
+struct LaneReference {
+    history: AttentionHistory,
+    /// Every accepted token's raw indexer key.
+    raw_keys: Vec<f32>,
+}
+
+/// Checks the steps' rows, pages and indexes, each from what the GPU projected
+/// for it. `tables`: whether the layer's output projection reads a table,
+/// which the attention then fills, from three rows on.
+fn check(m6: &M6, layer: u32, tables: bool, steps: &[Vec<LaneStep>]) {
+    let weights = attention_weights(m6, layer);
+    let linear = LinearOps {
+        cores: m6.device.capabilities().gpu_cores,
+    };
+    let tabulated = [1, 3].map(|rows| linear.takes_table(&[&weights.output], rows).unwrap());
+    println!("layer {layer}: output tables from one and three rows on: {tabulated:?}");
+    assert_eq!(tabulated[1], tables, "layer {layer}: tables");
+    let outcomes = run(m6, &weights, layer, steps);
+    let again = run(m6, &weights, layer, steps);
+    assert!(outcomes == again, "layer {layer}: a second run differs");
+
+    let reference = reference_layer(m6, layer);
+    let checked: Vec<usize> = (0..HIDDEN).step_by(7).collect();
+    let name = format!("blk.{layer}.attn_output.weight");
+    let dense = m6.stored(&name, WIDTH, checked.iter().copied());
+    let mut lanes = vec![LaneReference::default(); steps[0].len()];
+    let (mut worst_hidden, mut worst_key, mut worst_index) = (0f32, 0f32, 0f32);
+    for (number, (lane_steps, outcome)) in steps.iter().zip(&outcomes).enumerate() {
+        let label = format!("layer {layer}, step {number}");
+        let mut first = 0;
+        for (lane, &(rows, accepted)) in lane_steps.iter().enumerate() {
+            let label = format!("{label}, lane {lane}");
+            let LaneReference { history, raw_keys } = &mut lanes[lane];
+            let committed = history.keys.len();
+            for row in first..first + rows as usize {
+                let want = reference.step(history, &outcome.packed[row * PACKED..][..PACKED]);
+                let error = relative_error(&outcome.hidden[row * WIDTH..][..WIDTH], &want, HEAD);
+                assert!(error <= HIDDEN_ERROR, "{label}, row {row}: {error}");
+                worst_hidden = worst_hidden.max(error);
+            }
+            let got = &outcome.lanes[lane];
+            assert!(got.history.values == history.values, "{label}: values");
+            let error = relative_error(&got.history.keys.concat(), &history.keys.concat(), HEAD);
+            assert!(error <= KEY_ERROR, "{label}: keys {error}");
+            worst_key = worst_key.max(error);
+
+            let kept = committed + accepted as usize;
+            history.truncate(kept);
+            let accepted = accepted as usize * INDEX_KEY;
+            raw_keys.extend(&outcome.raw_keys[first * INDEX_KEY..][..accepted]);
+            first += rows as usize;
+            let (blocks, open) = raw_keys.as_chunks::<{ 4 * INDEX_KEY }>();
+            let keys = blocks.iter().enumerate();
+            let want: Vec<f32> = keys
+                .flat_map(|(b, raw)| reference.block_key(raw, 4 * b as u32))
+                .collect();
+            let error = relative_error(&got.index, &want, INDEX_KEY);
+            assert!(error <= KEY_ERROR, "{label}: index {error}");
+            worst_index = worst_index.max(error);
+            let (pending, rest) = got.pending.split_at(open.len());
+            assert!(pending == open, "{label}: open block");
+            assert!(rest.iter().all(|&x| x == 0.0), "{label}: past the block");
+        }
+        assert_projects(
+            &label,
+            &outcome.output,
+            &outcome.hidden,
+            &dense,
+            HIDDEN,
+            &checked,
+            BF16_ERROR,
+        );
+    }
+    let tokens: Vec<usize> = lanes.iter().map(|l| l.history.keys.len()).collect();
+    println!(
+        "layer {layer}, {tokens:?} tokens: hidden {worst_hidden:e}, keys {worst_key:e}, \
+         index {worst_index:e}"
+    );
+}
+
+/// The raw keys come from the layer's input, which the checks take as given.
+#[test]
+#[ignore = "needs the M6 GGUF (SPLASH_RUST_M6_GGUF)"]
+fn raw_indexer_keys_are_the_projected_rows() {
+    let m6 = M6::open();
+    let weights = attention_weights(&m6, 3);
+    let steps = [vec![(5, 5)]];
+    let outcome = &run(&m6, &weights, 3, &steps)[0];
+    let outputs: Vec<usize> = (0..INDEX_KEY).collect();
+    let dense = m6.stored("blk.3.indexer.k_proj.weight", HIDDEN, 0..INDEX_KEY);
+    let input = sample(5, HIDDEN, 1.0);
+    let got = &outcome.raw_keys;
+    assert_projects(
+        "raw keys", got, &input, &dense, INDEX_KEY, &outputs, BF16_ERROR,
+    );
+}
+
+#[test]
+#[ignore = "needs the M6 GGUF (SPLASH_RUST_M6_GGUF)"]
+fn single_rows_then_blocks_attend_across_pages() {
+    let m6 = M6::open();
+    // Single rows over the first page's end, a block over the second's.
+    let mut steps = vec![vec![(1, 1)]; 35];
+    steps.extend([(8, 5), (3, 3), (16, 10), (2, 2), (16, 16), (7, 1), (9, 9)].map(|s| vec![s]));
+    check(&m6, 3, true, &steps);
+}
+
+#[test]
+#[ignore = "needs the M6 GGUF (SPLASH_RUST_M6_GGUF)"]
+fn lanes_of_one_step_keep_to_their_own_pages() {
+    let m6 = M6::open();
+    let steps = [
+        vec![(1, 1), (16, 16), (6, 3)],
+        vec![(12, 9), (1, 1), (3, 3)],
+        vec![(2, 2), (16, 16), (14, 1)],
+        vec![(1, 1), (5, 4), (1, 1)],
+    ];
+    // Q8_0 output planes, then F16 ones, which read rows and no table.
+    check(&m6, 7, true, &steps);
+    check(&m6, 11, false, &steps);
+}
