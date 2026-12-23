@@ -34,7 +34,7 @@ reference/ clones: untouched, clean.
 
 ## Next step
 
-P4 (`.agents/plans/2026-12-19-rust-port/p4-long-context.md`, approved, D1-D4 in its Decisions log): slice 0 done (`c7bd54e`, long oracle in `testdata/oracle/long/`); next slice 1, KV and tables to a capacity of 131072.
+P4 (`.agents/plans/2026-12-19-rust-port/p4-long-context.md`, approved, D1-D4 in its Decisions log): slice 0 done (`c7bd54e`, long oracle in `testdata/oracle/long/`); next slice 1, KV and tables to a capacity (131072 first; scope widened to the native 1M in slice 8, D5 on memory still open).
 
 ## Open questions
 
