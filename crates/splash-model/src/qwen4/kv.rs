@@ -164,6 +164,13 @@ impl KvStep {
         );
     }
 
+    /// Tokens of the longest lane, the step's rows with them.
+    pub fn most_tokens(&self) -> u32 {
+        let lanes = self.lanes.iter().zip(self.block.lanes());
+        let tokens = lanes.map(|(lane, rows)| lane.committed + rows.rows);
+        tokens.max().unwrap_or(0)
+    }
+
     /// A layer's part of the raw keys or block keys.
     pub(crate) fn layer_keys(&self, keys: &Buffer, layer: u32) -> Result<Buffer> {
         let bytes = self.layer_rows as usize * self.layout.index_key;

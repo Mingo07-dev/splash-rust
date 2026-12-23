@@ -8,14 +8,16 @@
 use splash_metal::{Buffer, CommandGraph, Device};
 
 use super::{Rows, linear_scratch, over_scratch};
-use crate::Result;
 use crate::ops::{
-    ATTENTION_PACKED, AttentionScratch, Input, LinearOps, LinearScratch, Target, attention_rows,
-    float_projection, indexer_pool, indexer_prompt,
+    ATTENTION_PACKED, AttentionScratch, BlockLists, Input, LinearOps, LinearScratch,
+    SelectionScratch, Target, attention_block_lists, attention_rows, float_projection,
+    indexer_pool, indexer_project, indexer_prompt, indexer_select, prompt_score_rows,
 };
 use crate::qwen4::Dimensions;
 use crate::qwen4::kv::KvStep;
 use crate::qwen4::weights::{AttentionWeights, Planes};
+use crate::selection::LANE_ROWS;
+use crate::{ModelError, Result};
 
 /// What the attention layers of one command graph share.
 #[derive(Clone, Debug)]
@@ -28,6 +30,18 @@ pub struct AttentionLayerScratch {
     pub hidden: Buffer,
     attention: AttentionScratch,
     linear: LinearScratch,
+    /// For lanes that outgrow the dense attention.
+    pub sparse: Option<SparseScratch>,
+}
+
+/// What the block selection of a prompt's rows takes.
+#[derive(Clone, Debug)]
+pub struct SparseScratch {
+    /// The rows' indexer queries and keys, fp32 as projected.
+    query: Buffer,
+    key: Buffer,
+    pub selection: SelectionScratch,
+    pub lists: BlockLists,
 }
 
 /// The `index`-th of the attention layers.
@@ -40,13 +54,14 @@ pub struct AttentionLayer<'a> {
 }
 
 impl AttentionLayer<'_> {
-    /// Scratch for steps of up to `lanes` lanes, and `rows` rows in all, or
-    /// prompts of as many, of any of `layers`.
+    /// Scratch for steps of up to `lanes` lanes of up to `tokens` tokens, and
+    /// `rows` rows in all, or prompts of as many, of any of `layers`.
     pub fn scratch(
         layers: &[Self],
         device: &Device,
         lanes: usize,
         rows: u32,
+        tokens: u32,
     ) -> Result<AttentionLayerScratch> {
         let projections = layers.iter().flat_map(|l| {
             let output = &l.weights.output;
@@ -55,20 +70,31 @@ impl AttentionLayer<'_> {
                 (l.linear, vec![output], output.rows),
             ]
         });
-        let output = &layers[0].weights.output;
+        let AttentionLayer { dims, weights, .. } = layers[0];
+        let top_blocks = dims.top_blocks();
         let held = Rows { device, rows };
+        let sparse = (tokens > dims.dense_tokens()).then(|| {
+            Ok::<_, ModelError>(SparseScratch {
+                query: held.f32(weights.indexer_query.rows)?,
+                key: held.f32(weights.indexer_key.rows)?,
+                selection: SelectionScratch::new(device, tokens, rows, prompt_score_rows(tokens))?,
+                lists: BlockLists::new(device, top_blocks, rows.div_ceil(LANE_ROWS))?,
+            })
+        });
         Ok(AttentionLayerScratch {
             rows,
             packed: held.bf16(ATTENTION_PACKED)?,
-            hidden: held.bf16(output.columns)?,
-            attention: AttentionScratch::new(device, lanes, rows)?,
+            hidden: held.bf16(weights.output.columns)?,
+            attention: AttentionScratch::new(device, lanes, rows, tokens, top_blocks)?,
             linear: linear_scratch(device, projections, rows)?,
+            sparse: sparse.transpose()?,
         })
     }
 
     /// `output = mixer(input)` for the step's bf16 rows, after the step's
     /// [`KvStep::rope_tables`]. From three rows on both must hold whole lanes
-    /// of [`LANE_ROWS`] rows.
+    /// of [`LANE_ROWS`] rows. A prompt past the dense attention's tokens reads
+    /// the blocks its rows select.
     pub fn decode(
         &self,
         graph: &mut CommandGraph,
@@ -79,13 +105,19 @@ impl AttentionLayer<'_> {
     ) -> Result<()> {
         let rows = step.block.rows();
         over_scratch("an attention step", rows, scratch.rows)?;
-        let raw_keys = step.layer_keys(&step.raw_keys, self.index)?;
-        let key = &self.weights.indexer_key;
-        float_projection(graph, key, input, Target::bf16(&raw_keys, key.rows), rows)?;
-        if step.block.is_prompt() {
-            indexer_prompt(graph, self.weights, self.index, step)?;
+        let selects = step.block.is_prompt() && step.most_tokens() > self.dims.dense_tokens();
+        let sparse = scratch.sparse.as_ref().filter(|_| selects);
+        if let Some(sparse) = sparse {
+            self.select(graph, step, input, sparse)?;
         } else {
-            indexer_pool(graph, self.weights, self.index, step)?;
+            let raw_keys = step.layer_keys(&step.raw_keys, self.index)?;
+            let key = &self.weights.indexer_key;
+            float_projection(graph, key, input, Target::bf16(&raw_keys, key.rows), rows)?;
+            if step.block.is_prompt() {
+                indexer_prompt(graph, self.weights, self.index, step)?;
+            } else {
+                indexer_pool(graph, self.weights, self.index, step)?;
+            }
         }
 
         let AttentionLayerScratch {
@@ -109,11 +141,12 @@ impl AttentionLayer<'_> {
             graph,
             self.weights,
             self.index,
-            self.dims.indexer_tokens / self.dims.block_tokens,
+            self.dims.top_blocks(),
             step,
             packed,
             hidden,
             tabulated.then_some(linear),
+            sparse.map(|s| &s.lists),
             attention,
         )?;
         let hidden = if tabulated {
@@ -129,6 +162,32 @@ impl AttentionLayer<'_> {
             rows,
             linear,
         )
+    }
+
+    /// Indexes a prompt's rows and lists the blocks they attend.
+    fn select(
+        &self,
+        graph: &mut CommandGraph,
+        step: &KvStep,
+        input: &Buffer,
+        sparse: &SparseScratch,
+    ) -> Result<()> {
+        let SparseScratch {
+            query,
+            key,
+            selection,
+            lists,
+        } = sparse;
+        let w = self.weights;
+        for (weights, target) in [(&w.indexer_query, query), (&w.indexer_key, key)] {
+            let target = Target::f32(target, weights.rows);
+            float_projection(graph, weights, input, target, step.block.rows())?;
+        }
+        let query_norm = &w.indexer_query_norm;
+        indexer_project(graph, query_norm, self.index, query, key, step, selection)?;
+        indexer_prompt(graph, w, self.index, step)?;
+        indexer_select(graph, self.index, self.dims.top_blocks(), step, selection)?;
+        attention_block_lists(graph, step, selection, lists)
     }
 
     /// The projections side by side in a packed row.

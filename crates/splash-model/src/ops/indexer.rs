@@ -28,6 +28,24 @@ const SELECT_THREADS: u32 = 1024;
 const TILE_ROWS: u32 = 8;
 const TILE_SLACK: u32 = (TILE_ROWS - 1).div_ceil(BLOCK_TOKENS);
 const WORD_BITS: u32 = u32::BITS;
+/// Tokens of the model's whole window, and the rows of a prompt whose scores
+/// over it the score scratch holds.
+const WINDOW_TOKENS: u32 = 1 << 20;
+const WINDOW_SCORE_ROWS: u32 = 256;
+
+/// Words of a row's mask in a lane of up to `tokens` tokens.
+const fn mask_words(tokens: u32) -> u32 {
+    // The last tile may pass the last token.
+    let open = (tokens + 2 * TILE_ROWS - 1) / BLOCK_TOKENS;
+    (open + 1 + TILE_SLACK).div_ceil(WORD_BITS)
+}
+
+/// Rows of a prompt to score at a time in a lane of up to `tokens` tokens:
+/// whole tiles whose scores take no more than the window's.
+pub fn prompt_score_rows(tokens: u32) -> u32 {
+    let rows = WINDOW_SCORE_ROWS * mask_words(WINDOW_TOKENS) / mask_words(tokens);
+    (rows / SCORE_ROWS).max(1) * SCORE_ROWS
+}
 
 /// `BlockIndexerProjectParams`.
 #[repr(C)]
@@ -119,9 +137,7 @@ impl SelectionScratch {
                 "a selection of {rows} rows of {tokens} tokens, {score_rows} at a time"
             )));
         }
-        // The last tile may pass the last token.
-        let open = (tokens + 2 * TILE_ROWS - 1) / BLOCK_TOKENS;
-        let mask_words = (open + 1 + TILE_SLACK).div_ceil(WORD_BITS);
+        let mask_words = mask_words(tokens);
         let score_rows = score_rows.min(rows);
         let shared =
             |rows: u32, bytes: u32| device.buffer(rows as usize * bytes as usize, Storage::Shared);
@@ -142,9 +158,7 @@ impl SelectionScratch {
     /// Whether the rows of a step fit, and the blocks of their histories.
     pub(super) fn holds(&self, step: &KvStep) -> Result<()> {
         let rows = step.block.rows();
-        let ends = step.lanes.iter().zip(step.block.lanes());
-        let blocks = ends.map(|(lane, of_lane)| (lane.committed + of_lane.rows) / BLOCK_TOKENS);
-        let blocks = blocks.max().unwrap_or(0);
+        let blocks = step.most_tokens() / BLOCK_TOKENS;
         if rows > self.rows || blocks + TILE_SLACK >= self.mask_words * WORD_BITS {
             return Err(ModelError::Unsupported(format!(
                 "a selection of {rows} rows over {blocks} blocks"
@@ -403,4 +417,20 @@ pub fn indexer_commit(graph: &mut CommandGraph, step: &KvStep, paths: &Buffer) {
         Size3::new(step.layout.layers, lanes, 1),
         KEY_THREADS,
     ));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_prompts_scores_take_no_more_than_the_windows() {
+        assert_eq!(prompt_score_rows(WINDOW_TOKENS), 256);
+        assert_eq!(prompt_score_rows(2 * WINDOW_TOKENS), 128);
+        for tokens in [1, 2052, 8192, 131_072, 232_448] {
+            let rows = prompt_score_rows(tokens);
+            assert!(rows >= 256 && rows.is_multiple_of(SCORE_ROWS));
+            assert!(rows * mask_words(tokens) <= 256 * mask_words(WINDOW_TOKENS));
+        }
+    }
 }

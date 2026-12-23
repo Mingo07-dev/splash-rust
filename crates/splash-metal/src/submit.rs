@@ -27,7 +27,8 @@ const INDIRECT_GRID_BYTES: usize = 12;
 /// How a command is split and supervised.
 #[derive(Clone, Copy, Debug)]
 pub struct SubmitOptions {
-    /// Dispatches per Metal command buffer. Each part is committed as soon as it is
+    /// The most dispatches of a Metal command buffer, which
+    /// [`CommandGraph::cut`] may end before. Each part is committed as soon as it is
     /// encoded, so the GPU starts while the rest is encoded, and no single command
     /// buffer outgrows what a bounded part of the model's work needs.
     pub dispatches_per_buffer: usize,
@@ -65,25 +66,25 @@ impl Device {
         self.submit(graph, SubmitOptions::default())
     }
 
-    /// Encodes `graph`, commits it in parts of `options.dispatches_per_buffer`
-    /// dispatches and waits for the last part; fails if any part failed or the
-    /// command timed out. Buffers stay alive until the GPU is done with them.
+    /// Encodes `graph`, commits it in parts of up to
+    /// `options.dispatches_per_buffer` dispatches, cut where the graph is, and
+    /// waits for the last part; fails if any part failed or the command timed
+    /// out. Buffers stay alive until the GPU is done with them.
     pub fn submit(&self, graph: &CommandGraph, options: SubmitOptions) -> Result<CommandReport> {
         let pipelines = self.prepare(graph)?;
         if graph.is_empty() {
             return Ok(CommandReport::default());
         }
-        let per_buffer = options.dispatches_per_buffer.max(1);
+        let parts = graph.parts(options.dispatches_per_buffer.max(1));
         let started = Instant::now();
         let completion = Completion::new();
-        let parts = graph.len().div_ceil(per_buffer);
         let buffers = autoreleasepool(|_| -> Result<Vec<CommandBuffer>> {
-            let mut committed = Vec::with_capacity(parts);
-            for (part, chunk) in graph.dispatches().chunks(per_buffer).enumerate() {
-                let first = part * per_buffer;
-                let notify = (part + 1 == parts).then_some(&completion);
-                let pipelines = &pipelines[first..first + chunk.len()];
-                committed.push(self.encode(chunk, pipelines, graph.reached(), notify)?);
+            let mut committed = Vec::with_capacity(parts.len());
+            for part in &parts {
+                let notify = (part.end == graph.len()).then_some(&completion);
+                let dispatches = &graph.dispatches()[part.clone()];
+                let pipelines = &pipelines[part.clone()];
+                committed.push(self.encode(dispatches, pipelines, graph.reached(), notify)?);
             }
             Ok(committed)
         })?;

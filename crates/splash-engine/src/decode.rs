@@ -33,7 +33,7 @@ impl<'a> Sequence<'a> {
         Ok(Self {
             device,
             model,
-            scratch: model.scratch(device, 1, tokens.clamp(MAX_BLOCK_ROWS, PROMPT_ROWS))?,
+            scratch: model.scratch(device, 1, tokens.clamp(MAX_BLOCK_ROWS, PROMPT_ROWS), tokens)?,
             states: States::new(device, &model.dims, 1, tokens)?,
         })
     }

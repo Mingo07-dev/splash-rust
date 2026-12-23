@@ -23,7 +23,8 @@ pub use embedding::embed_iq4_nl;
 pub use gdn::{GdnPrefillScratch, PACKED_STRIDE, gdn_decode, gdn_prefill};
 pub use hyper::{HyperMix, HyperOps, HyperScratch};
 pub use indexer::{
-    SelectionScratch, indexer_commit, indexer_pool, indexer_project, indexer_prompt, indexer_select,
+    SelectionScratch, indexer_commit, indexer_pool, indexer_project, indexer_prompt,
+    indexer_select, prompt_score_rows,
 };
 pub use linear::{Input, LinearOps, LinearScratch, ScratchSize, Target, float_projection};
 pub use moe::{MoePlan, MoeScratch, moe_combine, moe_experts, moe_route};

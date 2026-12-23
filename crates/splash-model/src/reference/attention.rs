@@ -30,22 +30,37 @@ impl Attention<'_> {
     /// Adds the next token by its row of queries with their gates (head by
     /// head), keys and values, and gives the row the output projection takes.
     pub fn step(&self, history: &mut AttentionHistory, packed: &[f32]) -> Vec<f32> {
+        self.push(history, packed);
+        let tokens: Vec<usize> = (0..history.keys.len()).collect();
+        self.read(history, packed, &tokens)
+    }
+
+    /// Adds the next token by its packed row.
+    pub fn push(&self, history: &mut AttentionHistory, packed: &[f32]) {
         let d = self.dims;
         let head = d.head as usize;
         let position = history.keys.len() as u32;
-        let (queries, rest) = packed.split_at(2 * d.attention_width() as usize);
+        let (_, rest) = packed.split_at(2 * d.attention_width() as usize);
         let (keys, values) = rest.split_at(d.kv_width() as usize);
         let keys = keys.chunks_exact(head);
         let keys = keys.flat_map(|k| self.rotated(k, &self.key_norm, position));
         history.keys.push(keys.collect());
         history.values.push(values.to_vec());
+    }
 
+    /// The row the output projection takes for the history's last token, whose
+    /// packed row this is, when it attends only `tokens`.
+    pub fn read(&self, history: &AttentionHistory, packed: &[f32], tokens: &[usize]) -> Vec<f32> {
+        let d = self.dims;
+        let head = d.head as usize;
+        let position = history.keys.len() as u32 - 1;
+        let queries = &packed[..2 * d.attention_width() as usize];
         let group = (d.query_heads / d.kv_heads) as usize;
         let rows = queries.chunks_exact(2 * head).enumerate();
         rows.flat_map(|(h, row)| {
             let (query, gate) = row.split_at(head);
             let query = self.rotated(query, &self.query_norm, position);
-            let read = attend(&query, history, h / group * head);
+            let read = attend(&query, history, tokens, h / group * head);
             let gated = read.into_iter().zip(gate);
             gated.map(|(x, &z)| bf16_round(bf16_round(x) * sigmoid(z)))
         })
@@ -92,13 +107,13 @@ impl Attention<'_> {
     }
 }
 
-/// The softmax of the scaled products of `query` with the keys at columns
-/// `from` on, over the values there.
-fn attend(query: &[f32], history: &AttentionHistory, from: usize) -> Vec<f32> {
+/// The softmax of the scaled products of `query` with the keys of `tokens` at
+/// columns `from` on, over the values there.
+fn attend(query: &[f32], history: &AttentionHistory, tokens: &[usize], from: usize) -> Vec<f32> {
     let scale = (query.len() as f64).sqrt().recip();
     let part = |row: &'_ Vec<f32>| row[from..][..query.len()].to_vec();
-    let scores = history.keys.iter().map(|key| {
-        let products = part(key).into_iter().zip(query);
+    let scores = tokens.iter().map(|&token| {
+        let products = part(&history.keys[token]).into_iter().zip(query);
         scale
             * products
                 .map(|(k, &q)| f64::from(k) * f64::from(q))
@@ -109,8 +124,8 @@ fn attend(query: &[f32], history: &AttentionHistory, from: usize) -> Vec<f32> {
     let weights: Vec<f64> = scores.iter().map(|s| (s - highest).exp()).collect();
     let total: f64 = weights.iter().sum();
     let mut read = vec![0.0; query.len()];
-    for (value, weight) in history.values.iter().zip(weights) {
-        for (sum, v) in read.iter_mut().zip(part(value)) {
+    for (&token, weight) in tokens.iter().zip(weights) {
+        for (sum, v) in read.iter_mut().zip(part(&history.values[token])) {
             *sum += weight / total * f64::from(v);
         }
     }
@@ -156,6 +171,17 @@ mod tests {
         }
         history.truncate(1);
         assert_eq!((history.keys.len(), history.values.len()), (1, 1));
+    }
+
+    #[test]
+    fn a_token_reads_only_those_it_attends() {
+        let mut history = AttentionHistory::default();
+        let mut packed = vec![0.0; 9216];
+        for value in [1.0, 5.0, 3.0] {
+            packed[8192 + 512..].fill(value);
+            layer().push(&mut history, &packed);
+        }
+        assert_eq!(layer().read(&history, &packed, &[0, 2])[0], 1.0);
     }
 
     #[test]

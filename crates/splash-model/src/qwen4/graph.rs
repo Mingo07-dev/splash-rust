@@ -135,9 +135,15 @@ impl<'a> Model<'a> {
         })
     }
 
-    /// Scratch for steps of up to `lanes` lanes, and `rows` rows in all, or
-    /// prompts of as many.
-    pub fn scratch(&self, device: &Device, lanes: usize, rows: u32) -> Result<Scratch> {
+    /// Scratch for steps of up to `lanes` lanes of up to `tokens` tokens, and
+    /// `rows` rows in all, or prompts of as many.
+    pub fn scratch(
+        &self,
+        device: &Device,
+        lanes: usize,
+        rows: u32,
+        tokens: u32,
+    ) -> Result<Scratch> {
         let mixes = self
             .layers
             .iter()
@@ -180,7 +186,7 @@ impl<'a> Model<'a> {
             mixed: held.bf16(self.dims.hidden)?,
             mix: MixLayer::scratch(&mixes, device, rows)?,
             gdn: GdnLayer::scratch(&gdn, device, rows)?,
-            attention: AttentionLayer::scratch(&attention, device, lanes, rows)?,
+            attention: AttentionLayer::scratch(&attention, device, lanes, rows, tokens)?,
             moe: MoeScratch::new(device, &self.dims, rows)?,
             ple: ple.map(|l| l.scratch(device, rows)).transpose()?,
             head: linear_scratch(device, head.into_iter(), logit_rows)?,
@@ -312,13 +318,21 @@ impl<'a> Model<'a> {
                     GdnRows::Prompt(step) => layer.prefill(graph, step, mixed, output, scratch)?,
                 }
             }
-            MixerWeights::Attention(weights) => AttentionLayer {
-                dims: &self.dims,
-                weights,
-                index: self.dims.attention_index(index as u32),
-                linear,
+            MixerWeights::Attention(weights) => {
+                let layer = AttentionLayer {
+                    dims: &self.dims,
+                    weights,
+                    index: self.dims.attention_index(index as u32),
+                    linear,
+                };
+                let (output, scratch) = (&residual.branch, &scratch.attention);
+                layer.decode(graph, &step.kv, mixed, output, scratch)?;
+                // Ten long attention layers in one command buffer could pass
+                // the time macOS gives it.
+                if step.block.is_prompt() {
+                    graph.cut();
+                }
             }
-            .decode(graph, &step.kv, mixed, &residual.branch, &scratch.attention)?,
         }
         self.mix(&layer.moe_hyper)
             .decode(graph, rows, residual, true, mixed, &scratch.mix)?;

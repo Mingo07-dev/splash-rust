@@ -9,20 +9,28 @@ mod common;
 
 use common::*;
 use splash_metal::Buffer;
-use splash_model::ops::{ATTENTION_PACKED, Block, LinearOps};
+use splash_model::ops::{ATTENTION_PACKED, Block, LinearOps, SelectionScratch};
 use splash_model::qwen4::dimensions::QWEN4_35B;
 use splash_model::qwen4::kv::{KvStates, KvStep, PAGE_TOKENS};
 use splash_model::qwen4::layers::AttentionLayer;
 use splash_model::qwen4::weights::{AttentionWeights, MixerWeights};
-use splash_model::reference::AttentionHistory;
+use splash_model::reference::{Attention, AttentionHistory, block_scores, select_blocks};
 
 const PACKED: usize = ATTENTION_PACKED as usize;
 const WIDTH: usize = 4096;
 const HEAD: usize = 256;
 const KV_HEADS: usize = 2;
 const INDEX_KEY: usize = 128;
-/// Tokens a lane holds: eight pages.
+const INDEXER_QUERY: usize = 4 * INDEX_KEY;
+/// Tokens a lane holds, unless its steps are more: eight pages.
 const TOKENS: u32 = 256;
+/// Blocks a row selects beside its open one.
+const TOP_BLOCKS: usize = 512;
+/// One row in so many is checked in steps of more than `TOKENS`.
+const LONG_STRIDE: usize = 31;
+/// How far from the last selected block's score, relative to it, bf16 queries
+/// may swap blocks.
+const SCORE_ERROR: f32 = 1e-5;
 /// Error of a head's row, relative to its norm.
 const KEY_ERROR: f32 = 1e-2;
 const HIDDEN_ERROR: f32 = 1e-2;
@@ -56,7 +64,35 @@ struct Outcome {
     hidden: Vec<f32>,
     output: Vec<f32>,
     raw_keys: Vec<f32>,
+    /// Of a step past the dense attention's tokens.
+    selection: Option<Selection>,
     lanes: Vec<LaneOutcome>,
+}
+
+/// The indexer's queries of a step's rows, and the blocks each attends.
+#[derive(PartialEq)]
+struct Selection {
+    queries: Vec<f32>,
+    blocks: Vec<Vec<u32>>,
+}
+
+impl Selection {
+    fn read(scratch: &SelectionScratch, first: u32, rows: usize) -> Self {
+        let words: Vec<u32> = scratch.masks.read().unwrap();
+        let masks = words.chunks_exact(scratch.mask_words() as usize);
+        // Past the open block the mask may name blocks of the tile's later rows.
+        let blocks = |(row, mask): (usize, &[u32])| {
+            let blocks = 0..=(first + row as u32 + 1) / 4;
+            blocks
+                .filter(|b| mask[*b as usize / 32] >> (b % 32) & 1 == 1)
+                .collect()
+        };
+        let queries = scratch.queries.view(0, rows * INDEXER_QUERY * 2).unwrap();
+        Self {
+            queries: read_bf16(&queries),
+            blocks: masks.take(rows).enumerate().map(blocks).collect(),
+        }
+    }
 }
 
 /// A lane's tokens after the step's rows, and its index and open block after
@@ -110,8 +146,10 @@ fn run(m6: &M6, weights: &AttentionWeights, layer: u32, steps: &[Step]) -> Vec<O
     let inputs = sample(total as usize, HIDDEN, 1.0);
     let lanes: Vec<usize> = (0..steps[0].lanes().len()).collect();
     let most = steps.iter().map(Step::rows).max().unwrap();
-    let scratch = AttentionLayer::scratch(&[layer], &m6.device, lanes.len(), most).unwrap();
-    let mut states = KvStates::new(&m6.device, &QWEN4_35B, lanes.len(), TOKENS).unwrap();
+    let tokens = total.max(TOKENS);
+    let scratch = AttentionLayer::scratch(&[layer], &m6.device, lanes.len(), most, tokens);
+    let scratch = scratch.unwrap();
+    let mut states = KvStates::new(&m6.device, &QWEN4_35B, lanes.len(), tokens).unwrap();
 
     let mut first = 0;
     let mut outcomes = Vec::new();
@@ -149,6 +187,10 @@ fn run(m6: &M6, weights: &AttentionWeights, layer: u32, steps: &[Step]) -> Vec<O
             hidden: rows_of(&scratch.hidden, WIDTH, 0),
             output: rows_of(&output, HIDDEN, 0),
             raw_keys: rows_of(&step.raw_keys, INDEX_KEY, raw_from),
+            selection: (step.most_tokens() > QWEN4_35B.dense_tokens()).then(|| {
+                let scratch = &scratch.sparse.as_ref().unwrap().selection;
+                Selection::read(scratch, step.lanes[0].committed, count)
+            }),
             lanes: Vec::new(),
         };
         match of_lanes {
@@ -215,8 +257,25 @@ fn check(m6: &M6, layer: u32, tables: bool, steps: &[Step]) {
             let label = format!("{label}, lane {lane}");
             let LaneReference { history, raw_keys } = &mut lanes[lane];
             let committed = history.keys.len();
+            let stride = if rows > TOKENS { LONG_STRIDE } else { 1 };
             for row in first..first + rows as usize {
-                let want = reference.step(history, &outcome.packed[row * PACKED..][..PACKED]);
+                let packed = &outcome.packed[row * PACKED..][..PACKED];
+                reference.push(history, packed);
+                if (row - first) % stride != 0 && row + 1 != first + rows as usize {
+                    continue;
+                }
+                let tokens = history.keys.len();
+                let attended: Vec<usize> = match &outcome.selection {
+                    Some(selection) => {
+                        let blocks = &selection.blocks[row];
+                        blocks
+                            .iter()
+                            .flat_map(|&b| (4 * b as usize..tokens).take(4))
+                            .collect()
+                    }
+                    None => (0..tokens).collect(),
+                };
+                let want = reference.read(history, packed, &attended);
                 let error = relative_error(&outcome.hidden[row * WIDTH..][..WIDTH], &want, HEAD);
                 assert!(error <= HIDDEN_ERROR, "{label}, row {row}: {error}");
                 worst_hidden = worst_hidden.max(error);
@@ -240,6 +299,9 @@ fn check(m6: &M6, layer: u32, tables: bool, steps: &[Step]) {
             let error = relative_error(&got.index, &want, INDEX_KEY);
             assert!(error <= KEY_ERROR, "{label}: index {error}");
             worst_index = worst_index.max(error);
+            if let Some(selection) = &outcome.selection {
+                check_selection(&label, selection, committed, &got.index);
+            }
             let (pending, rest) = got.pending.split_at(open.len());
             assert!(pending == open, "{label}: open block");
             assert!(rest.iter().all(|&x| x == 0.0), "{label}: past the block");
@@ -259,6 +321,50 @@ fn check(m6: &M6, layer: u32, tables: bool, steps: &[Step]) {
         "layer {layer}, {tokens:?} tokens: hidden {worst_hidden:e}, keys {worst_key:e}, \
          index {worst_index:e}"
     );
+}
+
+/// Each row attends the blocks of its highest scores, by the queries and the
+/// index the GPU left, but for blocks that score as the last one chosen.
+fn check_selection(label: &str, selection: &Selection, committed: usize, index: &[f32]) {
+    let queries = selection.queries.as_chunks::<INDEXER_QUERY>().0.iter();
+    for (row, (queries, got)) in queries.zip(&selection.blocks).enumerate() {
+        let complete = (committed + row + 1) / 4;
+        let scores = block_scores(queries, &index[..complete * INDEX_KEY], INDEX_KEY);
+        let want = select_blocks(&scores, TOP_BLOCKS);
+        assert_eq!(got.len(), want.len(), "{label}, row {row}: blocks");
+        assert_eq!(got.last(), want.last(), "{label}, row {row}: open block");
+        let chosen = want[..want.len() - 1].iter().map(|&b| scores[b as usize]);
+        let last = chosen.fold(f32::INFINITY, f32::min);
+        for &block in got.iter().filter(|b| !want.contains(b)) {
+            let score = scores[block as usize];
+            let near = (score - last).abs() <= SCORE_ERROR * last.abs();
+            assert!(
+                near,
+                "{label}, row {row}: block {block}, {score} for {last}"
+            );
+        }
+    }
+}
+
+/// The indexer's queries of a step, from the layer's input.
+fn check_queries(m6: &M6, layer: u32, reference: &Attention, input: &[f32], got: &[f32], at: u32) {
+    let name = format!("blk.{layer}.indexer.q_proj.weight");
+    let dense = m6.stored(&name, HIDDEN, 0..INDEXER_QUERY);
+    let rows = input
+        .as_chunks::<HIDDEN>()
+        .0
+        .iter()
+        .zip(got.as_chunks::<INDEXER_QUERY>().0);
+    for (row, (input, got)) in (0..).zip(rows).step_by(LONG_STRIDE) {
+        let raw = dense.as_chunks::<HIDDEN>().0.iter();
+        let raw = raw.map(|w| w.iter().zip(input).map(|(w, x)| w * x).sum::<f32>());
+        let want = reference.block_queries(&raw.collect::<Vec<_>>(), at + row);
+        let error = relative_error(got, &want, INDEX_KEY);
+        assert!(
+            error <= KEY_ERROR,
+            "layer {layer}, row {row}: queries {error}"
+        );
+    }
 }
 
 /// The raw keys come from the layer's input, which the checks take as given.
@@ -306,6 +412,32 @@ fn a_prompt_goes_into_the_pages_at_once() {
     ];
     check(&m6, 3, true, &steps);
     check(&m6, 11, false, &steps);
+}
+
+#[test]
+#[ignore = "needs the M6 GGUF (SPLASH_RUST_M6_GGUF)"]
+fn a_long_prompt_attends_the_blocks_it_selects() {
+    let m6 = M6::open();
+    // The second chunk is the first to select, one more is a single row.
+    let rows = [2040, 30, 1, 513, 8, 400];
+    let steps = rows.map(Step::Prompt);
+    check(&m6, 3, true, &steps);
+    check(&m6, 11, false, &steps);
+
+    let weights = attention_weights(&m6, 3);
+    let outcomes = run(&m6, &weights, 3, &steps);
+    let input = sample(2992, HIDDEN, 1.0);
+    let got = &outcomes[3].selection.as_ref().unwrap().queries;
+    let (first, rows) = (2071, 513);
+    let input = &input[first * HIDDEN..][..rows * HIDDEN];
+    check_queries(
+        &m6,
+        3,
+        &reference_attention(&m6, 3),
+        input,
+        got,
+        first as u32,
+    );
 }
 
 #[test]

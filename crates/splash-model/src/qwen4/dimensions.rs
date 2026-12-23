@@ -183,6 +183,12 @@ impl Dimensions {
         self.indexer_tokens + self.block_tokens - 1
     }
 
+    /// The most blocks a row of the sparse attention selects, beside its open
+    /// one.
+    pub fn top_blocks(&self) -> u32 {
+        self.indexer_tokens / self.block_tokens
+    }
+
     /// Attention layers before `layer`.
     pub fn attention_index(&self, layer: u32) -> u32 {
         layer / self.full_attention_period

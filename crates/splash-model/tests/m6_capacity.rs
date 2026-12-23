@@ -25,7 +25,7 @@ const STEP_ERROR: f32 = 0.4;
 /// step, in a lane of `capacity` tokens.
 fn last_logits(m6: &M6, model: &Model, ids: &[u32], prompt: usize, capacity: u32) -> Vec<f32> {
     let device = &m6.device;
-    let scratch = model.scratch(device, 1, prompt as u32).unwrap();
+    let scratch = model.scratch(device, 1, prompt as u32, capacity).unwrap();
     let mut states = States::new(device, &model.dims, 1, capacity).unwrap();
     let (prompt, rest) = ids.split_at(prompt);
     let step = model.prompt(device, &mut states, 0, prompt).unwrap();
@@ -74,7 +74,7 @@ fn a_full_dense_history_is_the_same_in_a_long_context() {
     assert_eq!(argmax(&own), argmax(&split));
 
     let mut states = States::new(&m6.device, &model.dims, 1, LONG).unwrap();
-    let scratch = model.scratch(&m6.device, 1, 2048).unwrap();
+    let scratch = model.scratch(&m6.device, 1, 2048, LONG).unwrap();
     let step = model
         .prompt(&m6.device, &mut states, 0, &ids[..2048])
         .unwrap();
@@ -84,5 +84,8 @@ fn a_full_dense_history_is_the_same_in_a_long_context() {
     let step = model.step(&m6.device, &mut states, &[0], &[&past]).unwrap();
     let mut graph = CommandGraph::new();
     let refused = model.decode(&mut graph, &step, &scratch);
-    assert!(refused.is_err(), "2052 tokens need the sparse attention");
+    assert!(
+        refused.is_err(),
+        "no decode step takes the sparse attention yet"
+    );
 }

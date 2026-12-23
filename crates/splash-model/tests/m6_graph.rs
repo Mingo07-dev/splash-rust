@@ -218,7 +218,7 @@ fn check_prompt(m6: &M6, model: &Model, chunks: &[&[u32]], layers: usize) {
     let device = &m6.device;
     let tokens = chunks.concat();
     let rows = tokens.len() as u32;
-    let scratch = model.scratch(device, 1, rows).unwrap();
+    let scratch = model.scratch(device, 1, rows, rows).unwrap();
     let mut states = States::new(device, &model.dims, 1, rows).unwrap();
     let mut got = vec![Vec::new(); layers];
     for chunk in chunks {
@@ -248,8 +248,9 @@ fn check(m6: &M6, model: &Model, lanes: &[&[u32]], layers: usize) {
     let device = &m6.device;
     let rows: usize = lanes.iter().map(|tokens| tokens.len()).sum();
     let ids: Vec<usize> = (0..lanes.len()).collect();
-    let scratch = model.scratch(device, lanes.len(), rows as u32).unwrap();
-    let mut states = States::new(device, &model.dims, lanes.len(), rows as u32).unwrap();
+    let (count, rows) = (lanes.len(), rows as u32);
+    let scratch = model.scratch(device, count, rows, rows).unwrap();
+    let mut states = States::new(device, &model.dims, count, rows).unwrap();
     let step = model.step(device, &mut states, &ids, lanes).unwrap();
     let mut chains: Vec<Chain> = lanes
         .iter()

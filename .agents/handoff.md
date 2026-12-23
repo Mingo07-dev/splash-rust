@@ -14,14 +14,16 @@ P4: bounded prefill, sampling (temperature, top-p, seed) and long context to 128
 - Free 1-row runs leave splash-m1's stream at near ties, after 0 to 213 tokens; only `text_count` matches to its end. The step size alone moves our logits as much as the gap to the tool; the kernel that amplifies it was not traced.
 - Prefill of 2040 tokens: 730-744 tok/s in one chunk of 2048, 582-591 in chunks of 256. Decode without a draft: about 36 tok/s.
 - `Model::prompt` runs only before the first decode step, at most 2048 rows a chunk. Decode steps take at most 16 rows a lane.
-- The KV takes any capacity up to 232,448 tokens (P4 slice 1), but attention is dense only, so prompt and answer together stay within 2051 tokens.
-- The sparse selection ops (P4 slice 2) are checked on constructed inputs (`tests/selection.rs`, no model needed); the graph does not call them yet.
-- `cargo test --workspace --release -- --include-ignored` passed after P4 slice 2. clippy and fmt clean.
+- The KV takes any capacity up to 232,448 tokens (P4 slice 1), but decode steps are dense only, so `splash generate` keeps prompt and answer within 2051 tokens.
+- The sparse selection ops (P4 slice 2) are checked on constructed inputs (`tests/selection.rs`, no model needed).
+- Prompts past 2051 tokens go through the sparse attention (P4 slice 3): after 3840 and 7936 tokens the last row's logits equal upstream's on the entries its tool lists. The other 256 rows of the 4096/8192 windows are not checked yet: they need slice 4's sparse decode steps.
+- `cargo test --workspace --release -- --include-ignored` passed after P4 slice 3. clippy and fmt clean.
 - `Model::load` takes about 27 GB: one `#[test]` a binary that loads it, and no local model running meanwhile. None is running now.
 
 Not investigated:
 
 - A residual against the tool above 1024 prompt rows (mean about 1e-4, max 8.9e-4); bit-identical at the lengths tried up to 1024.
+- One-row steps drift from the tool, on dense texts too (up to 23 of 257 best tokens missed); 8-row prompt steps over the 8192 window miss 6 of 33, on two dense texts none.
 - Two lanes in one step: mean error 0.22, one other best token in 512 rows.
 - `splash generate` on a first run: 781 prompt tokens at 315 tok/s, slower than the test's figures.
 - The 6.4e-3 state error of one head of layer 0 (`tests/m6_gdn.rs`), within its bound.
@@ -35,7 +37,7 @@ reference/ clones: untouched, clean.
 
 ## Next step
 
-P4 (`.agents/plans/2026-12-19-rust-port/p4-long-context.md`, approved, D1-D4 in its Decisions log): slice 0 done (`c7bd54e`, long oracle in `testdata/oracle/long/`); slice 1 done (KV to a capacity, `splash generate --context`); slice 2 done (`indexer_project`, `indexer_select`, `attention_block_lists`); next slice 3, prefill through the sparse path (`addPrefillQsa`): project, `indexer_prompt`, select, lists, then the sparse split and reduce kernels; read `research-p4-long-context.md` and slices 2-3 of the plan first. Scope goes to the native 1M in slice 8, D5 on memory still open.
+P4 (`.agents/plans/2026-12-19-rust-port/p4-long-context.md`, approved, D1-D4 in its Decisions log): slice 0 done (`c7bd54e`, long oracle in `testdata/oracle/long/`); slice 1 done (KV to a capacity, `splash generate --context`); slice 2 done (`indexer_project`, `indexer_select`, `attention_block_lists`); slice 3 done (sparse prefill); next slice 4, decode through the sparse path (`addDecodeQsa`, `R/model/Qwen4ExpTarget.cpp:505-576`): fp32 projections, `block_indexer_project_pool_tree_precise`, `block_indexer_score_tree_sgf`, `block_indexer_select_tree`, `attention_block_lists`, row masks at buffer 15 of the split kernel; then force all 257 rows of the 4096/8192 windows in 8-row steps in `m6_teacher.rs`. Scope goes to the native 1M in slice 8, D5 on memory still open.
 
 ## Open questions
 

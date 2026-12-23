@@ -3,15 +3,19 @@
 //!
 //! Run: `SPLASH_RUST_M6_GGUF=<path> cargo test -p splash-model --release
 //! --test m6_teacher -- --ignored`, with the files of
-//! `scripts/oracle/dump_teacher_logits.py` in `testdata/oracle/decode/teacher`.
+//! `scripts/oracle/dump_teacher_logits.py` in `testdata/oracle/decode/teacher`,
+//! and with `--long` in `testdata/oracle/long/teacher`.
 
 // GPU tests need an Apple-silicon Mac; elsewhere they are not built.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
 mod common;
 
+use std::time::Duration;
+
 use common::*;
 use serde_json::Value;
+use splash_metal::CommandGraph;
 use splash_model::qwen4::graph::{Model, States};
 use splash_model::reference::argmax;
 
@@ -27,6 +31,10 @@ const LOGIT_ERROR: f64 = 1e-4;
 const TWO_LANE_ERROR: f64 = 0.4;
 /// With two lanes, one row in so many may have another best token.
 const ROWS_A_MISS: usize = 20;
+/// The most rows of a long prompt's step, as the tool feeds them.
+const LONG_ROWS: usize = 2048;
+/// What macOS may give a command buffer, with room to spare.
+const LONGEST_BUFFER: Duration = Duration::from_secs(2);
 
 /// Every text of the oracle.
 const TEXTS: [&str; 20] = [
@@ -61,12 +69,11 @@ struct Teacher {
 }
 
 impl Teacher {
-    fn read(name: &str) -> Self {
-        let folder = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../testdata/oracle/decode/teacher"
-        );
-        let text = std::fs::read_to_string(format!("{folder}/{name}.json")).expect(name);
+    /// A text of the oracle's `set`.
+    fn read(set: &str, name: &str) -> Self {
+        let oracle = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/oracle");
+        let path = format!("{oracle}/{set}/teacher/{name}.json");
+        let text = std::fs::read_to_string(path).expect(name);
         let value: Value = serde_json::from_str(&text).unwrap();
         let id = |v: &Value| v.as_u64().unwrap() as u32;
         let list = |v: &Value| v.as_array().unwrap().clone();
@@ -93,14 +100,17 @@ struct Run {
 /// Forces each text along a lane of its own after its prompt, all in the same
 /// steps.
 fn check(m6: &M6, model: &Model, names: &[&str], bound: f64) -> Run {
-    let texts: Vec<Teacher> = names.iter().map(|name| Teacher::read(name)).collect();
+    let texts: Vec<Teacher> = names
+        .iter()
+        .map(|name| Teacher::read("decode", name))
+        .collect();
     let device = &m6.device;
     let lanes: Vec<usize> = (0..texts.len()).collect();
+    let most = texts.iter().map(|t| t.ids.len()).max().unwrap() as u32;
     let scratch = model
-        .scratch(device, lanes.len(), PROMPT_ROWS as u32)
+        .scratch(device, lanes.len(), PROMPT_ROWS as u32, most)
         .unwrap();
-    let most = texts.iter().map(|t| t.ids.len()).max().unwrap();
-    let mut states = States::new(device, &model.dims, lanes.len(), most as u32).unwrap();
+    let mut states = States::new(device, &model.dims, lanes.len(), most).unwrap();
     let vocabulary = model.dims.vocabulary as usize;
 
     let mut logits = vec![Vec::new(); texts.len()];
@@ -153,6 +163,33 @@ fn check_logits(name: &str, text: &Teacher, rows: &[Vec<f32>], bound: f64) -> us
     misses.len()
 }
 
+/// Prompts past the dense attention's tokens, whose last row must have the
+/// oracle's logits. Its later rows are decode steps, which do not take the
+/// sparse attention yet; forced as prompts of one row they round otherwise.
+fn check_long_prompts(m6: &M6, model: &Model) {
+    let device = &m6.device;
+    let row = model.dims.vocabulary as usize * size_of::<f32>();
+    for name in ["end_4096", "end_8192"] {
+        let mut text = Teacher::read("long", name);
+        text.top.truncate(1);
+        let tokens = text.prompt as u32;
+        let scratch = model.scratch(device, 1, LONG_ROWS as u32, tokens).unwrap();
+        let mut states = States::new(device, &model.dims, 1, tokens).unwrap();
+        for chunk in text.ids[..text.prompt].chunks(LONG_ROWS) {
+            let step = model.prompt(device, &mut states, 0, chunk).unwrap();
+            let mut graph = CommandGraph::new();
+            model.decode(&mut graph, &step, &scratch).unwrap();
+            let report = device.run(&graph).unwrap();
+            println!("{name}: {} rows, {report:?}", chunk.len());
+            assert!(report.longest_buffer < LONGEST_BUFFER, "{name}: {report:?}");
+            states.keep_prompt(&step);
+        }
+        let logits = scratch.logits.view(0, row).unwrap().read().unwrap();
+        let misses = check_logits(name, &text, &[logits], LOGIT_ERROR);
+        assert_eq!(misses, 0, "{name}: another best token");
+    }
+}
+
 #[test]
 #[ignore = "needs the M6 GGUF (SPLASH_RUST_M6_GGUF)"]
 fn forced_texts_leave_the_oracles_logits() {
@@ -171,4 +208,5 @@ fn forced_texts_leave_the_oracles_logits() {
         TWO_LANE_ERROR,
     );
     assert!(run.misses * ROWS_A_MISS <= run.rows, "{} rows", run.misses);
+    check_long_prompts(&m6, &model);
 }

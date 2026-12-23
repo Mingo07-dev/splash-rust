@@ -3,7 +3,7 @@
 //! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
 //! runtime/ops/PagedAttention.cpp and runtime/ops/AttentionPlanning.hpp
 //! (Apache-2.0; see NOTICE). Changes: only the register tile, bf16 pages, the
-//! shape of 16 query and two KV heads, and rows that read their whole history.
+//! shape of 16 query and two KV heads, and block lists only for prompts.
 
 use splash_gguf::TensorType;
 use splash_metal::{Buffer, CommandGraph, Device, PipelineKey, Size3, Storage};
@@ -99,6 +99,12 @@ fn lane_splits(committed: u32, rows: u32, selected: u32) -> u32 {
         .min(by_blocks.clamp(1, MAX_SPLITS))
 }
 
+/// The most splits the tiles of a lane of up to `tokens` tokens have, unless
+/// they are more tiles than that, with one each.
+fn most_splits(tokens: u32, selected: u32) -> u32 {
+    lane_splits(tokens.saturating_sub(TILE_ROWS), TILE_ROWS, selected).max(SHARED_SPLITS)
+}
+
 /// Rows from one KV head's staged queries of a lane of `rows` rows to the next
 /// one's: whole pages.
 fn chunk_stride(rows: u32) -> u32 {
@@ -117,7 +123,7 @@ struct Plan {
 }
 
 impl Plan {
-    fn new(step: &KvStep, layer: u32, selected: u32) -> Self {
+    fn new(step: &KvStep, layer: u32, selected: u32, lists: Option<&BlockLists>) -> Self {
         let mut sequence = [Sequence::default(); MAX_LANES];
         let (mut tiles, mut slots, mut splits, mut staged) = (0, 0, 0, 0);
         let lanes = step.lanes.iter().zip(step.block.lanes());
@@ -133,6 +139,8 @@ impl Plan {
                 split_count: of_tile,
                 first_tile: tiles,
                 first_slot: slots,
+                block_stride: lists.map_or(0, BlockLists::stride),
+                block_list: tiles,
                 ..Sequence::default()
             };
             let of_lane = rows.rows.div_ceil(TILE_ROWS);
@@ -172,12 +180,19 @@ pub struct AttentionScratch {
 }
 
 impl AttentionScratch {
-    /// For steps of up to `lanes` lanes, and prompts of up to `rows` rows.
-    pub fn new(device: &Device, lanes: usize, rows: u32) -> Result<Self> {
+    /// For steps of up to `lanes` lanes of up to `tokens` tokens, and prompts
+    /// of up to `rows` rows, of which a row reads `selected` whole blocks at
+    /// most.
+    pub fn new(
+        device: &Device,
+        lanes: usize,
+        rows: u32,
+        tokens: u32,
+        selected: u32,
+    ) -> Result<Self> {
         let lanes = lanes as u32;
-        // No dense history takes a lane past the splits its tiles share, or
-        // one for each of more tiles.
-        let slots = KV_HEADS * (lanes * SHARED_SPLITS).max(rows.div_ceil(TILE_ROWS));
+        let slots =
+            KV_HEADS * (lanes * most_splits(tokens, selected)).max(rows.div_ceil(TILE_ROWS));
         let staged = KV_HEADS * (lanes * chunk_stride(MAX_BLOCK_ROWS)).max(chunk_stride(rows));
         let slot_rows = (slots * TILE_ROWS * GROUP) as usize;
         let queries = (staged * GROUP * HEAD) as usize;
@@ -305,8 +320,9 @@ fn page_tables(step: &KvStep) -> [Buffer; MAX_LANES] {
 /// `packed` rows of [`ATTENTION_PACKED`] columns, whose keys and values it
 /// stores in the lanes' pages, to bf16 `hidden` rows, or in their place
 /// `table` for the output projection's register tile. A row reads `selected`
-/// whole blocks at most, which the step's histories must not exceed, and the
-/// open one.
+/// whole blocks at most and the open one: those `lists` has for its tile
+/// ([`attention_block_lists`] of a prompt), or without lists every one of its
+/// history, which must not hold more.
 #[allow(clippy::too_many_arguments)]
 pub fn attention_rows(
     graph: &mut CommandGraph,
@@ -317,18 +333,22 @@ pub fn attention_rows(
     packed: &Buffer,
     hidden: &Buffer,
     table: Option<&LinearScratch>,
+    lists: Option<&BlockLists>,
     scratch: &AttentionScratch,
 ) -> Result<()> {
-    let plan = Plan::new(step, layer, selected);
+    let plan = Plan::new(step, layer, selected, lists);
     let rows = step.block.rows() as usize;
-    let dense = step.lanes.iter().zip(step.block.lanes());
-    let dense = dense.map(|(lane, rows)| lane.committed + rows.rows).max();
+    let readable = match lists {
+        // A decode row's mask must name its lane's slots, which none does yet.
+        Some(lists) => step.block.is_prompt() && plan.params.tiles <= lists.tiles,
+        None => step.most_tokens() / BLOCK_TOKENS <= selected,
+    };
     let fits = weights.query_gate.rows == 2 * HIDDEN_WIDTH
         && weights.key.rows == KV_HEADS * HEAD
         && weights.value.rows == KV_HEADS * HEAD
         && [&weights.query_norm, &weights.key_norm].map(|n| n.dtype) == [TensorType::F32; 2]
         && layer < step.layout.layers
-        && dense.is_some_and(|tokens| tokens / BLOCK_TOKENS <= selected)
+        && readable
         && plan.staged <= scratch.staged
         && plan.slots <= scratch.slots
         && packed.len() >= rows * ATTENTION_PACKED as usize * 2
@@ -368,11 +388,13 @@ pub fn attention_rows(
         GROUP_THREADS,
     ));
 
-    // The partials stand in for the block lists, which no row has.
+    // The partials stand in for lists a step does not have, and for the masks
+    // that only decode rows read beside their lists.
+    let (entries, counts) = lists.map_or((partials, partials), |l| (&l.entries, &l.counts));
     let mut buffers = vec![queries.clone(), partials.clone(), statistics.clone()];
     buffers.extend(tables);
     buffers.extend([step.block.tree.clone(), lane_rows.clone()]);
-    buffers.extend([partials, partials, partials].map(Buffer::clone));
+    buffers.extend([entries, counts, partials].map(Buffer::clone));
     graph.push(dispatch(
         PipelineKey::new("attention_bf16_sparse_sgf_kv2_g8_vt"),
         buffers,
@@ -386,7 +408,7 @@ pub fn attention_rows(
         None => ("", [hidden, hidden]),
     };
     let buffers = [
-        partials, statistics, packed, hidden, table, sums, lane_rows, partials,
+        partials, statistics, packed, hidden, table, sums, lane_rows, counts,
     ];
     graph.push(dispatch(
         PipelineKey::new(format!("attention_sparse_reduce_kv2_g8_vt{to_table}")),
@@ -416,6 +438,28 @@ mod tests {
     fn a_lanes_tiles_share_its_splits() {
         assert_eq!(lane_splits(0, 9, 512), 16);
         assert_eq!(lane_splits(2000, 16, 512), 16);
+    }
+
+    #[test]
+    fn a_sparse_tile_splits_by_the_blocks_it_may_select() {
+        assert_eq!(lane_splits(4000, 1, 512), 32);
+        assert_eq!(lane_splits(100_000, 8, 512), 86);
+        assert_eq!(lane_splits(1_048_568, 8, 512), 86);
+    }
+
+    #[test]
+    fn no_history_outgrows_its_capacitys_splits() {
+        for tokens in [1, 2051, 2052, 16_000, 32_768, 131_072, 1_048_576] {
+            let most = most_splits(tokens, 512);
+            for rows in 1..=TILE_ROWS.min(tokens) {
+                for committed in (0..=tokens - rows).step_by(61).chain([tokens - rows]) {
+                    assert!(
+                        lane_splits(committed, rows, 512) <= most,
+                        "{rows} after {committed}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

@@ -1,5 +1,7 @@
 //! An ordered list of compute dispatches for one GPU command.
 
+use std::ops::Range;
+
 use crate::buffer::{Buffer, Plain};
 
 /// A kernel specialisation: function name and the values of its `uint` function
@@ -86,6 +88,8 @@ impl Dispatch {
 #[derive(Clone, Debug, Default)]
 pub struct CommandGraph {
     dispatches: Vec<Dispatch>,
+    /// Dispatches before each cut, in order.
+    cuts: Vec<usize>,
     reached: Vec<Buffer>,
 }
 
@@ -101,6 +105,30 @@ impl CommandGraph {
 
     pub fn dispatches(&self) -> &[Dispatch] {
         &self.dispatches
+    }
+
+    /// Ends a Metal command buffer after the dispatches so far, to bound how
+    /// long each holds the GPU.
+    pub fn cut(&mut self) -> &mut Self {
+        if self.cuts.last().copied().unwrap_or(0) < self.len() {
+            self.cuts.push(self.len());
+        }
+        self
+    }
+
+    /// The dispatches of each Metal command buffer, `most` at most.
+    pub(crate) fn parts(&self, most: usize) -> Vec<Range<usize>> {
+        let ends = self.cuts.iter().copied().chain([self.len()]);
+        let mut parts = Vec::new();
+        let mut first = 0;
+        for end in ends {
+            while first < end {
+                let next = end.min(first + most);
+                parts.push(first..next);
+                first = next;
+            }
+        }
+        parts
     }
 
     /// Declares a buffer whose GPU address kernels read from another one and then
@@ -151,6 +179,29 @@ mod tests {
             b: 0x0102_0304,
         });
         assert_eq!(bytes, [1, 0, 0, 0, 4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn cuts_and_the_most_dispatches_end_a_part() {
+        let push = |graph: &mut CommandGraph, count| {
+            for _ in 0..count {
+                graph.push(Dispatch {
+                    pipeline: PipelineKey::new("k"),
+                    buffers: Vec::new(),
+                    params: None,
+                    addressed: Vec::new(),
+                    grid: Grid::Threadgroups(Size3::linear(1)),
+                    threads_per_group: Size3::linear(1),
+                });
+            }
+        };
+        let mut graph = CommandGraph::new();
+        assert_eq!(graph.cut().parts(3), []);
+        push(&mut graph, 2);
+        graph.cut().cut();
+        push(&mut graph, 4);
+        assert_eq!(graph.parts(3), [0..2, 2..5, 5..6]);
+        assert_eq!(graph.cut().parts(9), [0..2, 2..6]);
     }
 
     #[test]
