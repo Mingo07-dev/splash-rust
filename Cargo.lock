@@ -268,12 +268,22 @@ dependencies = [
 name = "splash"
 version = "0.0.1"
 dependencies = [
+ "splash-engine",
  "splash-gguf",
+ "splash-metal",
+ "splash-model",
+ "splash-tokenizer",
 ]
 
 [[package]]
 name = "splash-engine"
 version = "0.0.1"
+dependencies = [
+ "serde_json",
+ "splash-gguf",
+ "splash-metal",
+ "splash-model",
+]
 
 [[package]]
 name = "splash-gguf"

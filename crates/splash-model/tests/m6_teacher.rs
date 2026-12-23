@@ -12,19 +12,45 @@ mod common;
 
 use common::*;
 use serde_json::Value;
+use splash_model::ops::MAX_BLOCK_ROWS;
 use splash_model::qwen4::graph::{Model, States};
 use splash_model::reference::argmax;
 
 /// Rows of a step after the prompt's, as the tool forces them.
 const ROWS: usize = 8;
-/// Mean error of a text's best logits. Steps of other sizes, which only round
-/// differently, leave logits as far apart: 0.1 to 0.3 on most rows, up to 0.8
-/// where a text repeats itself.
-const LOGIT_ERROR: f64 = 0.5;
-/// Lead of the oracle's best token under which its second may come first. A
-/// second lane in the step, which only batches the experts' rows differently,
-/// took 0.48 off a lead.
-const NEAR_TIE: f32 = 0.5;
+/// Mean error of a text's best logits. The rounding that a step's size changes
+/// is amplified along the text: our own logits with steps of 8 rows and of 1 are
+/// as far apart (0.31 on average) as ours and the oracle's (0.32).
+const LOGIT_ERROR: f64 = 0.6;
+/// One row in so many may have another best token than the oracle's. Of the
+/// 4972, 179 do; so do 182 of splash-m1's own stream, and 154 to 173 between
+/// two of our runs with steps of 8, 5 and 1 rows. Their leads reach 3.6, so no
+/// bound on the lead tells them from faults.
+const ROWS_A_MISS: usize = 20;
+
+/// Every text of the oracle.
+const TEXTS: [&str; 20] = [
+    "chat_canary_think",
+    "chat_code_rust",
+    "chat_explain_it",
+    "chat_history_en",
+    "chat_history_zh",
+    "chat_math_think",
+    "chat_multiturn",
+    "chat_poem_sea",
+    "chat_sql_joins",
+    "chat_story_en",
+    "chat_system_list",
+    "chat_trip_think",
+    "text_count",
+    "text_fiaba_it",
+    "text_html",
+    "text_industrial",
+    "text_json",
+    "text_letter",
+    "text_quicksort",
+    "text_recipe",
+];
 
 /// A text, and the best logits of its rows from the prompt's last one on.
 struct Teacher {
@@ -57,8 +83,15 @@ impl Teacher {
     }
 }
 
+/// How many rows were compared, and how many had another best token.
+#[derive(Default)]
+struct Run {
+    rows: usize,
+    misses: usize,
+}
+
 /// Forces each text along a lane of its own, all in the same steps.
-fn check(m6: &M6, model: &Model, names: &[&str]) {
+fn check(m6: &M6, model: &Model, names: &[&str]) -> Run {
     let texts: Vec<Teacher> = names.iter().map(|name| Teacher::read(name)).collect();
     let device = &m6.device;
     let lanes: Vec<usize> = (0..texts.len()).collect();
@@ -67,12 +100,14 @@ fn check(m6: &M6, model: &Model, names: &[&str]) {
     let mut states = States::new(device, &model.dims, lanes.len(), most as u32).unwrap();
     let vocabulary = model.dims.vocabulary as usize;
 
-    // The rows of each lane's steps: its prompt, then so many at a time.
+    // The rows of each lane's steps: its prompt, in as few as can take it, then
+    // so many at a time. Texts forced together need equally many steps.
     let steps: Vec<Vec<&[u32]>> = texts
         .iter()
         .map(|t| {
             let (prompt, forced) = t.ids[..t.prompt - 1 + t.top.len()].split_at(t.prompt);
-            std::iter::once(prompt).chain(forced.chunks(ROWS)).collect()
+            let prompt = prompt.chunks(MAX_BLOCK_ROWS as usize);
+            prompt.chain(forced.chunks(ROWS)).collect()
         })
         .collect();
     let mut logits = vec![Vec::new(); texts.len()];
@@ -88,30 +123,30 @@ fn check(m6: &M6, model: &Model, names: &[&str]) {
             logits.extend(rows.by_ref().take(tokens.len()).map(<[f32]>::to_vec));
         }
     }
+    let mut run = Run::default();
     for ((name, text), logits) in names.iter().zip(&texts).zip(&logits) {
-        check_logits(name, text, &logits[text.prompt - 1..]);
+        run.rows += text.top.len();
+        run.misses += check_logits(name, text, &logits[text.prompt - 1..]);
     }
+    run
 }
 
-/// The oracle's best token in every row, and its best logits closely.
-fn check_logits(name: &str, text: &Teacher, rows: &[Vec<f32>]) {
+/// The oracle's best logits closely; the rows with another best token.
+fn check_logits(name: &str, text: &Teacher, rows: &[Vec<f32>]) -> usize {
     assert_eq!(rows.len(), text.top.len(), "{name}: rows");
     let mut total = 0.0;
-    let mut ties = Vec::new();
+    let mut misses = Vec::new();
     for (row, (logits, top)) in rows.iter().zip(&text.top).enumerate() {
         let errors = top.iter().map(|&(id, want)| logits[id as usize] - want);
         total += f64::from(errors.map(f32::abs).sum::<f32>()) / top.len() as f64;
-        let best = argmax(logits);
-        if best != top[0].0 {
-            let lead = top[0].1 - top[1].1;
-            let tie = best == top[1].0 && lead < NEAR_TIE;
-            assert!(tie, "{name}, row {row}: {best}, wanted {:?}", &top[..2]);
-            ties.push((row, lead));
+        if argmax(logits) != top[0].0 {
+            misses.push((row, top[0].1 - top[1].1));
         }
     }
-    let error = total / text.top.len() as f64;
-    println!("{name}: logits off by {error}, near-ties lost: {ties:?}");
+    let error = total / rows.len() as f64;
+    println!("{name}: logits off by {error}, other best tokens (row, lead): {misses:?}");
     assert!(error <= LOGIT_ERROR, "{name}: logits off by {error}");
+    misses.len()
 }
 
 #[test]
@@ -119,6 +154,12 @@ fn check_logits(name: &str, text: &Teacher, rows: &[Vec<f32>]) {
 fn forced_texts_leave_the_oracles_logits() {
     let m6 = M6::open();
     let model = Model::load(&m6.device, &m6.file).unwrap();
-    check(&m6, &model, &["text_letter"]);
-    check(&m6, &model, &["text_letter", "text_quicksort"]);
+    let runs = TEXTS.map(|name| check(&m6, &model, &[name]));
+    let misses: usize = runs.iter().map(|run| run.misses).sum();
+    let rows: usize = runs.iter().map(|run| run.rows).sum();
+    println!("{misses} of {rows} rows have another best token");
+    assert!(misses * ROWS_A_MISS <= rows, "{misses} of {rows} rows");
+    // Two lanes in the same steps.
+    let run = check(&m6, &model, &["text_letter", "text_quicksort"]);
+    assert!(run.misses * ROWS_A_MISS <= run.rows, "{} rows", run.misses);
 }

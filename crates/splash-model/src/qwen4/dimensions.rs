@@ -44,6 +44,10 @@ pub struct Dimensions {
     pub ple_head: u32,
 }
 
+/// The tokens that end a text: `<|endoftext|>` and `<|im_end|>` (upstream's
+/// `stopTokens` in `runtime/model/Qwen4Exp.hpp`).
+pub const STOP_TOKENS: [u32; 2] = [248_044, 248_046];
+
 /// Qwen4-35B-A3B, which M6 Cyber derives from.
 pub const QWEN4_35B: Dimensions = Dimensions {
     layers: 40,

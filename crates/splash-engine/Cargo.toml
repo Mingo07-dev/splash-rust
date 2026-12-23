@@ -6,5 +6,13 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[dependencies]
+splash-metal = { version = "0.0.1", path = "../splash-metal" }
+splash-model = { version = "0.0.1", path = "../splash-model" }
+
+[dev-dependencies]
+serde_json = "1"
+splash-gguf = { version = "0.0.1", path = "../splash-gguf" }
+
 [lints]
 workspace = true

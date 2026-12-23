@@ -10,4 +10,8 @@ repository.workspace = true
 workspace = true
 
 [dependencies]
+splash-engine = { version = "0.0.1", path = "../splash-engine" }
 splash-gguf = { version = "0.0.1", path = "../splash-gguf" }
+splash-metal = { version = "0.0.1", path = "../splash-metal" }
+splash-model = { version = "0.0.1", path = "../splash-model" }
+splash-tokenizer = { version = "0.0.1", path = "../splash-tokenizer" }

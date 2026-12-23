@@ -1,5 +1,6 @@
 //! Command-line entry point of splash-rust (unofficial port of Splash).
 
+mod generate;
 mod gguf_info;
 
 use std::process::ExitCode;
@@ -13,10 +14,15 @@ fn version_string() -> String {
 
 /// Returns the help text listing every command.
 fn usage() -> &'static str {
-    "Usage: splash [--version] | gguf-info <path>\n\n\
+    "Usage: splash --version | gguf-info <path> | generate <options>\n\n\
      Commands:\n  \
      --version         Print the program name and version\n  \
-     gguf-info <path>  Map a GGUF file and summarise it"
+     gguf-info <path>  Map a GGUF file and summarise it\n  \
+     generate          Continue a text greedily, on the GPU\n\n\
+     Options of generate:\n  \
+     --model <path>    GGUF file of the model\n  \
+     --prompt <text>   Text to continue, as it is (no chat template)\n  \
+     --max-tokens <n>  Most tokens to write (default 256)"
 }
 
 /// Prints the `gguf-info` report of the GGUF file at `path`.
@@ -26,6 +32,24 @@ fn gguf_info(path: &str) -> ExitCode {
             print!("{}", gguf_info::report(&file));
             ExitCode::SUCCESS
         }
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Continues a text as the options after `generate` tell.
+fn generate(args: impl Iterator<Item = String>) -> ExitCode {
+    let options = match generate::Options::parse(args) {
+        Ok(options) => options,
+        Err(err) => {
+            eprintln!("error: {err}\n");
+            return usage_error();
+        }
+    };
+    match generate::run(&options) {
+        Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err}");
             ExitCode::FAILURE
@@ -51,6 +75,7 @@ fn main() -> ExitCode {
             Some(path) => gguf_info(&path),
             None => usage_error(),
         },
+        Some("generate") => generate(args),
         Some(_) => usage_error(),
         None => {
             println!("{}", usage());
