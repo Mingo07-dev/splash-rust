@@ -6,7 +6,7 @@
 
 - Unofficial Rust port of the Splash local LLM engine (incoai/splash, Apache-2.0), tuned for a MacBook Pro M1 Max 64 GB; other Macs are declared compatible but never tested.
 - Objective 1: M6 Cyber (Qwen4-35B-A3B family, GGUF Q8_0 mix) with its DFlash2 draft, bf16 KV, verify-rows all, token-identical to splash-m1 and >= 100 tok/s decode. Objective 2: Mistral NemoChonk Nano once abliterated optimised quants exist. Objective 3: Muse Glimmer 1.5 30B (oracle: splash-m1 1.9.0-m1 once released). Then optimise all three at max, cover every upstream family and more, and maintain with new models.
-- Status: P0 (bootstrap) done 2026-12-19; P1 (GGUF reader, CPU dequant, tokenizer, chat template) built and matched against their oracles 2026-12-20, cleanup pass done; P2 (Metal host layer: kernels built into a metallib, host layer, GPU round trips incl. a Q8_0 matvec on an M6 tensor) done 2026-12-20; P3 step 0 (decode oracles: splash-m1 streams and teacher-logits) done 2026-12-23; P3 S1 (weights and op kernels, checked on M6 rows) done 2026-12-23, S2 (GDN layer) next.
+- Status: P0 (bootstrap) done 2026-12-19; P1 (GGUF reader, CPU dequant, tokenizer, chat template) built and matched against their oracles 2026-12-20, cleanup pass done; P2 (Metal host layer: kernels built into a metallib, host layer, GPU round trips incl. a Q8_0 matvec on an M6 tensor) done 2026-12-20; P3 step 0 (decode oracles: splash-m1 streams and teacher-logits) done 2026-12-23; P3 S1 (weights and op kernels, checked on M6 rows) and S2 (GDN layer and its state, checked against a CPU recurrence) done 2026-12-23, S3 (attention layer and KV) next.
 
 ## Where to look
 
@@ -33,7 +33,7 @@
 
 ## Codebase map
 
-- `crates/`: `splash-gguf` (GGUF reader, dequant), `splash-tokenizer` (byte-level BPE and HF-compatible chat template, both from GGUF metadata), `splash-metal` (Metal host layer: device, buffers, command graph, submission), `splash-model` (Qwen4 graph: GGUF weights in GPU buffers, op kernels, their CPU `reference`; no layers yet), `splash-engine` (scheduler, KV, sampling, speculative decoding), `splash-server` (OpenAI-compatible server), `splash` (CLI binary, `gguf-info`). `splash-engine` and `splash-server` are skeletons.
+- `crates/`: `splash-gguf` (GGUF reader, dequant), `splash-tokenizer` (byte-level BPE and HF-compatible chat template, both from GGUF metadata), `splash-metal` (Metal host layer: device, buffers, command graph, submission), `splash-model` (Qwen4 graph: GGUF weights in GPU buffers, op kernels, the GDN layer and its per-lane state, their CPU `reference`; no attention or MoE layer yet), `splash-engine` (scheduler, KV, sampling, speculative decoding), `splash-server` (OpenAI-compatible server), `splash` (CLI binary, `gguf-info`). `splash-engine` and `splash-server` are skeletons.
 - `kernels/`: Metal kernel sources and build plan (`kernels/README.md`).
 - `scripts/fetch-reference.sh`: source of truth for the upstream pins; clones them into gitignored `reference/` and writes `reference/PINS.md`.
 - `LICENSE`, `NOTICE`, `THIRD_PARTY_NOTICES.md`: Apache-2.0 and notices.

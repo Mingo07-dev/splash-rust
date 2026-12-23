@@ -4,14 +4,16 @@
 //! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
 //! runtime/ops/Linear.cpp and LinearGguf.cpp (Apache-2.0; see NOTICE).
 //! Changes: only the Apple7/8 tiles of up to 32 rows, one tensor a dispatch.
+//! Tensors that share an input take the tile and K splits of their joint width,
+//! as upstream's fused dispatch does, so that they sum in the same order.
 
 use splash_gguf::TensorType;
-use splash_metal::{Buffer, CommandGraph, Device, PipelineKey, Size3, Storage};
+use splash_metal::{Buffer, CommandGraph, Device, Dispatch, PipelineKey, Size3, Storage};
 
 use super::{GROUP_THREADS, dispatch};
 use crate::quant::TILE_ROWS;
 use crate::qwen4::weights::{Floats, Planes};
-use crate::selection::{DecodeTile, TABLE_ROWS, decode_tile};
+use crate::selection::{DecodeTile, LANE_ROWS, decode_tile};
 use crate::{ModelError, Result};
 
 /// Outputs a column tile's threadgroup computes.
@@ -19,6 +21,7 @@ const COLUMN_OUTPUTS: u32 = 32;
 /// Inputs a prepare threadgroup tabulates.
 const PREPARE_INPUTS: u32 = 32;
 const REGISTER_THREADS: u32 = 128;
+const MMA_THREADS: u32 = 64;
 /// Outputs and rows a float projection's threadgroup computes.
 const FLOAT_OUTPUTS: u32 = 8;
 const FLOAT_ROWS: u32 = 32;
@@ -35,10 +38,10 @@ struct ColumnParams {
     splits: u32,
 }
 
-/// `GgufDecodeParams`.
+/// `GgufDecodeParams`, of the register and MMA tiles.
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct RegisterParams {
+struct DecodeParams {
     input_size: u32,
     splits: u32,
     out_stride: u32,
@@ -57,11 +60,22 @@ struct FloatParams {
     out_offset: [u32; 2],
 }
 
-/// Where a projection writes its rows: F32 or BF16, one after another.
+/// The bf16 rows a projection reads.
+#[derive(Clone, Copy)]
+pub enum Input<'a> {
+    Rows(&'a Buffer),
+    /// The scratch's table, which an earlier kernel filled from the rows; only
+    /// where [`LinearOps::takes_table`].
+    Table,
+}
+
+/// Where a projection writes its rows: F32 or BF16, `columns` apart. What a
+/// row has past the projection's outputs is not written.
 #[derive(Clone, Copy)]
 pub struct Target<'a> {
     pub buffer: &'a Buffer,
     pub dtype: TensorType,
+    pub columns: u32,
 }
 
 impl Target<'_> {
@@ -117,6 +131,12 @@ impl LinearScratch {
             counters: device.buffer(size.counters.max(16), Storage::Shared)?,
         })
     }
+
+    /// The register tile's input table and its sums, for a kernel that fills
+    /// them in place of the projection's own prepare.
+    pub(super) fn table(&self) -> [&Buffer; 2] {
+        [&self.table, &self.sums]
+    }
 }
 
 /// Dispatches quantized projections on the tile their shape selects.
@@ -127,131 +147,238 @@ pub struct LinearOps {
 }
 
 impl LinearOps {
-    /// The scratch `rows` rows of `weights` need.
-    pub fn scratch_size(&self, weights: &Planes, rows: u32) -> Result<ScratchSize> {
-        let DecodeTile::Register { lanes, splits } = self.tile(weights, rows)? else {
-            return Ok(ScratchSize::default());
-        };
+    /// The scratch `rows` rows of [`Self::project`] need for a target whose
+    /// rows are `columns` apart: the partials lie as far apart as they do.
+    pub fn scratch_size(
+        &self,
+        segments: &[&Planes],
+        columns: u32,
+        rows: u32,
+    ) -> Result<ScratchSize> {
+        let shape = Shape::of(segments)?;
         let floats = |count: u32| count as usize * size_of::<f32>();
-        let columns = weights.columns;
-        let split = splits > 1;
-        Ok(ScratchSize {
-            table: floats(lanes * TABLE_ROWS * columns),
-            sums: floats(lanes * TABLE_ROWS * (columns / 16 + columns / 32)),
-            partials: if split {
-                floats(splits * lanes * TABLE_ROWS * weights.rows)
+        let split = |lanes: u32, splits: u32| {
+            let (partials, counters) = if splits > 1 {
+                (
+                    splits * lanes * LANE_ROWS * columns,
+                    shape.outputs / TILE_ROWS,
+                )
             } else {
-                0
+                (0, 0)
+            };
+            ScratchSize {
+                partials: floats(partials),
+                counters: floats(counters),
+                ..ScratchSize::default()
+            }
+        };
+        Ok(match self.tile(segments, shape, rows)? {
+            DecodeTile::Column => ScratchSize::default(),
+            DecodeTile::Register { lanes, splits } => ScratchSize {
+                table: floats(lanes * LANE_ROWS * shape.inputs),
+                sums: floats(lanes * LANE_ROWS * (shape.inputs / 16 + shape.inputs / 32)),
+                ..split(lanes, splits)
             },
-            counters: if split {
-                floats(weights.rows / TILE_ROWS)
-            } else {
-                0
-            },
+            DecodeTile::Mma { lanes, splits } => split(lanes, splits),
         })
     }
 
-    /// `target = input * weights` for `rows` bf16 rows. From three rows on the
-    /// input and target must hold whole lanes of [`TABLE_ROWS`] rows; what the
-    /// rows past `rows` hold is computed and left there.
+    /// Whether `rows` rows of the projection read the scratch's table.
+    pub fn takes_table(&self, segments: &[&Planes], rows: u32) -> Result<bool> {
+        let tile = self.tile(segments, Shape::of(segments)?, rows)?;
+        Ok(matches!(tile, DecodeTile::Register { .. }))
+    }
+
+    /// `target = input * weights` for `rows` rows, where each target row holds
+    /// the outputs of every segment in turn. From three rows on the input and
+    /// target must hold whole lanes of [`LANE_ROWS`] rows; what the rows past
+    /// `rows` hold is computed and left there.
     pub fn project(
         &self,
         graph: &mut CommandGraph,
-        weights: &Planes,
-        input: &Buffer,
+        segments: &[&Planes],
+        input: Input<'_>,
         target: Target<'_>,
         rows: u32,
         scratch: &LinearScratch,
     ) -> Result<()> {
-        let needed = self.scratch_size(weights, rows)?;
+        let needed = self.scratch_size(segments, target.columns, rows)?;
         if needed.max(scratch.size) != scratch.size {
             return Err(ModelError::Unsupported(
                 "a projection over its scratch".into(),
             ));
         }
+        let shape = Shape::of(segments)?;
+        let tile = self.tile(segments, shape, rows)?;
+        let held_rows = match tile {
+            DecodeTile::Column => rows,
+            DecodeTile::Register { lanes, .. } | DecodeTile::Mma { lanes, .. } => lanes * LANE_ROWS,
+        };
         let suffix = if target.is_f32()? { "_f32" } else { "" };
-        match self.tile(weights, rows)? {
-            DecodeTile::Column => {
-                let format = weights.format.id;
-                graph.push(dispatch(
-                    PipelineKey::with_constants(format!("gguf_column_a{suffix}"), vec![format; 3]),
-                    vec![
-                        input.clone(),
-                        weights.plane0.clone(),
-                        weights.plane1_slot(),
-                        weights.meta.clone(),
-                        target.buffer.clone(),
-                        scratch.partials.clone(),
-                        scratch.counters.clone(),
-                    ],
-                    &ColumnParams {
-                        rows,
-                        input_size: weights.columns,
-                        out_stride: weights.rows,
-                        out_offset: 0,
-                        format,
-                        splits: 1,
-                    },
-                    Size3::linear(weights.rows / COLUMN_OUTPUTS),
-                    GROUP_THREADS,
-                ));
+        let value = if target.is_f32()? { 4 } else { 2 };
+        let holds = |buffer: &Buffer, columns: u32, value: usize| {
+            buffer.len() >= held_rows as usize * columns as usize * value
+        };
+        if target.columns < shape.outputs || !holds(target.buffer, target.columns, value) {
+            return Err(ModelError::Unsupported(
+                "a target of partial rows or lanes".into(),
+            ));
+        }
+        let input = match input {
+            Input::Rows(buffer) if !holds(buffer, shape.inputs, 2) => {
+                return Err(ModelError::Unsupported("an input of partial lanes".into()));
             }
-            DecodeTile::Register { lanes, splits } => {
-                let lane_values = (lanes * TABLE_ROWS * weights.columns) as usize;
-                if input.len() < lane_values * size_of::<u16>() {
-                    return Err(ModelError::Unsupported("an input of partial lanes".into()));
+            Input::Rows(buffer) => Some(buffer),
+            Input::Table if !matches!(tile, DecodeTile::Register { .. }) => {
+                return Err(ModelError::Unsupported("a table without its tile".into()));
+            }
+            Input::Table => None,
+        };
+        if let (DecodeTile::Register { lanes, .. }, Some(input)) = (tile, input) {
+            graph.push(prepare(input, shape.inputs, lanes, scratch));
+        }
+        let mut out_offset = 0;
+        for weights in segments {
+            let segment = Segment {
+                weights,
+                out_stride: target.columns,
+                out_offset,
+                target: target.buffer,
+                suffix,
+                scratch,
+            };
+            graph.push(match (tile, input) {
+                (DecodeTile::Column, Some(input)) => segment.column(input, rows),
+                (DecodeTile::Mma { lanes, splits }, Some(input)) => {
+                    segment.mma(input, lanes, splits)
                 }
-                graph.push(dispatch(
-                    PipelineKey::new("decode_linear_gguf_prepare_f"),
-                    vec![input.clone(), scratch.table.clone(), scratch.sums.clone()],
-                    &weights.columns,
-                    Size3::new(weights.columns / PREPARE_INPUTS, lanes, 1),
-                    REGISTER_THREADS,
-                ));
-                let name = weights.format.name;
-                graph.push(dispatch(
-                    PipelineKey::new(format!("gguf_decode_sgf_{name}_l{lanes}_a{suffix}")),
-                    vec![
-                        scratch.table.clone(),
-                        scratch.sums.clone(),
-                        weights.plane0.clone(),
-                        weights.plane1_slot(),
-                        weights.meta.clone(),
-                        target.buffer.clone(),
-                        scratch.partials.clone(),
-                        scratch.counters.clone(),
-                        // The epilogue's operand, which a plain one lacks.
-                        target.buffer.clone(),
-                    ],
-                    &RegisterParams {
-                        input_size: weights.columns,
-                        splits,
-                        out_stride: weights.rows,
-                        out_offset: 0,
-                        spread: 0,
-                    },
-                    Size3::new(weights.rows / TILE_ROWS, splits, 1),
-                    REGISTER_THREADS,
-                ));
-            }
+                (DecodeTile::Register { lanes, splits }, _) => segment.register(lanes, splits),
+                (_, None) => unreachable!("only the register tile reads the table"),
+            });
+            out_offset += weights.rows;
         }
         Ok(())
     }
 
-    fn tile(&self, weights: &Planes, rows: u32) -> Result<DecodeTile> {
-        decode_tile(
-            weights.format,
-            rows,
-            weights.rows,
-            weights.columns,
-            self.cores,
-        )
-        .ok_or_else(|| {
+    fn tile(&self, segments: &[&Planes], shape: Shape, rows: u32) -> Result<DecodeTile> {
+        let formats: Vec<_> = segments.iter().map(|s| s.format).collect();
+        decode_tile(&formats, rows, shape.outputs, shape.inputs, self.cores).ok_or_else(|| {
+            let names: Vec<_> = formats.iter().map(|f| f.name).collect();
             ModelError::Unsupported(format!(
                 "{rows} rows by {} {} x {} weights",
-                weights.format.name, weights.rows, weights.columns
+                names.join("+"),
+                shape.outputs,
+                shape.inputs
             ))
         })
+    }
+}
+
+/// The joint size of a projection's segments.
+#[derive(Clone, Copy)]
+struct Shape {
+    outputs: u32,
+    inputs: u32,
+}
+
+impl Shape {
+    fn of(segments: &[&Planes]) -> Result<Self> {
+        let inputs = segments.first().map_or(0, |s| s.columns);
+        if inputs == 0 || segments.iter().any(|s| s.columns != inputs) {
+            return Err(ModelError::Unsupported(
+                "segments of different inputs".into(),
+            ));
+        }
+        Ok(Self {
+            outputs: segments.iter().map(|s| s.rows).sum(),
+            inputs,
+        })
+    }
+}
+
+/// Fills the scratch's table from `lanes` lanes of input rows.
+fn prepare(input: &Buffer, columns: u32, lanes: u32, scratch: &LinearScratch) -> Dispatch {
+    dispatch(
+        PipelineKey::new("decode_linear_gguf_prepare_f"),
+        vec![input.clone(), scratch.table.clone(), scratch.sums.clone()],
+        &columns,
+        Size3::new(columns / PREPARE_INPUTS, lanes, 1),
+        REGISTER_THREADS,
+    )
+}
+
+/// One tensor of a projection and where its outputs go.
+struct Segment<'a> {
+    weights: &'a Planes,
+    out_stride: u32,
+    out_offset: u32,
+    target: &'a Buffer,
+    /// Of the kernel's name, for the target's type.
+    suffix: &'static str,
+    scratch: &'a LinearScratch,
+}
+
+impl Segment<'_> {
+    fn column(&self, input: &Buffer, rows: u32) -> Dispatch {
+        let format = self.weights.format.id;
+        let mut buffers = vec![input.clone()];
+        buffers.extend(self.weights_to_counters());
+        dispatch(
+            PipelineKey::with_constants(format!("gguf_column_a{}", self.suffix), vec![format; 3]),
+            buffers,
+            &ColumnParams {
+                rows,
+                input_size: self.weights.columns,
+                out_stride: self.out_stride,
+                out_offset: self.out_offset,
+                format,
+                splits: 1,
+            },
+            Size3::linear(self.weights.rows / COLUMN_OUTPUTS),
+            GROUP_THREADS,
+        )
+    }
+
+    fn register(&self, lanes: u32, splits: u32) -> Dispatch {
+        let kernel = format!("sgf_{}_l{lanes}", self.weights.format.name);
+        self.decode(&kernel, &self.scratch.table(), splits, REGISTER_THREADS)
+    }
+
+    fn mma(&self, input: &Buffer, lanes: u32, splits: u32) -> Dispatch {
+        let kernel = format!("mma_{}_m{}", self.weights.format.name, lanes * LANE_ROWS);
+        self.decode(&kernel, &[input], splits, MMA_THREADS)
+    }
+
+    fn decode(&self, kernel: &str, inputs: &[&Buffer], splits: u32, threads: u32) -> Dispatch {
+        let mut buffers: Vec<Buffer> = inputs.iter().map(|&b| b.clone()).collect();
+        buffers.extend(self.weights_to_counters());
+        // The epilogue's operand, which a plain one lacks.
+        buffers.push(self.target.clone());
+        dispatch(
+            PipelineKey::new(format!("gguf_decode_{kernel}_a{}", self.suffix)),
+            buffers,
+            &DecodeParams {
+                input_size: self.weights.columns,
+                splits,
+                out_stride: self.out_stride,
+                out_offset: self.out_offset,
+                spread: 0,
+            },
+            Size3::new(self.weights.rows / TILE_ROWS, splits, 1),
+            threads,
+        )
+    }
+
+    /// The bindings every tile has after its input.
+    fn weights_to_counters(&self) -> [Buffer; 6] {
+        [
+            self.weights.plane0.clone(),
+            self.weights.plane1_slot(),
+            self.weights.meta.clone(),
+            self.target.clone(),
+            self.scratch.partials.clone(),
+            self.scratch.counters.clone(),
+        ]
     }
 }
 
@@ -287,7 +414,7 @@ pub fn float_projection(
             rows,
             input_size: weights.columns,
             output_size: [weights.rows, 0],
-            out_stride: [weights.rows; 2],
+            out_stride: [target.columns; 2],
             out_offset: [0; 2],
         },
         Size3::new(weights.rows / FLOAT_OUTPUTS, rows.div_ceil(FLOAT_ROWS), 1),

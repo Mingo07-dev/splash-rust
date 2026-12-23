@@ -1,16 +1,20 @@
 //! Kernel dispatches of the graph's operations: each function appends to a
 //! command graph, whose dispatches see the writes of those before them.
 
+mod block;
 mod embedding;
+mod gdn;
 mod hyper;
 mod linear;
 mod normalization;
 mod rope;
 mod sampling;
 
+pub use block::{Block, MAX_BLOCK_ROWS};
 pub use embedding::embed_iq4_nl;
+pub use gdn::{PACKED_STRIDE, gdn_decode};
 pub use hyper::{HyperMix, HyperOps, HyperScratch};
-pub use linear::{LinearOps, LinearScratch, ScratchSize, Target, float_projection};
+pub use linear::{Input, LinearOps, LinearScratch, ScratchSize, Target, float_projection};
 pub use normalization::rms_norm;
 pub use rope::{TARGET_PAIRS, target_rope_tables};
 pub use sampling::{ArgmaxScratch, LaneRows, MAX_LANES, argmax};

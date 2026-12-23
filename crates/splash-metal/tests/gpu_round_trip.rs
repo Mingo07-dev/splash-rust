@@ -195,3 +195,19 @@ fn invalid_requests_are_refused_with_typed_errors() {
         Err(MetalError::InvalidDispatch { index: 0, .. })
     ));
 }
+
+/// What `system_profiler` reports for the built-in GPU.
+#[test]
+fn the_core_count_is_the_systems() {
+    let report = std::process::Command::new("system_profiler")
+        .arg("SPDisplaysDataType")
+        .output()
+        .unwrap();
+    let report = String::from_utf8(report.stdout).unwrap();
+    let cores = report
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("Total Number of Cores: "))
+        .expect("the report has the core count");
+    let device = Device::new().unwrap();
+    assert_eq!(device.capabilities().gpu_cores.to_string(), cores);
+}

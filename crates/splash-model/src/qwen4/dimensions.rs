@@ -164,6 +164,16 @@ impl Dimensions {
         (layer + 1).is_multiple_of(self.full_attention_period)
     }
 
+    /// Layers whose mixer is a gated delta network: all but the attention's.
+    pub fn gdn_layers(&self) -> u32 {
+        self.gdn_index(self.layers)
+    }
+
+    /// GDN layers before `layer`.
+    pub fn gdn_index(&self, layer: u32) -> u32 {
+        layer - layer / self.full_attention_period
+    }
+
     /// Columns of the attention's queries (and of its gate).
     pub fn attention_width(&self) -> u32 {
         self.query_heads * self.head
@@ -224,6 +234,8 @@ mod tests {
             .filter(|&l| QWEN4_35B.is_full_attention(l))
             .collect();
         assert_eq!(full, [3, 7, 11]);
+        assert_eq!([0, 2, 4, 8].map(|l| QWEN4_35B.gdn_index(l)), [0, 2, 3, 6]);
+        assert_eq!(QWEN4_35B.gdn_layers(), 30);
     }
 
     #[test]

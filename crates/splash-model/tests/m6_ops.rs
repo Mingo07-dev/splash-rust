@@ -5,179 +5,30 @@
 // GPU tests need an Apple-silicon Mac; elsewhere they are not built.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
-use splash_gguf::{GgufFile, TensorType, dequantize_to_vec};
-use splash_metal::{Buffer, CommandGraph, Device, Storage};
-use splash_model::float::{bf16_bits, bf16_round, bf16_to_f32};
+mod common;
+
+use common::*;
+use splash_gguf::TensorType;
+use splash_metal::{CommandGraph, Device, Storage};
+use splash_model::float::bf16_round;
 use splash_model::ops::{
-    ArgmaxScratch, HyperMix, HyperOps, HyperScratch, LaneRows, LinearOps, LinearScratch,
-    TARGET_PAIRS, Target, argmax, embed_iq4_nl, float_projection, rms_norm, target_rope_tables,
+    ArgmaxScratch, HyperMix, HyperOps, HyperScratch, Input, LaneRows, LinearOps, LinearScratch,
+    PACKED_STRIDE, TARGET_PAIRS, Target, argmax, embed_iq4_nl, float_projection, rms_norm,
+    target_rope_tables,
 };
 use splash_model::qwen4::Dimensions;
 use splash_model::qwen4::dimensions::QWEN4_35B;
-use splash_model::qwen4::weights::{Floats, HyperWeights, MixerWeights, Planes, WeightLoader};
+use splash_model::qwen4::weights::{Floats, HyperWeights, MixerWeights, Planes};
 use splash_model::reference;
 
-/// GPU cores the tile selection assumes: the M1 Max's.
-const CORES: u32 = 32;
 const STREAMS: usize = 4;
-const HIDDEN: usize = 2048;
-/// Rounding of a long fp32 sum, relative to the magnitude of its terms.
-const SUM_ERROR: f32 = 1e-4;
-/// Rounding to bf16, relative to the value: half a step of eight bits.
-const BF16_ERROR: f32 = 1.01 / 256.0;
-
-struct M6 {
-    device: Device,
-    file: GgufFile,
-}
-
-impl M6 {
-    fn open() -> Self {
-        let path = std::env::var("SPLASH_RUST_M6_GGUF").expect("set SPLASH_RUST_M6_GGUF");
-        Self {
-            device: Device::new().unwrap(),
-            file: GgufFile::open(&path).expect("the M6 GGUF opens"),
-        }
-    }
-
-    fn loader(&self) -> WeightLoader<'_> {
-        WeightLoader::new(&self.device, &self.file, &QWEN4_35B)
-    }
-
-    /// The stored rows of a tensor `columns` wide.
-    fn stored(&self, name: &str, columns: usize, rows: impl Iterator<Item = usize>) -> Vec<f32> {
-        let tensor = self.file.tensor(name).expect(name);
-        let elements: u64 = tensor.dims.iter().product();
-        let row_bytes = tensor.bytes.len() / (elements as usize / columns);
-        let native: Vec<u8> = rows
-            .flat_map(|r| &tensor.bytes[r * row_bytes..][..row_bytes])
-            .copied()
-            .collect();
-        dequantize_to_vec(tensor.dtype, &native).unwrap()
-    }
-
-    fn run(&self, build: impl FnOnce(&mut CommandGraph)) {
-        let mut graph = CommandGraph::new();
-        build(&mut graph);
-        self.device.run(&graph).unwrap();
-    }
-
-    fn floats(&self, count: usize) -> Buffer {
-        self.device.buffer_with(&vec![f32::NAN; count]).unwrap()
-    }
-
-    fn bf16(&self, count: usize) -> Buffer {
-        self.device.buffer_with(&vec![0x7FC0u16; count]).unwrap()
-    }
-
-    /// `rows` rows through `weights`, in a buffer of whole lanes.
-    fn project(&self, weights: &Planes, input: &[f32], rows: u32, dtype: TensorType) -> Vec<f32> {
-        let ops = LinearOps { cores: CORES };
-        let lanes = rows.next_multiple_of(8) as usize;
-        let mut padded = input.to_vec();
-        padded.resize(lanes * weights.columns as usize, 0.0);
-        let count = lanes * weights.rows as usize;
-        let output = if dtype == TensorType::F32 {
-            self.floats(count)
-        } else {
-            self.bf16(count)
-        };
-        let size = ops.scratch_size(weights, rows).unwrap();
-        let scratch = LinearScratch::new(&self.device, size).unwrap();
-        let input = self.device.buffer_with(&to_bf16(&padded)).unwrap();
-        let target = Target {
-            buffer: &output,
-            dtype,
-        };
-        // Twice: the second run needs the counters the first one left.
-        for _ in 0..2 {
-            self.run(|g| {
-                ops.project(g, weights, &input, target, rows, &scratch)
-                    .unwrap()
-            });
-        }
-        let mut values = if dtype == TensorType::F32 {
-            output.read().unwrap()
-        } else {
-            read_bf16(&output)
-        };
-        values.truncate(rows as usize * weights.rows as usize);
-        values
-    }
-}
-
-/// `rows` deterministic rows of bf16 values in about [-scale, scale].
-fn sample(rows: usize, columns: usize, scale: f32) -> Vec<f32> {
-    (0..rows * columns)
-        .map(|i| {
-            let step = (i as u64 + 1) * 2_654_435_761 % 2001;
-            bf16_round((step as f32 / 1000.0 - 1.0) * scale)
-        })
-        .collect()
-}
-
-fn to_bf16(values: &[f32]) -> Vec<u16> {
-    values.iter().map(|&v| bf16_bits(v)).collect()
-}
-
-fn read_bf16(buffer: &Buffer) -> Vec<f32> {
-    buffer
-        .read::<u16>()
-        .unwrap()
-        .into_iter()
-        .map(bf16_to_f32)
-        .collect()
-}
-
-/// Every value within `relative` of the wanted one, plus `absolute`.
-fn assert_close(label: &str, got: &[f32], want: &[f32], relative: f32, absolute: f32) {
-    assert_eq!(got.len(), want.len(), "{label}: lengths");
-    for (i, (&g, &w)) in got.iter().zip(want).enumerate() {
-        let allowed = w.abs() * relative + absolute;
-        assert!(
-            (g - w).abs() <= allowed,
-            "{label}: value {i} is {g}, wanted {w} ± {allowed}"
-        );
-    }
-}
-
-/// `got`, a projection of `input` to `outputs` values a row, at the outputs
-/// `checked`, whose weights are `dense`.
-fn assert_projects(
-    label: &str,
-    got: &[f32],
-    input: &[f32],
-    dense: &[f32],
-    outputs: usize,
-    checked: &[usize],
-    rounding: f32,
-) {
-    let columns = dense.len() / checked.len();
-    let want = reference::project(input, dense, columns);
-    assert_eq!(got.len() / outputs, input.len() / columns, "{label}: rows");
-    for (row, want) in want.chunks_exact(checked.len()).enumerate() {
-        for (&output, &(value, magnitude)) in checked.iter().zip(want) {
-            let g = got[row * outputs + output];
-            let allowed = value.abs() * rounding + magnitude * SUM_ERROR;
-            assert!(
-                (g - value).abs() <= allowed,
-                "{label}: row {row}, output {output} is {g}, wanted {value} ± {allowed}"
-            );
-        }
-    }
-}
 
 /// Projects 1 to 32 rows through every tile and checks some of the outputs.
 fn check_planes(m6: &M6, name: &str, weights: &Planes, stored_row: impl Fn(usize) -> usize) {
     let (outputs, columns) = (weights.rows as usize, weights.columns as usize);
     let checked: Vec<usize> = (0..outputs).step_by((outputs / 300).max(1) | 1).collect();
     let dense = m6.stored(name, columns, checked.iter().map(|&r| stored_row(r)));
-    let row_counts: &[u32] = if weights.format.register {
-        &[1, 2, 3, 9, 17, 32]
-    } else {
-        &[1, 2]
-    };
-    for &rows in row_counts {
+    for rows in [1, 2, 3, 9, 17, 32] {
         let input = sample(rows as usize, columns, 1.0);
         for (dtype, rounding) in [(TensorType::F32, 0.0), (TensorType::BF16, BF16_ERROR)] {
             let label = format!(
@@ -185,20 +36,10 @@ fn check_planes(m6: &M6, name: &str, weights: &Planes, stored_row: impl Fn(usize
                 weights.format.name,
                 dtype.name()
             );
-            let got = m6.project(weights, &input, rows, dtype);
+            let got = m6.project(&[weights], &input, rows, dtype);
             assert_projects(&label, &got, &input, &dense, outputs, &checked, rounding);
         }
     }
-}
-
-/// The stored row the kernels read as row `row`, where value heads of
-/// `head_rows` rows start at `from`: 32 heads, two to a key head.
-fn regrouped(row: usize, from: usize, head_rows: usize) -> usize {
-    if row < from {
-        return row;
-    }
-    let (head, within) = ((row - from) / head_rows, (row - from) % head_rows);
-    from + (head % 2 * 16 + head / 2) * head_rows + within
 }
 
 #[test]
@@ -253,6 +94,68 @@ fn gdn_and_ple_projections_match_the_stored_rows() {
 
 #[test]
 #[ignore = "needs the M6 GGUF (SPLASH_RUST_M6_GGUF)"]
+fn segments_of_one_input_are_written_side_by_side() {
+    let m6 = M6::open();
+    let layer = m6.loader().layer(1).unwrap();
+    let MixerWeights::Gdn(gdn) = &layer.mixer else {
+        panic!("layer 1 is a GDN layer")
+    };
+    let segments = [&gdn.qkv, &gdn.gate, &gdn.beta_alpha];
+    for rows in [1, 2, 3, 16] {
+        let input = sample(rows as usize, HIDDEN, 1.0);
+        let fused = m6.project(&segments, &input, rows, TensorType::F32);
+        let apart = segments.map(|s| m6.project(&[s], &input, rows, TensorType::F32));
+        let want: Vec<f32> = (0..rows as usize)
+            .flat_map(|row| {
+                let parts = segments.iter().zip(&apart);
+                parts.flat_map(move |(s, values)| {
+                    let width = s.rows as usize;
+                    &values[row * width..][..width]
+                })
+            })
+            .copied()
+            .collect();
+        // Other K splits round otherwise.
+        assert_close(&format!("{rows} rows"), &fused, &want, 1e-3, 1e-3);
+        // The distance between the rows changes no bit.
+        let apart = m6.project_apart(&segments, &input, rows, TensorType::F32, PACKED_STRIDE);
+        assert!(apart == fused, "{rows} rows, {PACKED_STRIDE} apart");
+    }
+}
+
+#[test]
+#[ignore = "needs the M6 GGUF (SPLASH_RUST_M6_GGUF)"]
+fn a_scratch_sized_for_closer_rows_is_refused() {
+    let m6 = M6::open();
+    let layer = m6.loader().layer(1).unwrap();
+    let MixerWeights::Gdn(gdn) = &layer.mixer else {
+        panic!("layer 1 is a GDN layer")
+    };
+    let segments = [&gdn.qkv, &gdn.gate, &gdn.beta_alpha];
+    let outputs = segments.iter().map(|s| s.rows).sum();
+    let rows = 16;
+    let ops = LinearOps {
+        cores: m6.device.capabilities().gpu_cores,
+    };
+    let input = m6.bf16(rows as usize * HIDDEN);
+    let output = m6.bf16(rows as usize * PACKED_STRIDE as usize);
+    let target = Target {
+        buffer: &output,
+        dtype: TensorType::BF16,
+        columns: PACKED_STRIDE,
+    };
+    for (columns, fits) in [(outputs, false), (PACKED_STRIDE, true)] {
+        let size = ops.scratch_size(&segments, columns, rows).unwrap();
+        let scratch = LinearScratch::new(&m6.device, size).unwrap();
+        let mut graph = CommandGraph::new();
+        let input = Input::Rows(&input);
+        let projected = ops.project(&mut graph, &segments, input, target, rows, &scratch);
+        assert_eq!(projected.is_ok(), fits, "sized for {columns} columns");
+    }
+}
+
+#[test]
+#[ignore = "needs the M6 GGUF (SPLASH_RUST_M6_GGUF)"]
 fn attention_and_moe_projections_match_the_stored_rows() {
     let m6 = M6::open();
     let layer = m6.loader().layer(3).unwrap();
@@ -290,6 +193,7 @@ fn check_floats(m6: &M6, name: &str, weights: &Floats) {
         let target = Target {
             buffer: &output,
             dtype: TensorType::F32,
+            columns: weights.rows,
         };
         m6.run(|g| float_projection(g, weights, &bound, target, rows as u32).unwrap());
         let got: Vec<f32> = output.read().unwrap();
@@ -333,7 +237,7 @@ fn check_mix(m6: &M6, stem: &str, fused: bool, weights: &HyperWeights, rows: usi
     let width = STREAMS * HIDDEN;
     let ops = HyperOps {
         rank: QWEN4_35B.hyper_rank,
-        cores: CORES,
+        cores: m6.device.capabilities().gpu_cores,
     };
     let rank = ops.rank as usize;
     let count = rows as u32;
@@ -423,7 +327,7 @@ fn check_mix(m6: &M6, stem: &str, fused: bool, weights: &HyperWeights, rows: usi
     if rows > 32 {
         return;
     }
-    let down = m6.project(&weights.down, &values, count, TensorType::BF16);
+    let down = m6.project(&[&weights.down], &values, count, TensorType::BF16);
     let low_buffer = m6.device.buffer_with(&to_bf16(&down)).unwrap();
     m6.run(|g| ops.low(g, &low_buffer, count));
     let low = read_bf16(&low_buffer);
@@ -433,7 +337,7 @@ fn check_mix(m6: &M6, stem: &str, fused: bool, weights: &HyperWeights, rows: usi
         .collect();
     assert_close(&label("low"), &low, &want, BF16_ERROR, 1e-6);
 
-    let gate = m6.project(&weights.up, &low, count, TensorType::BF16);
+    let gate = m6.project(&[&weights.up], &low, count, TensorType::BF16);
     let gate_buffer = m6.device.buffer_with(&to_bf16(&gate)).unwrap();
     let mixed = m6.bf16(rows * HIDDEN);
     m6.run(|g| ops.mix(g, &normalized, &gate_buffer, &mixed, count));
@@ -479,7 +383,7 @@ fn streams_start_as_the_embedding_and_average_back() {
     let device = Device::new().unwrap();
     let ops = HyperOps {
         rank: 1,
-        cores: CORES,
+        cores: device.capabilities().gpu_cores,
     };
     let rows = 3;
     let embedding = sample(rows, HIDDEN, 1.0);

@@ -15,6 +15,7 @@ use objc2_metal::{
 
 use crate::buffer::{Buffer, Plain, Storage};
 use crate::error::{MetalError, Result};
+use crate::gpu_cores::gpu_cores;
 use crate::graph::PipelineKey;
 
 /// The metallib `build.rs` compiled from `kernels/src`.
@@ -36,6 +37,8 @@ pub struct Capabilities {
     /// The working set Metal recommends staying under, in bytes.
     pub recommended_working_set: u64,
     pub max_buffer_length: usize,
+    /// GPU cores, 0 if the system does not tell.
+    pub gpu_cores: u32,
 }
 
 /// The default Metal device with one command queue and the kernel library.
@@ -185,5 +188,6 @@ fn capabilities_of(device: &ProtocolObject<dyn MTLDevice>) -> Capabilities {
         unified_memory: device.hasUnifiedMemory(),
         recommended_working_set: device.recommendedMaxWorkingSetSize(),
         max_buffer_length: device.maxBufferLength(),
+        gpu_cores: gpu_cores(device.registryID()).unwrap_or(0),
     }
 }

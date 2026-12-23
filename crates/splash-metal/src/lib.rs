@@ -8,6 +8,7 @@
 mod buffer;
 mod device;
 mod error;
+mod gpu_cores;
 mod graph;
 mod submit;
 

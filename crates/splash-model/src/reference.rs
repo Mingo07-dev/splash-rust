@@ -1,6 +1,10 @@
 //! The operations in plain f32 on the CPU: slow, written from the model's
 //! formulas and not from the kernels, which the tests check against them.
 
+mod gdn;
+
+pub use gdn::{Gdn, GdnState};
+
 use crate::float::bf16_round;
 
 const EPSILON: f64 = 1e-6;
