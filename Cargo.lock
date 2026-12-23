@@ -298,6 +298,11 @@ dependencies = [
 [[package]]
 name = "splash-model"
 version = "0.0.1"
+dependencies = [
+ "splash-gguf",
+ "splash-metal",
+ "thiserror",
+]
 
 [[package]]
 name = "splash-server"

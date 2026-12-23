@@ -1,14 +1,12 @@
-//! Future role: the Qwen4 model graph (layers, attention, MoE, DFlash2 draft).
+//! The Qwen4 model graph: weights, kernel dispatches and, as the port grows,
+//! layers and state.
 
-/// Name of this crate.
-pub const CRATE_NAME: &str = "splash-model";
+mod error;
+pub mod float;
+pub mod ops;
+pub mod quant;
+pub mod qwen4;
+pub mod reference;
+pub mod selection;
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn crate_name_matches_package() {
-        assert_eq!(CRATE_NAME, env!("CARGO_PKG_NAME"));
-    }
-}
+pub use error::{ModelError, Result};
