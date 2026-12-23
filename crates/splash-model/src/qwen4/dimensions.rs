@@ -177,6 +177,12 @@ impl Dimensions {
         self.attention_index(self.layers)
     }
 
+    /// The most tokens the dense attention reads: the blocks the sparse one
+    /// keeps, and an open one, which both always read.
+    pub fn dense_tokens(&self) -> u32 {
+        self.indexer_tokens + self.block_tokens - 1
+    }
+
     /// Attention layers before `layer`.
     pub fn attention_index(&self, layer: u32) -> u32 {
         layer / self.full_attention_period

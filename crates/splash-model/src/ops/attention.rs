@@ -198,7 +198,8 @@ fn page_tables(step: &KvStep) -> [Buffer; MAX_LANES] {
 /// `packed` rows of [`ATTENTION_PACKED`] columns, whose keys and values it
 /// stores in the lanes' pages, to bf16 `hidden` rows, or in their place
 /// `table` for the output projection's register tile. A row reads `selected`
-/// blocks at most, which the step's histories must not exceed.
+/// whole blocks at most, which the step's histories must not exceed, and the
+/// open one.
 #[allow(clippy::too_many_arguments)]
 pub fn attention_rows(
     graph: &mut CommandGraph,
@@ -220,7 +221,7 @@ pub fn attention_rows(
         && weights.value.rows == KV_HEADS * HEAD
         && [&weights.query_norm, &weights.key_norm].map(|n| n.dtype) == [TensorType::F32; 2]
         && layer < step.layout.layers
-        && dense.is_some_and(|tokens| tokens <= selected * BLOCK_TOKENS)
+        && dense.is_some_and(|tokens| tokens / BLOCK_TOKENS <= selected)
         && plan.staged <= scratch.staged
         && plan.slots <= scratch.slots
         && packed.len() >= rows * ATTENTION_PACKED as usize * 2
@@ -293,6 +294,7 @@ pub fn attention_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::qwen4::dimensions::QWEN4_35B;
 
     #[test]
     fn a_tile_splits_by_the_blocks_it_reads() {
@@ -311,12 +313,14 @@ mod tests {
 
     #[test]
     fn no_dense_history_outgrows_the_scratch() {
-        for committed in 0..2048 {
-            for rows in 1..=MAX_BLOCK_ROWS.min(2048 - committed) {
+        let most = QWEN4_35B.dense_tokens();
+        assert_eq!(most, 2051, "the tail block is always read");
+        for committed in 0..most {
+            for rows in 1..=MAX_BLOCK_ROWS.min(most - committed) {
                 let slots = rows.div_ceil(TILE_ROWS) * lane_splits(committed, rows, 512);
                 assert!(slots <= SHARED_SPLITS, "{rows} rows after {committed}");
             }
-            let rows = 2048 - committed;
+            let rows = most - committed;
             let tiles = rows.div_ceil(TILE_ROWS);
             let slots = tiles * lane_splits(committed, rows, 512);
             assert!(slots <= tiles.max(SHARED_SPLITS), "a prompt of {rows} rows");

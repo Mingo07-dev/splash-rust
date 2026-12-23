@@ -14,8 +14,8 @@ P4: bounded prefill, sampling (temperature, top-p, seed) and long context to 128
 - Free 1-row runs leave splash-m1's stream at near ties, after 0 to 213 tokens; only `text_count` matches to its end. The step size alone moves our logits as much as the gap to the tool; the kernel that amplifies it was not traced.
 - Prefill of 2040 tokens: 730-744 tok/s in one chunk of 2048, 582-591 in chunks of 256. Decode without a draft: about 36 tok/s.
 - `Model::prompt` runs only before the first decode step, at most 2048 rows a chunk. Decode steps take at most 16 rows a lane.
-- Attention is dense only, so prompt and answer together stay within 2048 tokens.
-- `cargo test --workspace --release -- --include-ignored` passed after S6b; `m6_decode.rs`, the only code changed since, was run alone and passed. clippy and fmt clean.
+- The KV takes any capacity up to 232,448 tokens (P4 slice 1), but attention is dense only, so prompt and answer together stay within 2051 tokens.
+- `cargo test --workspace --release -- --include-ignored` passed after P4 slice 1. clippy and fmt clean.
 - `Model::load` takes about 27 GB: one `#[test]` a binary that loads it, and no local model running meanwhile. None is running now.
 
 Not investigated:
@@ -34,7 +34,7 @@ reference/ clones: untouched, clean.
 
 ## Next step
 
-P4 (`.agents/plans/2026-12-19-rust-port/p4-long-context.md`, approved, D1-D4 in its Decisions log): slice 0 done (`c7bd54e`, long oracle in `testdata/oracle/long/`); next slice 1, KV and tables to a capacity (131072 first; scope widened to the native 1M in slice 8, D5 on memory still open).
+P4 (`.agents/plans/2026-12-19-rust-port/p4-long-context.md`, approved, D1-D4 in its Decisions log): slice 0 done (`c7bd54e`, long oracle in `testdata/oracle/long/`); slice 1 done (KV to a capacity, `splash generate --context`); next slice 2, the sparse selection ops, each against a CPU reference. Scope goes to the native 1M in slice 8, D5 on memory still open.
 
 ## Open questions
 

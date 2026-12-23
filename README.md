@@ -6,7 +6,7 @@ LLM engine. Not affiliated with Splash or incoai.
 ## Status
 
 Early: `splash generate` runs one model (M6 Cyber, a Qwen4-35B-A3B GGUF) on the
-GPU, greedy only, up to 2048 tokens with the prompt. No server, sampling or
+GPU, greedy only, up to 2051 tokens with the prompt. No server, sampling or
 speculative decoding yet.
 
 ## Target hardware
