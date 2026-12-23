@@ -1,55 +1,70 @@
 # Handoff
 
-- **Date:** 2026-12-20
-- **Plans:** `.agents/plans/2026-12-19-rust-port/plan.md` (phases P0-P8), `p3-qwen4-decode.md` (P3, approved, next: step 0), `research-p3-decode.md` (upstream Qwen4 decode path with file:line citations); `p1-gguf.md`, `p2-metal.md` done. Local only, gitignored.
+- **Date:** 2026-12-23
+- **Plan:** `.agents/plans/2026-12-19-rust-port/p3-qwen4-decode.md` (P3, local only)
 
 ## Goal
 
-Unofficial Rust port of Splash for the M1 Max 64 GB. Objective 1: M6 Cyber (Qwen4-35B-A3B GGUF) with its DFlash2 draft, bf16 KV and verify-rows all, token-identical to splash-m1 1.8.2-m1, at least 100 tok/s decode. Objective 2: Mistral NemoChonk Nano (see `.agents/TODO.md`).
+P3: the Qwen4 graph and greedy decode of M6 Cyber on the M1 Max GPU, checked against splash-m1 1.8.2-m1 through upstream's teacher-logits tool (decisions D1-D3 in the plan).
 
 ## State
 
-- P0, P1 and P2 are done.
-  - `main` is fast-forwarded to `9562361` (the P2 clean-code pass). `dev` is two docs commits ahead.
-  - Nothing has been pushed: the remote has no branches.
-- The last check was run after the last code edit, with `SPLASH_RUST_M6_GGUF=~/models/qwen4-m6/M6-cyber-Q8_0-mix.gguf`:
-  - `cargo test --workspace --release -- --include-ignored` passed, all oracles and GPU tests included;
-  - clippy `-D warnings` and `cargo fmt --check` were clean.
-- P3 is planned but not started.
-  - The plan has 8 steps: step 0 (prerequisites), then slices S1-S7: weights and op kernels, a GDN layer, an attention layer with paged KV, the MoE layer, the full stack, the decode loop with the `splash generate` CLI, and the 20 × 256 acceptance.
-  - Main research findings:
-    - Qwen4 adds 4-stream hyper-connections, the QSA indexer on the 10 attention layers, and the PLE n-gram embedding at layer 1.
-    - Splash decode is the row-generic prefill/verify graph.
-    - On Apple7/8 the kernel variants are chosen by `KernelSelection`/`KernelCalibration`, which must be ported faithfully.
-- User decisions, 2026-12-20, recorded in the plan:
-  - D1: build only the upstream `teacher-logits` tool, by a script in `scripts/oracle/`. AGENTS.md records this exception.
-  - D2: try splash-m1 on M6 without the draft. If that works, P3 demands strict 256-token identity; else strict identity moves to P5.
-  - D3: the graph is row-generic, and prompts are prefilled with splash-m1's chunking.
-- Environment notes:
-  - cargo is in `~/.cargo/bin`, not on the agent shell's PATH.
-  - LLMBar runs splash-m1 with the draft and `--max-cache-disk 0 --verify-rows all --kv-format bf16`. It idle-stops after 30 min. Restart it with one chat request to loopback port 8080, reading the API key from its `settings.json` at call time and never printing it.
-- Local Qwen (provider `llama`) is allowed for all splash-rust work. Use the guide-local-model skill.
-  - `--write` needs whole-file answers.
-  - The user's rule: Qwen fix rounds rather than hand fixes, except one-token slips.
-- Open TODO items: 1 (objective 2, waiting for quants).
+- P3 step 0 (prerequisites) is done and committed (`d25face`).
+  - `testdata/oracle/decode/streams.json` holds 20 temperature-0 streams from splash-m1, each repeated twice.
+  - `testdata/oracle/decode/teacher/` holds 20 teacher-logits windows (4,972 rows: per row the forced id, its rank and the top-32 logits) and `summary.json`.
+  - The plan's verify line passed: the counts are consistent with the streams.
+- Finding, recorded in the P3 plan under "Oracle findings" and in `plan.md` Risks: splash-m1's temperature-0 streams are not its target's argmax.
+  - 182 of 4,972 rows deviate (ranks 1-19, gaps up to 7.9 logits), all in prose.
+  - A fresh-prefill probe of the server picks the tool's argmax at 89 of them, so the large gaps come from its decode path with the draft.
+  - Teacher-logits stays the P3 oracle; Done when 4 is unchanged.
+- LLMBar's model was started on demand by the probe's requests (through the proxy on 8080); LLMBar's idle stop (30 min) brings it down. Nothing else is running.
+- Open TODO items: 2 (Remember: objective 2 quants, P10 kernels and sparsity).
+
+.:
+- Branch: dev
+- Last commits:
+  - d25face feat(oracle): decode oracles for P3 from splash-m1 and teacher-logits
+  - e1d1e48 docs(todo): remember kernels and activation sparsity for P10
+  - 414aefd docs(agents): roadmap adds Muse Glimmer 1.5, optimisation and coverage
+  - 8bc2bbd docs(agents): handoff before P3 step 0
+  - 99fa95a docs(agents): allow building the teacher-logits oracle tool
+- Uncommitted: none
+
+reference/incoai-splash-1.8.2:
+- Branch: (detached)
+- Last commits:
+  - dc47951 Add the 1.8.2 release notes and name oQh in the README
+- Uncommitted: none
+
+reference/paperniuk-splash-1.8.2-m1:
+- Branch: (detached)
+- Last commits:
+  - 9fbac1e test: skip chained-stress on Apple7/8, whose MMA expert passes never chain
+- Uncommitted: none
 
 ## Next step
 
-P3 step 0, in `p3-qwen4-decode.md`:
-1. The cold run without the draft. Ask before changing the LLMBar profile or starting splash-m1 by hand. If it works, extend `scripts/oracle/dump_tokens.py` to 20 prompts × 256 tokens.
-2. `scripts/oracle/build-teacher-logits.sh` and a dump script.
-3. Write upstream's prefill chunking for short prompts into the plan.
-4. Measure the PLE table and the `alignUp` constant.
+P3 S1 (weights and op kernels): `qwen4/dimensions.rs` and `weights.rs` per upstream's tensor plan (`R/model/GgufImage.cpp:662-900`), op tests on real M6 rows (plan step 1). Read `research-p3-decode.md` first.
 
 ## Open questions
 
-- `mingo project setup --apply` has not been run. It cannot apply items selectively: it would install osv-scanner (about 56 MB) and create `product/`. Ask the user first.
+- Before P5: what "token-identical to splash-m1" should mean, given that splash-m1's own greedy output depends on its decode path with the draft. One option is to match that path numerics included. The other is to require our speculative output to equal our target-only greedy and compare with splash-m1 up to its deviations. The question is in the P3 plan's "Oracle findings".
+- Still from the previous handoff, not acted on: `mingo project setup --apply` (checkers for javascript, shell and swift, the dependency scanner).
 
-## Files touched this session
+## Files touched
 
-- `crates/splash-metal/src/{device,lib,submit}.rs`: removed the unused `SharedDevice` alias, imported `Plain`, and derived `Default` for `CommandReport`.
-- `crates/splash-metal/tests/{gpu_round_trip,m6_q8_0_matvec}.rs`: now built only on macOS aarch64.
-- `AGENTS.md`: status line now says P2 done, P3 next; added the `teacher-logits` build exception.
-- `.agents/handoff.md`: this file.
-- Local and gitignored: `p2-metal.md` (done), `plan.md` (status), and the new `p3-qwen4-decode.md` and `research-p3-decode.md`.
-- `crates/splash-metal/Cargo.toml` and `Cargo.lock`: changed in `a71221e` (P2 step 6, `splash-gguf` dev-dependency), not this session.
+.:
+- .agents/handoff.md: this handoff.
+- .agents/mingodev.json: `appsecExternalLlm: "code"` (user's yes this session).
+- .gitignore: `__pycache__/`.
+- AGENTS.md: a "Decode oracle (P3)" command row, and the status line (P3 step 0 done, S1 next).
+- scripts/oracle/build-teacher-logits.sh: builds `build/engine-tests/teacher-logits` in the pinned paperniuk clone (about 1 min 40 s).
+- scripts/oracle/decode_prompts.json: the 20 decode prompts (12 chats, 8 texts).
+- scripts/oracle/dump_decode.py: temperature-0 streams through LLMBar into `streams.json`.
+- scripts/oracle/dump_teacher_logits.py: teacher-logits over each stream into `teacher/`, with LLMBar's model down.
+
+reference/incoai-splash-1.8.2:
+- untouched.
+
+reference/paperniuk-splash-1.8.2-m1:
+- `build/` only (gitignored there): teacher-logits, `libsplash.a` and `splash.metallib` from the build script; the clone itself is clean.
