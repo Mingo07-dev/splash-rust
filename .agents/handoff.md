@@ -9,62 +9,55 @@ P3: the Qwen4 graph and greedy decode of M6 Cyber on the M1 Max GPU, checked aga
 
 ## State
 
-- P3 step 0 (prerequisites) is done and committed (`d25face`).
-  - `testdata/oracle/decode/streams.json` holds 20 temperature-0 streams from splash-m1, each repeated twice.
-  - `testdata/oracle/decode/teacher/` holds 20 teacher-logits windows (4,972 rows: per row the forced id, its rank and the top-32 logits) and `summary.json`.
-  - The plan's verify line passed: the counts are consistent with the streams.
-- Finding, recorded in the P3 plan under "Oracle findings" and in `plan.md` Risks: splash-m1's temperature-0 streams are not its target's argmax.
-  - 182 of 4,972 rows deviate (ranks 1-19, gaps up to 7.9 logits), all in prose.
-  - A fresh-prefill probe of the server picks the tool's argmax at 89 of them, so the large gaps come from its decode path with the draft.
-  - Teacher-logits stays the P3 oracle; Done when 4 is unchanged.
-- LLMBar's model was started on demand by the probe's requests (through the proxy on 8080); LLMBar's idle stop (30 min) brings it down. Nothing else is running.
+- P3 step 0 (decode oracles in `testdata/oracle/decode/`) is done (`d25face`).
+- P3 S1 (weights and op kernels) is done (`d2088a4`), all in `crates/splash-model`.
+  - `qwen4/weights.rs`: `WeightLoader` gives the embedding, the head and each layer's weights in GPU buffers.
+  - `ops/`: embedding, hyper-connections, RoPE tables, RMS norm, decode projections (1-2 rows column tile, 3-32 register tile), float projection, argmax.
+  - `reference.rs`: the same operations in f32 on the CPU, for the tests.
+  - `cargo test --workspace --release -- --include-ignored`: 118 passed, 0 failed; clippy and fmt clean. `tests/m6_ops.rs` checks layers 1 and 3 and the head on real M6 rows; two deliberate mutations were caught.
+- Left by S1 for later slices (also in the plan):
+  - S2: F16 weights have no tile from 3 rows on (`decode_tile` gives None): `ssm_out` in 21 layers, `attn_output` in 7.
+  - S2: `splash-metal`'s `Capabilities` lacks the GPU core count that the tile choice takes (IORegistry `gpu-core-count`, `R/metal/MetalBackend.mm:48-75`); the tests pass 32.
+  - S4: experts load as one projection of the 256 experts' rows; the layout is not yet checked against `ImageBuilder::expertPlanes` (`R/model/GgufImage.cpp:1212`).
+- The suite's rustfmt hook checks with edition 2021 and reports false differences; the project is edition 2024 and `cargo fmt --check` is the authority. Not reported to Mingo-Suite yet (offered to the user).
+- No local model is running.
 - Open TODO items: 2 (Remember: objective 2 quants, P10 kernels and sparsity).
 
 .:
-- Branch: dev
-- Last commits:
+- Branch: dev, nothing pushed this session
+- Last commits (before this handoff's):
+  - d2088a4 feat(model): Qwen4 weights and op kernels, checked on M6 rows (P3 S1)
+  - fbc81d6 docs(agents): handoff after P3 step 0
   - d25face feat(oracle): decode oracles for P3 from splash-m1 and teacher-logits
-  - e1d1e48 docs(todo): remember kernels and activation sparsity for P10
-  - 414aefd docs(agents): roadmap adds Muse Glimmer 1.5, optimisation and coverage
-  - 8bc2bbd docs(agents): handoff before P3 step 0
-  - 99fa95a docs(agents): allow building the teacher-logits oracle tool
 - Uncommitted: none
 
 reference/incoai-splash-1.8.2:
-- Branch: (detached)
-- Last commits:
-  - dc47951 Add the 1.8.2 release notes and name oQh in the README
-- Uncommitted: none
+- Detached at dc47951, clean.
 
 reference/paperniuk-splash-1.8.2-m1:
-- Branch: (detached)
-- Last commits:
-  - 9fbac1e test: skip chained-stress on Apple7/8, whose MMA expert passes never chain
-- Uncommitted: none
+- Detached at 9fbac1e, clean.
 
 ## Next step
 
-P3 S1 (weights and op kernels): `qwen4/dimensions.rs` and `weights.rs` per upstream's tensor plan (`R/model/GgufImage.cpp:662-900`), op tests on real M6 rows (plan step 1). Read `research-p3-decode.md` first.
+P3 S2 (GDN layer, plan step 2): `layers/gdn.rs` and `state.rs` (two cells per lane, tape, pending path). Run `blk.0` for 16 1-row steps, then one multi-row step; compare state and output with a CPU fp32 recurrence; run twice and require bitwise-equal results. Read the GDN part of `research-p3-decode.md` first, and settle the two S2 items above on the way.
 
 ## Open questions
 
-- Before P5: what "token-identical to splash-m1" should mean, given that splash-m1's own greedy output depends on its decode path with the draft. One option is to match that path numerics included. The other is to require our speculative output to equal our target-only greedy and compare with splash-m1 up to its deviations. The question is in the P3 plan's "Oracle findings".
-- Still from the previous handoff, not acted on: `mingo project setup --apply` (checkers for javascript, shell and swift, the dependency scanner).
+- Before P5: what "token-identical to splash-m1" should mean, since splash-m1's own greedy output depends on its decode path with the draft (182 of 4,972 rows are not its target's argmax). Either match that path, numerics included, or require our speculative output to equal our target-only greedy and compare with splash-m1 up to its deviations. See "Oracle findings" in the P3 plan.
+- Still not acted on: `mingo project setup --apply` (checkers for javascript, shell and swift, the dependency scanner).
 
 ## Files touched
 
 .:
 - .agents/handoff.md: this handoff.
-- .agents/mingodev.json: `appsecExternalLlm: "code"` (user's yes this session).
-- .gitignore: `__pycache__/`.
-- AGENTS.md: a "Decode oracle (P3)" command row, and the status line (P3 step 0 done, S1 next).
-- scripts/oracle/build-teacher-logits.sh: builds `build/engine-tests/teacher-logits` in the pinned paperniuk clone (about 1 min 40 s).
-- scripts/oracle/decode_prompts.json: the 20 decode prompts (12 chats, 8 texts).
-- scripts/oracle/dump_decode.py: temperature-0 streams through LLMBar into `streams.json`.
-- scripts/oracle/dump_teacher_logits.py: teacher-logits over each stream into `teacher/`, with LLMBar's model down.
+- AGENTS.md: status line (S1 done, S2 next) and the `splash-model` entry of the codebase map.
+- Cargo.lock, crates/splash-model/Cargo.toml: dependencies on splash-gguf, splash-metal and thiserror.
+- crates/splash-model/src/: `error`, `float`, `quant`, `selection`, `reference`, `ops/`, `qwen4/`; `lib.rs` exports them.
+- crates/splash-model/tests/m6_ops.rs: the op tests.
+- The P3 plan (local only): S1 marked done, with what it leaves open.
 
 reference/incoai-splash-1.8.2:
 - untouched.
 
 reference/paperniuk-splash-1.8.2-m1:
-- `build/` only (gitignored there): teacher-logits, `libsplash.a` and `splash.metallib` from the build script; the clone itself is clean.
+- untouched.
