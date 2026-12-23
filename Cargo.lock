@@ -299,6 +299,7 @@ dependencies = [
 name = "splash-model"
 version = "0.0.1"
 dependencies = [
+ "serde_json",
  "splash-gguf",
  "splash-metal",
  "thiserror",

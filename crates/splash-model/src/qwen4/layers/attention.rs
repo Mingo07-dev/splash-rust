@@ -5,18 +5,17 @@
 //! runtime/ops/PagedAttention.cpp and the attention part of its Qwen4 graph
 //! (Apache-2.0; see NOTICE).
 
-use splash_gguf::TensorType;
-use splash_metal::{Buffer, CommandGraph, Device, Storage};
+use splash_metal::{Buffer, CommandGraph, Device};
 
+use super::{Rows, linear_scratch, over_scratch};
+use crate::Result;
 use crate::ops::{
-    ATTENTION_PACKED, AttentionScratch, Input, LinearOps, LinearScratch, ScratchSize, Target,
-    attention_decode, float_projection, indexer_pool,
+    ATTENTION_PACKED, AttentionScratch, Input, LinearOps, LinearScratch, Target, attention_decode,
+    float_projection, indexer_pool,
 };
 use crate::qwen4::Dimensions;
 use crate::qwen4::kv::KvStep;
 use crate::qwen4::weights::{AttentionWeights, Planes};
-use crate::selection::LANE_ROWS;
-use crate::{ModelError, Result};
 
 /// What the attention layers of one command graph share.
 #[derive(Clone, Debug)]
@@ -42,31 +41,28 @@ pub struct AttentionLayer<'a> {
 
 impl AttentionLayer<'_> {
     /// Scratch for steps of up to `lanes` lanes, and `rows` rows in all, of
-    /// any layer shaped like this one.
+    /// any of `layers`.
     pub fn scratch(
-        &self,
+        layers: &[Self],
         device: &Device,
         lanes: usize,
         rows: u32,
     ) -> Result<AttentionLayerScratch> {
-        let mut linear = ScratchSize::default();
-        for rows in 1..=rows {
-            for (segments, columns) in [
-                (&self.packed()[..], ATTENTION_PACKED),
-                (&[&self.weights.output], self.weights.output.rows),
-            ] {
-                linear = linear.max(self.linear.scratch_size(segments, columns, rows)?);
-            }
-        }
-        let held = rows.next_multiple_of(LANE_ROWS) as usize;
-        // Shared, so that tests can read them.
-        let bf16 = |columns: u32| device.buffer(held * columns as usize * 2, Storage::Shared);
+        let projections = layers.iter().flat_map(|l| {
+            let output = &l.weights.output;
+            [
+                (l.linear, l.packed().to_vec(), ATTENTION_PACKED),
+                (l.linear, vec![output], output.rows),
+            ]
+        });
+        let output = &layers[0].weights.output;
+        let held = Rows { device, rows };
         Ok(AttentionLayerScratch {
             rows,
-            packed: bf16(ATTENTION_PACKED)?,
-            hidden: bf16(self.weights.output.columns)?,
+            packed: held.bf16(ATTENTION_PACKED)?,
+            hidden: held.bf16(output.columns)?,
             attention: AttentionScratch::new(device, lanes)?,
-            linear: LinearScratch::new(device, linear)?,
+            linear: linear_scratch(device, projections, rows)?,
         })
     }
 
@@ -82,19 +78,10 @@ impl AttentionLayer<'_> {
         scratch: &AttentionLayerScratch,
     ) -> Result<()> {
         let rows = step.block.rows();
-        if rows > scratch.rows {
-            return Err(ModelError::Unsupported(
-                "an attention step over its scratch".into(),
-            ));
-        }
-        let bf16 = |buffer, columns| Target {
-            buffer,
-            dtype: TensorType::BF16,
-            columns,
-        };
+        over_scratch("an attention step", rows, scratch.rows)?;
         let raw_keys = step.layer_keys(&step.raw_keys, self.index)?;
         let key = &self.weights.indexer_key;
-        float_projection(graph, key, input, bf16(&raw_keys, key.rows), rows)?;
+        float_projection(graph, key, input, Target::bf16(&raw_keys, key.rows), rows)?;
         indexer_pool(graph, self.weights, self.index, step)?;
 
         let AttentionLayerScratch {
@@ -108,7 +95,7 @@ impl AttentionLayer<'_> {
             graph,
             &self.packed(),
             Input::Rows(input),
-            bf16(packed, ATTENTION_PACKED),
+            Target::bf16(packed, ATTENTION_PACKED),
             rows,
             linear,
         )?;
@@ -134,7 +121,7 @@ impl AttentionLayer<'_> {
             graph,
             &last,
             hidden,
-            bf16(output, self.weights.output.rows),
+            Target::bf16(output, self.weights.output.rows),
             rows,
             linear,
         )

@@ -13,12 +13,11 @@ use splash_model::ops::MoeScratch;
 use splash_model::qwen4::dimensions::QWEN4_35B;
 use splash_model::qwen4::layers::MoeLayer;
 use splash_model::qwen4::weights::MoeWeights;
-use splash_model::reference::{Expert, moe_routes, project};
+use splash_model::reference::{moe_routes, project};
 
 const EXPERTS: usize = 256;
 const TOP: usize = 8;
 const ROUTES: usize = TOP + 1;
-const WIDTH: usize = 512;
 /// Error of a route's weight, relative to it: that of its score, in a softmax.
 const WEIGHT_ERROR: f32 = 1e-3;
 /// Error of an expert's output, relative to its norm: fp32 sums a hair apart
@@ -48,33 +47,6 @@ impl Source {
         }
         weights
     }
-
-    /// The expert `id`, the shared one after the routed ones, with its weights
-    /// in half as the kernels multiply them: exact ones are up to 7e-3 off.
-    fn expert(self, m6: &M6, id: usize) -> Expert {
-        let (suffix, index) = if id == EXPERTS {
-            ("shexp", 0)
-        } else {
-            ("exps", id)
-        };
-        let part = |layer: u32, name: &str, columns, rows: usize| {
-            let name = format!("blk.{layer}.ffn_{name}_{suffix}.weight");
-            let stored = m6.stored(&name, columns, index * rows..(index + 1) * rows);
-            stored.into_iter().map(half_round).collect()
-        };
-        Expert {
-            gate: part(self.layer, "gate", HIDDEN, WIDTH),
-            up: part(self.up, "up", HIDDEN, WIDTH),
-            down: part(self.layer, "down", WIDTH, HIDDEN),
-        }
-    }
-}
-
-/// The nearest half, the even one on a tie.
-fn half_round(value: f32) -> f32 {
-    let exponent = value.abs().log2().floor().max(-14.0);
-    let step = (exponent - 10.0).exp2();
-    (value / step).round_ties_even() * step
 }
 
 /// What a step left, by row and route.
@@ -171,7 +143,7 @@ fn check_experts(m6: &M6, label: &str, source: Source, input: &[f32], outcome: &
         if routes.is_empty() {
             continue;
         }
-        let expert = source.expert(m6, id);
+        let expert = reference_expert(m6, source.layer, source.up, id);
         for route in routes {
             let want = expert.output(&input[route / ROUTES * HIDDEN..][..HIDDEN]);
             let place = outcome.route_rows[route] as usize;

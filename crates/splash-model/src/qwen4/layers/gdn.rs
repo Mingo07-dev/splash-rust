@@ -4,14 +4,13 @@
 //! runtime/ops/GDN.cpp and the GDN part of its Qwen4 graph (Apache-2.0; see
 //! NOTICE).
 
-use splash_gguf::TensorType;
-use splash_metal::{Buffer, CommandGraph, Device, Storage};
+use splash_metal::{Buffer, CommandGraph, Device};
 
-use crate::ops::{Input, LinearOps, LinearScratch, PACKED_STRIDE, ScratchSize, Target, gdn_decode};
+use super::{Rows, linear_scratch, over_scratch};
+use crate::Result;
+use crate::ops::{Input, LinearOps, LinearScratch, PACKED_STRIDE, Target, gdn_decode};
 use crate::qwen4::state::GdnStep;
 use crate::qwen4::weights::{GdnWeights, Planes};
-use crate::selection::LANE_ROWS;
-use crate::{ModelError, Result};
 
 /// What the GDN layers of one command graph share.
 #[derive(Clone, Debug)]
@@ -34,26 +33,22 @@ pub struct GdnLayer<'a> {
 }
 
 impl GdnLayer<'_> {
-    /// Scratch for steps of up to `rows` rows of any layer shaped like this
-    /// one.
-    pub fn scratch(&self, device: &Device, rows: u32) -> Result<GdnScratch> {
-        let mut linear = ScratchSize::default();
-        for rows in 1..=rows {
-            for (segments, columns) in [
-                (&self.packed()[..], PACKED_STRIDE),
-                (&[&self.weights.output], self.weights.output.rows),
-            ] {
-                linear = linear.max(self.linear.scratch_size(segments, columns, rows)?);
-            }
-        }
-        let held = rows.next_multiple_of(LANE_ROWS) as usize;
-        // Shared, so that tests can read them.
-        let bf16 = |columns: u32| device.buffer(held * columns as usize * 2, Storage::Shared);
+    /// Scratch for steps of up to `rows` rows of any of `layers`.
+    pub fn scratch(layers: &[Self], device: &Device, rows: u32) -> Result<GdnScratch> {
+        let projections = layers.iter().flat_map(|l| {
+            let output = &l.weights.output;
+            [
+                (l.linear, l.packed().to_vec(), PACKED_STRIDE),
+                (l.linear, vec![output], output.rows),
+            ]
+        });
+        let output = &layers[0].weights.output;
+        let held = Rows { device, rows };
         Ok(GdnScratch {
             rows,
-            packed: bf16(PACKED_STRIDE)?,
-            hidden: bf16(self.weights.output.columns)?,
-            linear: LinearScratch::new(device, linear)?,
+            packed: held.bf16(PACKED_STRIDE)?,
+            hidden: held.bf16(output.columns)?,
+            linear: linear_scratch(device, projections, rows)?,
         })
     }
 
@@ -68,16 +63,7 @@ impl GdnLayer<'_> {
         scratch: &GdnScratch,
     ) -> Result<()> {
         let rows = step.block.rows();
-        if rows > scratch.rows {
-            return Err(ModelError::Unsupported(
-                "a GDN step over its scratch".into(),
-            ));
-        }
-        let bf16 = |buffer, columns| Target {
-            buffer,
-            dtype: TensorType::BF16,
-            columns,
-        };
+        over_scratch("a GDN step", rows, scratch.rows)?;
         let GdnScratch {
             packed,
             hidden,
@@ -89,7 +75,7 @@ impl GdnLayer<'_> {
             graph,
             &self.packed(),
             input,
-            bf16(packed, PACKED_STRIDE),
+            Target::bf16(packed, PACKED_STRIDE),
             rows,
             linear,
         )?;
@@ -107,7 +93,7 @@ impl GdnLayer<'_> {
             graph,
             &last,
             hidden,
-            bf16(output, self.weights.output.rows),
+            Target::bf16(output, self.weights.output.rows),
             rows,
             linear,
         )

@@ -14,7 +14,7 @@ use splash_model::qwen4::dimensions::QWEN4_35B;
 use splash_model::qwen4::kv::{KvStates, KvStep, PAGE_TOKENS};
 use splash_model::qwen4::layers::AttentionLayer;
 use splash_model::qwen4::weights::{AttentionWeights, MixerWeights};
-use splash_model::reference::{Attention, AttentionHistory};
+use splash_model::reference::AttentionHistory;
 
 const PACKED: usize = ATTENTION_PACKED as usize;
 const WIDTH: usize = 4096;
@@ -56,16 +56,6 @@ fn attention_weights(m6: &M6, layer: u32) -> AttentionWeights {
     }
 }
 
-fn reference_layer(m6: &M6, layer: u32) -> Attention<'static> {
-    let norm = |name: &str, columns| m6.stored(&format!("blk.{layer}.{name}"), columns, 0..1);
-    Attention {
-        dims: &QWEN4_35B,
-        query_norm: norm("attn_q_norm.weight", HEAD),
-        key_norm: norm("attn_k_norm.weight", HEAD),
-        indexer_key_norm: norm("indexer.k_norm.weight", INDEX_KEY),
-    }
-}
-
 /// The first `tokens` tokens of the lane in its pages.
 fn stored_history(step: &KvStep, index: u32, lane: usize, tokens: u32) -> AttentionHistory {
     let layout = &step.layout;
@@ -102,7 +92,7 @@ fn run(m6: &M6, weights: &AttentionWeights, layer: u32, steps: &[Vec<LaneStep>])
     let inputs = sample(total as usize, HIDDEN, 1.0);
     let lanes: Vec<usize> = (0..steps[0].len()).collect();
     let most = steps.iter().map(|lanes| count(lanes)).max().unwrap();
-    let scratch = layer.scratch(&m6.device, lanes.len(), most).unwrap();
+    let scratch = AttentionLayer::scratch(&[layer], &m6.device, lanes.len(), most).unwrap();
     let mut states = KvStates::new(&m6.device, &QWEN4_35B, lanes.len(), TOKENS).unwrap();
 
     let mut first = 0;
@@ -180,7 +170,7 @@ fn check(m6: &M6, layer: u32, tables: bool, steps: &[Vec<LaneStep>]) {
     let again = run(m6, &weights, layer, steps);
     assert!(outcomes == again, "layer {layer}: a second run differs");
 
-    let reference = reference_layer(m6, layer);
+    let reference = reference_attention(m6, layer);
     let checked: Vec<usize> = (0..HIDDEN).step_by(7).collect();
     let name = format!("blk.{layer}.attn_output.weight");
     let dense = m6.stored(&name, WIDTH, checked.iter().copied());

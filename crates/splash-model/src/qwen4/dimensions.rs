@@ -214,6 +214,12 @@ impl Dimensions {
         (self.ple_ngram - 1) * self.ple_heads_per_ngram * self.ple_head
     }
 
+    /// Rows before a step's that the n-gram embedding's convolution reads: its
+    /// taps lie an n-gram apart.
+    pub fn ple_history_rows(&self) -> u32 {
+        (self.conv_taps - 1) * self.ple_ngram
+    }
+
     /// The inverse frequency of each rotated pair.
     pub fn inverse_frequencies(&self) -> Vec<f32> {
         (0..self.rotary_pairs)
@@ -225,7 +231,11 @@ impl Dimensions {
     }
 }
 
-fn mismatch(key: &str, expected: impl ToString, found: impl std::fmt::Debug) -> ModelError {
+pub(super) fn mismatch(
+    key: &str,
+    expected: impl ToString,
+    found: impl std::fmt::Debug,
+) -> ModelError {
     ModelError::Metadata {
         key: key.into(),
         expected: expected.to_string(),

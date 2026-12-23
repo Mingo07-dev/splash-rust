@@ -9,7 +9,7 @@ use splash_model::float::{bf16_bits, bf16_round, bf16_to_f32};
 use splash_model::ops::{Input, LinearOps, LinearScratch, Target};
 use splash_model::qwen4::dimensions::QWEN4_35B;
 use splash_model::qwen4::weights::{Planes, WeightLoader};
-use splash_model::reference;
+use splash_model::reference::{self, Attention, Expert, Gdn};
 
 pub const HIDDEN: usize = 2048;
 /// Rounding of a long fp32 sum, relative to the magnitude of its terms.
@@ -211,4 +211,59 @@ pub fn regrouped(row: usize, from: usize, head_rows: usize) -> usize {
     }
     let (head, within) = ((row - from) / head_rows, (row - from) % head_rows);
     from + (head % 2 * 16 + head / 2) * head_rows + within
+}
+
+/// The recurrence of a GDN layer by its stored tensors.
+pub fn reference_gdn(m6: &M6, layer: u32) -> Gdn<'static> {
+    let stored = |name: &str, columns, rows: usize, from, head_rows| {
+        let rows = (0..rows).map(|r| regrouped(r, from, head_rows));
+        m6.stored(&format!("blk.{layer}.{name}"), columns, rows)
+    };
+    Gdn {
+        dims: &QWEN4_35B,
+        convolution: stored("ssm_conv1d.weight", 4, 8192, 4096, 128),
+        a: stored("ssm_a", 1, 32, 0, 1),
+        dt_bias: stored("ssm_dt.bias", 1, 32, 0, 1),
+        norm: m6.stored(&format!("blk.{layer}.ssm_norm.weight"), 128, 0..1),
+    }
+}
+
+/// An attention layer by its stored tensors.
+pub fn reference_attention(m6: &M6, layer: u32) -> Attention<'static> {
+    let norm = |name: &str, columns| m6.stored(&format!("blk.{layer}.{name}"), columns, 0..1);
+    Attention {
+        dims: &QWEN4_35B,
+        query_norm: norm("attn_q_norm.weight", 256),
+        key_norm: norm("attn_k_norm.weight", 256),
+        indexer_key_norm: norm("indexer.k_norm.weight", 128),
+    }
+}
+
+/// The expert `id` of a layer, the shared one after the routed ones, with its
+/// weights in half as the kernels multiply them: exact ones are up to 7e-3
+/// off. Its up projection is of the layer `up`.
+pub fn reference_expert(m6: &M6, layer: u32, up: u32, id: usize) -> Expert {
+    let (suffix, index) = if id == QWEN4_35B.experts as usize {
+        ("shexp", 0)
+    } else {
+        ("exps", id)
+    };
+    let width = QWEN4_35B.expert_width as usize;
+    let part = |layer: u32, name: &str, columns, rows: usize| {
+        let name = format!("blk.{layer}.ffn_{name}_{suffix}.weight");
+        let stored = m6.stored(&name, columns, index * rows..(index + 1) * rows);
+        stored.into_iter().map(half_round).collect()
+    };
+    Expert {
+        gate: part(layer, "gate", HIDDEN, width),
+        up: part(up, "up", HIDDEN, width),
+        down: part(layer, "down", width, HIDDEN),
+    }
+}
+
+/// The nearest half, the even one on a tie.
+fn half_round(value: f32) -> f32 {
+    let exponent = value.abs().log2().floor().max(-14.0);
+    let step = (exponent - 10.0).exp2();
+    (value / step).round_ties_even() * step
 }

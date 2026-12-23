@@ -14,7 +14,7 @@ use splash_model::qwen4::dimensions::QWEN4_35B;
 use splash_model::qwen4::layers::GdnLayer;
 use splash_model::qwen4::state::{GdnLayout, GdnStates};
 use splash_model::qwen4::weights::{GdnWeights, MixerWeights};
-use splash_model::reference::{Gdn, GdnState};
+use splash_model::reference::GdnState;
 
 const QKV: usize = 8192;
 const VALUES: usize = 4096;
@@ -47,20 +47,6 @@ fn gdn_weights(m6: &M6, layer: u32) -> GdnWeights {
     }
 }
 
-fn reference_layer(m6: &M6, layer: u32) -> Gdn<'static> {
-    let stored = |name: &str, columns, rows: usize, from, head_rows| {
-        let rows = (0..rows).map(|r| regrouped(r, from, head_rows));
-        m6.stored(&format!("blk.{layer}.{name}"), columns, rows)
-    };
-    Gdn {
-        dims: &QWEN4_35B,
-        convolution: stored("ssm_conv1d.weight", 4, QKV, 4096, HEAD),
-        a: stored("ssm_a", 1, 32, 0, 1),
-        dt_bias: stored("ssm_dt.bias", 1, 32, 0, 1),
-        norm: m6.stored(&format!("blk.{layer}.ssm_norm.weight"), HEAD, 0..1),
-    }
-}
-
 fn cell_state(cell: &Buffer, layout: &GdnLayout, index: usize) -> GdnState {
     let part = |offset, bytes| cell.view(offset, bytes).unwrap();
     let recurrent = layout.convolution_state() + index * layout.recurrent_layer;
@@ -84,7 +70,7 @@ fn run(m6: &M6, weights: &GdnWeights, layer: u32, steps: &[Vec<LaneStep>]) -> Ve
     let most = steps.iter().map(|lanes| count(lanes)).max().unwrap();
     let total: u32 = steps.iter().map(|lanes| count(lanes)).sum();
     let inputs = sample(total as usize, HIDDEN, 1.0);
-    let scratch = layer.scratch(&m6.device, most).unwrap();
+    let scratch = GdnLayer::scratch(&[layer], &m6.device, most).unwrap();
     let lanes: Vec<usize> = (0..steps[0].len()).collect();
     let mut states = GdnStates::new(&m6.device, &QWEN4_35B, lanes.len()).unwrap();
 
@@ -140,7 +126,7 @@ fn check(m6: &M6, layer: u32, tables: bool, steps: &[Vec<LaneStep>]) {
         packed_rows.iter().map(|p| p.rows).sum::<u32>(),
         PACKED as u32
     );
-    let reference = reference_layer(m6, layer);
+    let reference = reference_gdn(m6, layer);
     let checked: Vec<usize> = (0..HIDDEN).step_by(7).collect();
     let name = format!("blk.{layer}.ssm_out.weight");
     let dense = m6.stored(&name, VALUES, checked.iter().copied());

@@ -88,6 +88,24 @@ impl Target<'_> {
     }
 }
 
+impl<'a> Target<'a> {
+    pub fn bf16(buffer: &'a Buffer, columns: u32) -> Self {
+        Self {
+            buffer,
+            dtype: TensorType::BF16,
+            columns,
+        }
+    }
+
+    pub fn f32(buffer: &'a Buffer, columns: u32) -> Self {
+        Self {
+            buffer,
+            dtype: TensorType::F32,
+            columns,
+        }
+    }
+}
+
 /// Bytes of scratch a projection needs.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ScratchSize {
