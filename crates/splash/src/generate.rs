@@ -1,6 +1,8 @@
 //! `splash generate`: greedy text after a prompt.
 
+use std::borrow::Cow;
 use std::error::Error;
+use std::fs;
 use std::io::{self, Write};
 use std::str::FromStr;
 use std::time::Instant;
@@ -14,26 +16,47 @@ use splash_model::qwen4::graph::Model;
 use splash_model::qwen4::kv::KvLayout;
 use splash_tokenizer::Tokenizer;
 
+/// Where the text to go on from is.
+#[derive(Debug, PartialEq, Eq)]
+enum Prompt {
+    Text(String),
+    /// The path of a file of it.
+    File(String),
+}
+
+impl Prompt {
+    fn read(&self) -> Result<Cow<'_, str>, String> {
+        match self {
+            Self::Text(text) => Ok(Cow::Borrowed(text)),
+            Self::File(path) => match fs::read_to_string(path) {
+                Ok(text) => Ok(Cow::Owned(text)),
+                Err(error) => Err(format!("--prompt-file {path}: {error}")),
+            },
+        }
+    }
+}
+
 /// What `splash generate` is asked for.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Options {
     model: String,
-    prompt: String,
+    prompt: Prompt,
     max_tokens: usize,
     /// Tokens to make room for; what the request needs if not given.
     context: Option<u32>,
 }
 
 impl Options {
-    /// Reads `--model`, `--prompt`, `--max-tokens` and `--context`, each with
-    /// its value.
+    /// Reads `--model`, `--prompt` or `--prompt-file`, `--max-tokens` and
+    /// `--context`, each with its value. The last prompt given counts.
     pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Self, String> {
         let (mut model, mut prompt, mut max_tokens, mut context) = (None, None, 256, None);
         while let Some(flag) = args.next() {
             let mut value = || args.next().ok_or(format!("{flag} needs a value"));
             match flag.as_str() {
                 "--model" => model = Some(value()?),
-                "--prompt" => prompt = Some(value()?),
+                "--prompt" => prompt = Some(Prompt::Text(value()?)),
+                "--prompt-file" => prompt = Some(Prompt::File(value()?)),
                 "--max-tokens" => max_tokens = count(&flag, &value()?)?,
                 "--context" => context = Some(count(&flag, &value()?)?),
                 _ => return Err(format!("unknown option {flag}")),
@@ -41,7 +64,7 @@ impl Options {
         }
         Ok(Self {
             model: model.ok_or("--model is missing")?,
-            prompt: prompt.ok_or("--prompt is missing")?,
+            prompt: prompt.ok_or("--prompt or --prompt-file is missing")?,
             max_tokens,
             context,
         })
@@ -95,7 +118,7 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     let file = GgufFile::open(&options.model)?;
     let metadata = &file.header().metadata;
     let tokenizer = Tokenizer::from_metadata(metadata)?;
-    let prompt = tokenizer.encode(&options.prompt, true);
+    let prompt = tokenizer.encode(&options.prompt.read()?, true);
     if prompt.is_empty() {
         return Err("the prompt is empty".into());
     }
@@ -154,12 +177,28 @@ mod tests {
     fn options_come_in_any_order() {
         let want = Options {
             model: "m.gguf".into(),
-            prompt: "Hi".into(),
+            prompt: Prompt::Text("Hi".into()),
             max_tokens: 5,
             context: None,
         };
         let args = ["--max-tokens", "5", "--prompt", "Hi", "--model", "m.gguf"];
         assert_eq!(parse(&args), Ok(want));
+    }
+
+    #[test]
+    fn a_prompt_comes_from_a_file() {
+        let prompt = |path| {
+            parse(&["--model", "m", "--prompt-file", path])
+                .unwrap()
+                .prompt
+        };
+        let own = concat!(env!("CARGO_MANIFEST_DIR"), "/src/generate.rs");
+        assert_eq!(prompt(own).read().unwrap(), include_str!("generate.rs"));
+        let error = prompt("/no/such/file").read().unwrap_err();
+        assert!(
+            error.starts_with("--prompt-file /no/such/file: "),
+            "{error}"
+        );
     }
 
     #[test]
@@ -182,7 +221,10 @@ mod tests {
     fn options_are_checked() {
         let error = |args: &[&str]| parse(args).unwrap_err();
         assert_eq!(error(&["--prompt", "Hi"]), "--model is missing");
-        assert_eq!(error(&["--model", "m"]), "--prompt is missing");
+        assert_eq!(
+            error(&["--model", "m"]),
+            "--prompt or --prompt-file is missing"
+        );
         assert_eq!(error(&["--model"]), "--model needs a value");
         assert_eq!(error(&["--top-k", "1"]), "unknown option --top-k");
         let count = error(&["--max-tokens", "-1"]);

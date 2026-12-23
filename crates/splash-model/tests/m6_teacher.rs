@@ -167,22 +167,30 @@ fn check_logits(name: &str, text: &Teacher, rows: &[Vec<f32>], bound: f64) -> us
 fn check_long_texts(m6: &M6, model: &Model) {
     let device = &m6.device;
     let vocabulary = model.dims.vocabulary as usize;
-    for name in ["end_4096", "end_8192"] {
+    for name in ["end_4096", "end_8192", "end_32768", "end_131072"] {
         let text = Teacher::read("long", name);
         let ids = &text.ids[..text.prompt - 1 + text.top.len()];
         let (prompt, forced) = ids.split_at(text.prompt);
         let tokens = ids.len() as u32;
         let scratch = model.scratch(device, 1, MAX_PROMPT_ROWS, tokens).unwrap();
         let mut states = States::new(device, &model.dims, 1, tokens).unwrap();
+        let (mut time, mut longest) = (Duration::ZERO, Duration::ZERO);
         for chunk in prompt.chunks(MAX_PROMPT_ROWS as usize) {
             let step = model.prompt(device, &mut states, 0, chunk).unwrap();
             let mut graph = CommandGraph::new();
             model.decode(&mut graph, &step, &scratch).unwrap();
             let report = device.run(&graph).unwrap();
-            println!("{name}: {} rows, {report:?}", chunk.len());
-            assert!(report.longest_buffer < LONGEST_BUFFER, "{name}: {report:?}");
+            time += report.wall_time;
+            longest = longest.max(report.longest_buffer);
             states.keep_prompt(&step);
         }
+        println!(
+            "{name}: {} prompt rows in {time:.1?}, {:.0} a second, a command buffer at most {longest:.1?}, {:.1} GB allocated",
+            prompt.len(),
+            prompt.len() as f64 / time.as_secs_f64(),
+            device.allocated_size() as f64 / 1e9,
+        );
+        assert!(longest < LONGEST_BUFFER, "{name}: {longest:?}");
         let read = |rows: usize| -> Vec<Vec<f32>> {
             let bytes = rows * vocabulary * size_of::<f32>();
             let logits: Vec<f32> = scratch.logits.view(0, bytes).unwrap().read().unwrap();

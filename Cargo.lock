@@ -283,6 +283,7 @@ dependencies = [
  "splash-gguf",
  "splash-metal",
  "splash-model",
+ "splash-tokenizer",
 ]
 
 [[package]]

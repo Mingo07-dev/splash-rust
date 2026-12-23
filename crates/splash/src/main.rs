@@ -22,6 +22,7 @@ fn usage() -> &'static str {
      Options of generate:\n  \
      --model <path>    GGUF file of the model\n  \
      --prompt <text>   Text to continue, as it is (no chat template)\n  \
+     --prompt-file <path>  File of the text instead\n  \
      --max-tokens <n>  Most tokens to write (default 256)\n  \
      --context <n>     Tokens to make room for (default: what the request needs)"
 }
