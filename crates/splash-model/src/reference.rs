@@ -5,11 +5,13 @@ mod attention;
 mod gdn;
 mod moe;
 mod ple;
+mod selection;
 
 pub use attention::{Attention, AttentionHistory};
 pub use gdn::{Gdn, GdnState};
 pub use moe::{Expert, moe_routes};
 pub use ple::Ple;
+pub use selection::{block_list, block_scores, select_blocks};
 
 use crate::float::bf16_round;
 

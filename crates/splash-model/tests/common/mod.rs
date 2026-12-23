@@ -235,6 +235,7 @@ pub fn reference_attention(m6: &M6, layer: u32) -> Attention<'static> {
         dims: &QWEN4_35B,
         query_norm: norm("attn_q_norm.weight", 256),
         key_norm: norm("attn_k_norm.weight", 256),
+        indexer_query_norm: norm("indexer.q_norm.weight", 128),
         indexer_key_norm: norm("indexer.k_norm.weight", 128),
     }
 }

@@ -8,6 +8,7 @@ pub struct Attention<'a> {
     pub dims: &'a Dimensions,
     pub query_norm: Vec<f32>,
     pub key_norm: Vec<f32>,
+    pub indexer_query_norm: Vec<f32>,
     pub indexer_key_norm: Vec<f32>,
 }
 
@@ -62,6 +63,15 @@ impl Attention<'_> {
         };
         let mean: Vec<f32> = (0..columns).map(mean).collect();
         self.rotate(rms_norm(&mean, &self.indexer_key_norm), position)
+    }
+
+    /// The indexer's queries of the token at `position`, each head of `raw`
+    /// normalized and rotated.
+    pub fn block_queries(&self, raw: &[f32], position: u32) -> Vec<f32> {
+        let heads = raw.chunks_exact(self.dims.indexer_head as usize);
+        heads
+            .flat_map(|q| self.rotate(rms_norm(q, &self.indexer_query_norm), position))
+            .collect()
     }
 
     fn rotated(&self, row: &[f32], norm: &[f32], position: u32) -> Vec<f32> {
@@ -119,6 +129,7 @@ mod tests {
             dims: &QWEN4_35B,
             query_norm: vec![1.0; HEAD],
             key_norm: vec![1.0; HEAD],
+            indexer_query_norm: vec![1.0; 128],
             indexer_key_norm: vec![1.0; 128],
         }
     }

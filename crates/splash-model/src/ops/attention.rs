@@ -8,7 +8,10 @@
 use splash_gguf::TensorType;
 use splash_metal::{Buffer, CommandGraph, Device, PipelineKey, Size3, Storage};
 
-use super::{GROUP_THREADS, LinearScratch, MAX_BLOCK_ROWS, MAX_LANES, dispatch, lane_bindings};
+use super::{
+    GROUP_THREADS, LinearScratch, MAX_BLOCK_ROWS, MAX_LANES, SelectionScratch, dispatch,
+    lane_bindings,
+};
 use crate::qwen4::kv::{KvStep, PAGE_TOKENS};
 use crate::qwen4::weights::AttentionWeights;
 use crate::{ModelError, Result};
@@ -187,6 +190,110 @@ impl AttentionScratch {
             staged,
         })
     }
+}
+
+/// `SplashAttentionBlockListSequence`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+struct ListSequence {
+    sequence: u32,
+    row_bound: u32,
+    first_position: u32,
+    list: u32,
+}
+
+/// `SplashAttentionBlockListParams`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct ListParams {
+    tile_rows: u32,
+    mask_words: u32,
+    stride: u32,
+    sequences: u32,
+    rows: u32,
+    sequence: [ListSequence; MAX_LANES],
+}
+
+const _: () = assert!(size_of::<ListParams>() == 20 + 16 * MAX_LANES);
+
+/// The blocks each tile attends, the lanes' tiles one after another.
+#[derive(Clone, Debug)]
+pub struct BlockLists {
+    /// `[tile][stride]`: a block above eight bits, the tile's rows that
+    /// attend it, in the blocks' order.
+    pub entries: Buffer,
+    /// Entries of each tile.
+    pub counts: Buffer,
+    tiles: u32,
+    stride: u32,
+}
+
+impl BlockLists {
+    /// For `tiles` tiles of rows that attend `top_blocks` blocks and their
+    /// open one.
+    pub fn new(device: &Device, top_blocks: u32, tiles: u32) -> Result<Self> {
+        let stride = TILE_ROWS * (top_blocks + 1);
+        let shared = |words: usize| device.buffer(words * size_of::<u32>(), Storage::Shared);
+        Ok(Self {
+            entries: shared(tiles as usize * stride as usize)?,
+            counts: shared(tiles as usize)?,
+            tiles,
+            stride,
+        })
+    }
+
+    /// Entries from one tile's to the next's.
+    pub fn stride(&self) -> u32 {
+        self.stride
+    }
+}
+
+/// Lists the blocks each tile of the step's rows attends by their masks.
+pub fn attention_block_lists(
+    graph: &mut CommandGraph,
+    step: &KvStep,
+    selection: &SelectionScratch,
+    lists: &BlockLists,
+) -> Result<()> {
+    selection.holds(step)?;
+    let mut sequence = [ListSequence::default(); MAX_LANES];
+    let mut tiles = 0;
+    let lanes = step.lanes.iter().zip(step.block.lanes());
+    for (index, (entry, (lane, of_lane))) in sequence.iter_mut().zip(lanes).enumerate() {
+        *entry = ListSequence {
+            sequence: index as u32,
+            row_bound: of_lane.rows,
+            first_position: lane.committed,
+            list: tiles,
+        };
+        tiles += of_lane.rows.div_ceil(TILE_ROWS);
+    }
+    if tiles > lists.tiles {
+        return Err(ModelError::Unsupported(format!(
+            "block lists of {tiles} tiles"
+        )));
+    }
+    let sequences = step.lanes.len() as u32;
+    graph.push(dispatch(
+        PipelineKey::new("attention_block_lists"),
+        vec![
+            selection.masks.clone(),
+            lists.entries.clone(),
+            lists.counts.clone(),
+            step.block.lane_rows.clone(),
+        ],
+        &ListParams {
+            tile_rows: TILE_ROWS,
+            mask_words: selection.mask_words(),
+            stride: lists.stride,
+            sequences,
+            rows: step.block.rows(),
+            sequence,
+        },
+        Size3::new(step.block.most_rows().div_ceil(TILE_ROWS), sequences, 1),
+        GROUP_THREADS,
+    ));
+    Ok(())
 }
 
 fn page_tables(step: &KvStep) -> [Buffer; MAX_LANES] {

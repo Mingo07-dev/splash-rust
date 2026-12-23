@@ -2,19 +2,40 @@
 //! attention selects blocks by.
 //!
 //! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
-//! runtime/ops/BlockIndexer.cpp (`addTreePool`, `addCommit`, `addPool` and
-//! `addPending`; Apache-2.0; see NOTICE). Changes: no selection, as no
-//! history is long enough for one yet.
+//! runtime/ops/BlockIndexer.cpp (`addProject`, `addTreePool`, `addCommit`,
+//! `addPool`, `addPending` and `addSelect`; Apache-2.0; see NOTICE). Changes:
+//! only a prompt's rows select.
 
-use splash_metal::{Buffer, CommandGraph, PipelineKey, Size3};
+use splash_metal::{Buffer, CommandGraph, Device, PipelineKey, Size3, Storage};
 
-use super::{MAX_LANES, dispatch, lane_bindings};
+use super::{GROUP_THREADS, MAX_LANES, dispatch, lane_bindings};
 use crate::qwen4::kv::KvStep;
-use crate::qwen4::weights::AttentionWeights;
+use crate::qwen4::weights::{AttentionWeights, Floats};
 use crate::{ModelError, Result};
 
 /// Dimensions of a key, a thread each.
 const KEY_THREADS: u32 = 128;
+const DIMENSION: u32 = 128;
+/// Query heads of a row, which has one key head.
+const HEADS: u32 = 4;
+const BLOCK_TOKENS: u32 = 4;
+/// Rows and blocks of a tile of scores.
+const SCORE_ROWS: u32 = 8;
+const SCORE_BLOCKS: u32 = 32;
+const SELECT_THREADS: u32 = 1024;
+/// Rows of a tile of the attention, and how many blocks past a row's open one
+/// the tile's list reads its mask.
+const TILE_ROWS: u32 = 8;
+const TILE_SLACK: u32 = (TILE_ROWS - 1).div_ceil(BLOCK_TOKENS);
+const WORD_BITS: u32 = u32::BITS;
+
+/// `BlockIndexerProjectParams`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ProjectParams {
+    sequences: u32,
+    rows: u32,
+}
 
 /// `BlockIndexerTreeParams`.
 #[repr(C)]
@@ -72,6 +93,165 @@ const _: () = assert!(size_of::<SequenceParams>() == 36);
 struct PendingParams {
     first_position: u32,
     retained: u32,
+}
+
+/// Where rows select the blocks they attend.
+#[derive(Clone, Debug)]
+pub struct SelectionScratch {
+    /// The rows' queries, bf16 `[row][head][dimension]`.
+    pub queries: Buffer,
+    /// fp32 `[row][block]`, of the rows scored in one turn.
+    pub scores: Buffer,
+    /// A bit for each block a row attends, `[row][word]`; of the words past a
+    /// tile's history anything.
+    pub masks: Buffer,
+    rows: u32,
+    score_rows: u32,
+    mask_words: u32,
+}
+
+impl SelectionScratch {
+    /// For `rows` rows of lanes of up to `tokens` tokens, `score_rows` of them
+    /// scored at a time.
+    pub fn new(device: &Device, tokens: u32, rows: u32, score_rows: u32) -> Result<Self> {
+        if tokens == 0 || rows == 0 || score_rows == 0 {
+            return Err(ModelError::Unsupported(format!(
+                "a selection of {rows} rows of {tokens} tokens, {score_rows} at a time"
+            )));
+        }
+        // The last tile may pass the last token.
+        let open = (tokens + 2 * TILE_ROWS - 1) / BLOCK_TOKENS;
+        let mask_words = (open + 1 + TILE_SLACK).div_ceil(WORD_BITS);
+        let score_rows = score_rows.min(rows);
+        let shared =
+            |rows: u32, bytes: u32| device.buffer(rows as usize * bytes as usize, Storage::Shared);
+        Ok(Self {
+            queries: shared(rows, HEADS * DIMENSION * 2)?,
+            scores: shared(score_rows, mask_words * WORD_BITS * 4)?,
+            masks: shared(rows, mask_words * 4)?,
+            rows,
+            score_rows,
+            mask_words,
+        })
+    }
+
+    pub fn mask_words(&self) -> u32 {
+        self.mask_words
+    }
+
+    /// Whether the rows of a step fit, and the blocks of their histories.
+    pub(super) fn holds(&self, step: &KvStep) -> Result<()> {
+        let rows = step.block.rows();
+        let ends = step.lanes.iter().zip(step.block.lanes());
+        let blocks = ends.map(|(lane, of_lane)| (lane.committed + of_lane.rows) / BLOCK_TOKENS);
+        let blocks = blocks.max().unwrap_or(0);
+        if rows > self.rows || blocks + TILE_SLACK >= self.mask_words * WORD_BITS {
+            return Err(ModelError::Unsupported(format!(
+                "a selection of {rows} rows over {blocks} blocks"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Normalizes and rotates the rows' projected fp32 `query`, `[row][head][128]`,
+/// into the selection's queries, and keeps `key`, `[row][128]`, as the
+/// layer's raw keys. Reads the step's rotary tables.
+pub fn indexer_project(
+    graph: &mut CommandGraph,
+    query_norm: &Floats,
+    layer: u32,
+    query: &Buffer,
+    key: &Buffer,
+    step: &KvStep,
+    selection: &SelectionScratch,
+) -> Result<()> {
+    selection.holds(step)?;
+    let lanes = step.lanes.len() as u32;
+    let raw_keys = step.layer_keys(&step.raw_keys, layer)?;
+    let buffers = [
+        query,
+        key,
+        &query_norm.buffer,
+        &step.cosine,
+        &step.sine,
+        &selection.queries,
+        &raw_keys,
+        &step.block.lane_rows,
+    ];
+    graph.push(dispatch(
+        PipelineKey::new("block_indexer_project"),
+        buffers.map(Buffer::clone).to_vec(),
+        &ProjectParams {
+            sequences: lanes,
+            rows: step.block.rows(),
+        },
+        // A group for each query head and one for the key.
+        Size3::new(step.block.most_rows(), HEADS + 1, lanes),
+        KEY_THREADS,
+    ));
+    Ok(())
+}
+
+/// Masks the blocks each row of a prompt attends: the `top_blocks` its queries
+/// score highest in the layer's index, all if it has no more, and its open
+/// one. The index must hold the blocks the rows end ([`indexer_prompt`]).
+pub fn indexer_select(
+    graph: &mut CommandGraph,
+    layer: u32,
+    top_blocks: u32,
+    step: &KvStep,
+    selection: &SelectionScratch,
+) -> Result<()> {
+    let [lane] = step.lanes.as_slice() else {
+        return Err(ModelError::Unsupported("a prompt of many lanes".into()));
+    };
+    if layer >= step.layout.layers {
+        return Err(ModelError::Unsupported(format!("attention layer {layer}")));
+    }
+    selection.holds(step)?;
+    let (first_position, rows) = (lane.committed, step.block.rows());
+    let blocks = (first_position + rows) / BLOCK_TOKENS;
+    graph.reach(&step.extent);
+    for row_offset in (0..rows).step_by(selection.score_rows as usize) {
+        let params = SequenceParams {
+            first_position,
+            rows: selection.score_rows.min(rows - row_offset),
+            blocks,
+            row_offset,
+            top_blocks,
+            mask_words: selection.mask_words,
+            score_stride: selection.mask_words * WORD_BITS,
+            index_offset: layer * step.layout.index_layer_bytes() as u32,
+            rope_scale: 1.0,
+        };
+        // No row has more blocks than it takes.
+        if blocks > top_blocks {
+            graph.push(dispatch(
+                PipelineKey::new("block_indexer_score_sgf"),
+                vec![
+                    selection.queries.clone(),
+                    lane.index_pages.clone(),
+                    selection.scores.clone(),
+                ],
+                &params,
+                Size3::new(
+                    blocks.div_ceil(SCORE_BLOCKS),
+                    params.rows.div_ceil(SCORE_ROWS),
+                    1,
+                ),
+                GROUP_THREADS,
+            ));
+        }
+        graph.push(dispatch(
+            PipelineKey::new("block_indexer_select"),
+            vec![selection.scores.clone(), selection.masks.clone()],
+            &params,
+            Size3::linear(params.rows),
+            SELECT_THREADS,
+        ));
+    }
+    Ok(())
 }
 
 fn first_positions(step: &KvStep) -> [u32; MAX_LANES] {
