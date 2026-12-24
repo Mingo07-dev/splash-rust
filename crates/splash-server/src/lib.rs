@@ -1,16 +1,17 @@
-//! Future role: OpenAI-compatible HTTP server.
+//! OpenAI-compatible HTTP server.
+//!
+//! [`Server`] answers over HTTP what a [`Chat`] can render and an [`Engine`]
+//! can generate.
 
+mod access;
+mod chat;
+mod engine;
+mod error;
+mod http;
 pub mod output;
+mod server;
 
-/// Name of this crate.
-pub const CRATE_NAME: &str = "splash-server";
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn crate_name_matches_package() {
-        assert_eq!(CRATE_NAME, env!("CARGO_PKG_NAME"));
-    }
-}
+pub use chat::Chat;
+pub use engine::{Engine, Event, FinishReason, Job, Sampling, SubmitError};
+pub use error::ApiError;
+pub use server::{Config, Server, ServerError};

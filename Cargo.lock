@@ -321,7 +321,11 @@ dependencies = [
 name = "splash-server"
 version = "0.0.1"
 dependencies = [
+ "serde",
  "serde_json",
+ "splash-gguf",
+ "splash-tokenizer",
+ "thiserror",
 ]
 
 [[package]]
