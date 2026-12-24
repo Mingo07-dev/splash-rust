@@ -147,14 +147,27 @@ impl Tokenizer {
             if skip_special && self.is_special(id) {
                 continue;
             }
-            let Some(token) = self.id_to_token(id) else {
-                continue;
-            };
-            if !self.bytes.try_decode_into(token, &mut bytes) {
-                bytes.extend_from_slice(token.as_bytes());
-            }
+            self.push_bytes(id, &mut bytes);
         }
         String::from_utf8_lossy(&bytes).into_owned()
+    }
+
+    /// The bytes one token stands for, which may end inside a character;
+    /// `None` for an id out of range.
+    pub fn token_bytes(&self, id: u32) -> Option<Vec<u8>> {
+        let mut bytes = Vec::new();
+        self.push_bytes(id, &mut bytes).then_some(bytes)
+    }
+
+    /// Appends a token's bytes; `false` for an id out of range.
+    fn push_bytes(&self, id: u32, bytes: &mut Vec<u8>) -> bool {
+        let Some(token) = self.id_to_token(id) else {
+            return false;
+        };
+        if !self.bytes.try_decode_into(token, bytes) {
+            bytes.extend_from_slice(token.as_bytes());
+        }
+        true
     }
 
     /// Number of tokens in the vocabulary.
@@ -505,6 +518,16 @@ mod tests {
             "<|im_start|>hello<think>"
         );
         assert_eq!(tok.decode(&[261, 259, 262], true), "hello<think>");
+    }
+
+    #[test]
+    fn one_token_gives_its_bytes() {
+        let tok = tiny();
+        // A byte token holds part of a character, a word token a space.
+        assert_eq!(tok.token_bytes(0xe2), Some(vec![0xe2]));
+        assert_eq!(tok.token_bytes(260), Some(b" w".to_vec()));
+        assert_eq!(tok.token_bytes(262), Some(b"<think>".to_vec()));
+        assert_eq!(tok.token_bytes(1_000_000), None);
     }
 
     #[test]
