@@ -42,8 +42,12 @@ reference/ clones: untouched, clean.
 
 P4 (`.agents/plans/2026-12-19-rust-port/p4-long-context.md`, approved, D1-D4 in its Decisions log): slice 0 done (`c7bd54e`, long oracle in `testdata/oracle/long/`); slice 1 done (KV to a capacity, `splash generate --context`); slice 2 done (`indexer_project`, `indexer_select`, `attention_block_lists`); slices 3 and 4 done (sparse prefill and decode); slice 5 done (to 128K, needle); slice 6 done (prefill speed). Next slice 7, the sampler: copy the sampling kernels with a change notice, `ops/sampling.rs`, splitmix64 and the counter per D1, the `splash generate` flags and defaults (Done when 5). Then slice 8, to 512K (524,288 tokens) and no further: D5, decided by the user 2026-12-24, bf16 KV, about 40 GB expected against a GPU limit measured at 55.7 GB.
 
+## Autopilot (prepared, paused)
+
+The user asked for an autopilot run from P4 slice 7 through P5 and P6, up to 100 % of the weekly limit, then asked not to start it yet. Run folder `.agents/autopilot/2026-12-24-p4-to-p6/` (untracked): `brief.md` is filled, `log.md` holds every intake answer. State: paused, no resume pending, ask rules not lifted. To start it in the new session: `mingo autopilot resume`, `mingo autopilot lift-rules` (user said yes), `request_keep_awake`, then follow the brief (skill mingo-core:autopilot). For this run: no local Qwen delegation (the user overrode the memory), LLMBar's model may be started and stopped for oracles, push of dev and main allowed after a verified phase.
+
 ## Open questions
 
-- Before P5: what "token-identical to splash-m1" should mean. Its greedy output depends on its decode path with the draft: 182 of 4972 rows are not its own target's best token. Either match that path, numerics included, or require our speculative output to equal our own greedy. The second needs care too: our near ties flip with the step size, which speculative decoding varies.
+- Settled 2026-12-24 by the user, for P5: our speculative output must equal our own greedy without draft; agreement with splash-m1 is measured and reported, not required. Care: our near ties flip with the step size, which speculative decoding varies (182 of 4972 rows of splash-m1's stream are not its own target's best token). Record it in the P5 plan's Decisions log.
 - Not acted on: `mingo project setup --apply` (checkers for javascript, shell and swift, the dependency scanner).
 - The rustfmt hook of the suite falsely used edition 2021; fixed in mingo-core 2.17.2, which a new session loads. Mingo07-dev/Mingo-Suite#53 (open): `mingo-llama stop` should say when LLMBar's model still runs. Check it with `mingo-llama status`.
