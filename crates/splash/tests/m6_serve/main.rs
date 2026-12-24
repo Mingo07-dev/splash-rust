@@ -256,6 +256,10 @@ fn llmbar_reads(lines: &[String]) {
         done.push(numbers(end.expect("its end")));
     }
     assert!(find(format!("Started · request {REQUESTS} · ")).is_some());
+    let first = find("TTFT of request 1: ".to_owned()).expect("the first token");
+    let time = first.split(' ').nth(4).expect("its time");
+    let time: f64 = time.parse().expect("a number");
+    assert!(time < 1000.0, "the first client waits: {first}");
     let ([input, ..], [_, cached, _]) = (done[CALL - 1], done[CALL]);
     assert_eq!(cached, input, "the call's prompt was read again");
 }

@@ -1,11 +1,16 @@
 //! The sequence that answers the server's jobs.
 
-use splash_engine::decode::Sequence;
+use std::ops::ControlFlow;
+
+use splash_engine::decode::{Sequence, generate};
 use splash_model::{ModelError, sampling};
 use splash_server::Sampling;
 
 use super::worker::Decoder;
 use crate::load::random_seed;
+
+/// Tokens read, and then written, before the server is ready.
+const WARM_UP: u32 = 64;
 
 impl Decoder for Sequence<'_> {
     type Error = ModelError;
@@ -22,6 +27,18 @@ impl Decoder for Sequence<'_> {
     ) -> Result<Vec<u32>, ModelError> {
         self.feed_unless(tokens, cancelled)
     }
+}
+
+/// Has the GPU take in the weights and build its programs, which would else
+/// keep the first client waiting for seconds.
+pub fn warm_up(sequence: &mut Sequence<'_>) -> Result<(), ModelError> {
+    let prompt: Vec<u32> = (0..WARM_UP).collect();
+    sequence.resume(&prompt, sampling::Sampling::GREEDY, 0)?;
+    let feed = |tokens: &[u32]| sequence.feed(tokens);
+    generate(&prompt, WARM_UP as usize, &[], feed, |_| {
+        ControlFlow::Continue(())
+    })?;
+    Ok(())
 }
 
 /// The server has checked the values already.

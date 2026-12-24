@@ -72,6 +72,7 @@ fn work(
     if let Some(draft) = &draft {
         sequence = sequence.with_draft(draft)?;
     }
+    decoder::warm_up(&mut sequence)?;
     loaded();
     inbox.work(&mut sequence);
     Ok(())
