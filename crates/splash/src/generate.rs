@@ -5,6 +5,7 @@ use std::error::Error;
 use std::fs;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Write};
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::str::FromStr;
 use std::time::Instant;
@@ -94,7 +95,7 @@ impl Options {
     }
 }
 
-fn number<T: FromStr>(flag: &str, text: &str) -> Result<T, String> {
+pub fn number<T: FromStr>(flag: &str, text: &str) -> Result<T, String> {
     let parsed = text.parse();
     parsed.map_err(|_| format!("{flag}: {text} is not a number it takes"))
 }
@@ -187,8 +188,10 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
             first = Instant::now();
         }
         count += 1;
-        if written.is_ok() {
-            written = write(&pending.push(token, decode));
+        written = write(&pending.push(token, decode));
+        match written {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(_) => ControlFlow::Break(()),
         }
     })?;
     let end = Instant::now();
@@ -199,6 +202,7 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     let reason = match finish {
         Finish::Stop => "stop token",
         Finish::Length => "token limit",
+        Finish::Cancelled => "a failed write",
     };
     let choice = match options.sampling.samples() {
         true => format!("seed {seed}"),

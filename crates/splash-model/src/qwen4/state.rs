@@ -138,6 +138,18 @@ impl GdnStates {
         })
     }
 
+    /// Empties the lanes. No step may be running.
+    pub fn reset(&mut self) -> Result<()> {
+        for lane in &mut self.lanes {
+            // The other cell and the tape are written before they are read.
+            lane.cells[0].clear()?;
+            lane.turn = 0;
+            lane.pending_path = 0;
+            lane.stepped = 0;
+        }
+        Ok(())
+    }
+
     /// The next step of `lanes`, whose rows are the block's in turn. Until
     /// [`Self::accept`], another step of a lane replaces this one.
     pub fn step(&mut self, lanes: &[usize], block: Block) -> Result<GdnStep> {
@@ -274,5 +286,32 @@ mod tests {
         assert!(step.current.same_allocation(&second.next));
         states.accept(0, 1).unwrap();
         assert!(states.prefill(0, 1).is_err(), "a row is still pending");
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn a_reset_lane_starts_from_zeros_again() {
+        let device = Device::new().unwrap();
+        let mut states = GdnStates::new(&device, &QWEN4_35B, 1).unwrap();
+        let step = |states: &mut GdnStates| {
+            let block = Block::chains(&device, &[2]).unwrap();
+            states.step(&[0], block).unwrap().lanes.remove(0)
+        };
+        // Whichever cell the lane was to read, and with rows pending or not.
+        for accepted in 0..3 {
+            for _ in 0..accepted {
+                let of_lane = step(&mut states);
+                of_lane.current.write(&[1u8; 8]).unwrap();
+                of_lane.next.write(&[1u8; 8]).unwrap();
+                states.accept(0, 0b11).unwrap();
+            }
+            step(&mut states);
+            states.reset().unwrap();
+            assert!(states.takes_prompt(0));
+            assert!(states.accept(0, 1).is_err(), "nothing stepped since");
+            let first = states.prefill(0, 1).unwrap();
+            let zeros = |cell: &Buffer| cell.read::<u8>().unwrap().iter().all(|&b| b == 0);
+            assert!(zeros(&first.current), "after {accepted} steps");
+        }
     }
 }

@@ -11,6 +11,8 @@
 
 mod common;
 
+use std::ops::ControlFlow;
+
 use common::{Text, shared};
 use serde_json::Value;
 use splash_engine::decode::{Finish, Sequence, generate};
@@ -49,7 +51,11 @@ fn free_run(device: &Device, model: &Model, prompt: &[u32], count: usize) -> Vec
     let mut sequence = Sequence::new(device, model, room).unwrap();
     let mut got = Vec::new();
     let feed = |tokens: &[u32]| sequence.feed(tokens);
-    let finish = generate(prompt, count, &[], feed, |t| got.push(t)).unwrap();
+    let emit = |token| {
+        got.push(token);
+        ControlFlow::Continue(())
+    };
+    let finish = generate(prompt, count, &[], feed, emit).unwrap();
     assert_eq!(finish, Finish::Length);
     got
 }

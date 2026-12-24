@@ -1,6 +1,8 @@
 //! Decoding of one sequence: its prompt, then a step for each token, or for a
 //! few with a draft that guesses them.
 
+use std::ops::ControlFlow;
+
 use splash_metal::{CommandGraph, Device, Running, SubmitOptions};
 use splash_model::draft::Draft;
 use splash_model::ops::{LaneRows, MAX_BLOCK_ROWS, MAX_LANES, MAX_PROMPT_ROWS};
@@ -23,6 +25,8 @@ pub enum Finish {
     Stop,
     /// It emitted as many tokens as allowed.
     Length,
+    /// The caller ended it.
+    Cancelled,
 }
 
 /// A sequence that takes tokens and chooses the next ones.
@@ -37,6 +41,8 @@ pub struct Sequence<'a> {
     /// The last decode step and how many of its rows count: the next graph
     /// puts them in the states.
     stepped: Option<(Step, u32)>,
+    /// The draft a restart takes up again.
+    draft: Option<&'a Draft>,
     speculation: Option<Speculation<'a>>,
 }
 
@@ -51,6 +57,7 @@ impl<'a> Sequence<'a> {
             sampler: Sampler::new(device, model.dims.vocabulary, Sampling::GREEDY, 0)?,
             room: tokens,
             stepped: None,
+            draft: None,
             speculation: None,
         })
     }
@@ -71,24 +78,58 @@ impl<'a> Sequence<'a> {
         self.scratch = self
             .model
             .capturing(self.device, self.scratch, layers, rows)?;
+        self.draft = Some(draft);
         self.speculation = Some(Speculation::new(self.device, self.model, draft, rows)?);
         Ok(self)
+    }
+
+    /// Empties the sequence, whatever became of it, to choose the next tokens
+    /// as a new one with this `sampling` and `seed` would. It keeps its room
+    /// and its draft.
+    pub fn restart(&mut self, sampling: Sampling, seed: u64) -> Result<()> {
+        let (device, model, rows) = (self.device, self.model, step_rows(self.room));
+        self.stepped = None;
+        self.states.reset()?;
+        self.sampler = Sampler::new(device, model.dims.vocabulary, sampling, seed)?;
+        let speculation = |draft| Speculation::new(device, model, draft, rows);
+        self.speculation = self.draft.map(speculation).transpose()?;
+        Ok(())
+    }
+
+    /// Chooses the tokens without the draft until the next restart.
+    pub fn set_draft_aside(&mut self) {
+        self.speculation = None;
     }
 
     /// Appends `tokens`, the first time the prompt and then output, and returns
     /// the tokens chosen after them, one or with a draft a few: all but the
     /// last are appended already, and that one goes in the next call. Many take
     /// a prompt's steps, but only before the first decode step. After an error
-    /// the sequence is of no more use.
+    /// the sequence is of no use until a [`Self::restart`].
     ///
     /// # Panics
     ///
     /// If `tokens` is empty.
     pub fn feed(&mut self, tokens: &[u32]) -> Result<Vec<u32>> {
+        self.feed_unless(tokens, &|| false)
+    }
+
+    /// As [`Self::feed`], but a prompt, whose steps may take minutes, is given
+    /// up before the first step that finds it `cancelled`. It then returns no
+    /// tokens, and the sequence is of no use until a [`Self::restart`].
+    ///
+    /// # Panics
+    ///
+    /// If `tokens` is empty.
+    pub fn feed_unless(
+        &mut self,
+        tokens: &[u32],
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Vec<u32>> {
         assert!(!tokens.is_empty(), "no tokens to feed");
         self.sampler.follow(tokens)?;
         if tokens.len() > 1 && self.states.takes_prompt(0) {
-            return self.prompt(tokens);
+            return self.prompt(tokens, cancelled);
         }
         if let ([anchor], Some(_)) = (tokens, &self.speculation) {
             return self.speculate(*anchor);
@@ -110,13 +151,18 @@ impl<'a> Sequence<'a> {
         Ok(vec![self.sampler.token(last)?])
     }
 
-    /// Takes in a prompt, and chooses the token after it.
-    fn prompt(&mut self, tokens: &[u32]) -> Result<Vec<u32>> {
+    /// Takes in a prompt, and chooses the token after it: none if it is
+    /// `cancelled` before.
+    fn prompt(&mut self, tokens: &[u32], cancelled: &dyn Fn() -> bool) -> Result<Vec<u32>> {
         // Each step is started while the one before it runs, so the GPU does
         // not wait for the host in between.
         let mut running: Option<Running> = None;
         let mut left = tokens.len();
         for tokens in tokens.chunks(PROMPT_ROWS as usize) {
+            if cancelled() {
+                // The step still running is waited for as it is dropped.
+                return Ok(Vec::new());
+            }
             left -= tokens.len();
             let next = self.start_prompt(tokens, left)?;
             if let Some(before) = running.replace(next) {
@@ -225,13 +271,13 @@ fn step_rows(tokens: u32) -> u32 {
 
 /// Emits up to `most` tokens after `prompt`, until one of `stops`. `feed`
 /// appends tokens to a sequence and returns the next ones, as
-/// [`Sequence::feed`].
+/// [`Sequence::feed_unless`]: none if it was cancelled. `emit` may end it too.
 pub fn generate<E>(
     prompt: &[u32],
     most: usize,
     stops: &[u32],
     mut feed: impl FnMut(&[u32]) -> std::result::Result<Vec<u32>, E>,
-    mut emit: impl FnMut(u32),
+    mut emit: impl FnMut(u32) -> ControlFlow<()>,
 ) -> std::result::Result<Finish, E> {
     if most == 0 {
         return Ok(Finish::Length);
@@ -243,13 +289,18 @@ pub fn generate<E>(
             if stops.contains(&token) {
                 return Ok(Finish::Stop);
             }
-            emit(token);
+            if emit(token).is_break() {
+                return Ok(Finish::Cancelled);
+            }
             emitted += 1;
             if emitted == most {
                 return Ok(Finish::Length);
             }
         }
-        chosen = feed(&chosen[chosen.len() - 1..])?;
+        let Some(&last) = chosen.last() else {
+            return Ok(Finish::Cancelled);
+        };
+        chosen = feed(&[last])?;
     }
 }
 
@@ -267,7 +318,11 @@ mod tests {
             let last = tokens[tokens.len() - 1];
             Ok::<_, ()>((1..=ahead).map(|n| last + n).collect())
         };
-        let finish = generate(&[7, 8], most, stops, feed, |t| emitted.push(t)).unwrap();
+        let emit = |token| {
+            emitted.push(token);
+            ControlFlow::Continue(())
+        };
+        let finish = generate(&[7, 8], most, stops, feed, emit).unwrap();
         (emitted, fed, finish)
     }
 
@@ -301,8 +356,34 @@ mod tests {
     }
 
     #[test]
+    fn it_ends_where_the_caller_breaks() {
+        let (mut emitted, mut steps) = (Vec::new(), 0);
+        let feed = |tokens: &[u32]| {
+            steps += 1;
+            Ok::<_, ()>(vec![tokens[0] + 1, tokens[0] + 2])
+        };
+        let finish = generate(&[7], 9, &[], feed, |token| {
+            emitted.push(token);
+            match token {
+                10 => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            }
+        });
+        assert_eq!(finish, Ok(Finish::Cancelled));
+        assert_eq!((emitted, steps), (vec![8, 9, 10], 2));
+    }
+
+    #[test]
+    fn a_step_that_chooses_nothing_was_cancelled() {
+        let emit = |_| ControlFlow::Continue(());
+        let finish = generate(&[7, 8], 9, &[], |_| Ok::<_, ()>(vec![]), emit);
+        assert_eq!(finish, Ok(Finish::Cancelled));
+    }
+
+    #[test]
     fn a_failed_step_is_returned() {
-        let failed = generate(&[1], 2, &[], |_| Err("step"), |_| ());
+        let emit = |_| ControlFlow::Continue(());
+        let failed = generate(&[1], 2, &[], |_| Err("step"), emit);
         assert_eq!(failed, Err("step"));
     }
 }

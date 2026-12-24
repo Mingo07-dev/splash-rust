@@ -1,5 +1,7 @@
 //! The oracle's texts, for the tests that decode them.
 
+#![allow(dead_code, reason = "each test file uses a part of this")]
+
 use serde_json::Value;
 
 const FOLDER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/oracle");
