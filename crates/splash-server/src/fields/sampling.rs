@@ -36,6 +36,7 @@ pub(crate) struct Generation {
     pub stops: Vec<String>,
     /// How long the client waits for the whole answer.
     pub timeout: Option<Duration>,
+    pub cache_salt: Option<String>,
 }
 
 pub(crate) fn generation(body: &Map<String, Value>) -> Result<Generation, ApiError> {
@@ -44,6 +45,7 @@ pub(crate) fn generation(body: &Map<String, Value>) -> Result<Generation, ApiErr
         sampling: sampling(body)?,
         stops: stops(body)?,
         timeout: timeout(body)?,
+        cache_salt: cache_salt(body)?,
     })
 }
 
@@ -182,8 +184,16 @@ fn timeout(body: &Map<String, Value>) -> Result<Option<Duration>, ApiError> {
     Ok(seconds.and_then(|seconds| Duration::try_from_secs_f64(seconds).ok()))
 }
 
-/// Upstream's own fields. One that only helps the engine schedule or cache is
-/// checked and left; one that would change the answer is refused.
+fn cache_salt(body: &Map<String, Value>) -> Result<Option<String>, ApiError> {
+    match given(body, "cache_salt") {
+        None => Ok(None),
+        Some(Value::String(salt)) if !salt.is_empty() => Ok(Some(salt.clone())),
+        Some(_) => Err(ApiError::invalid("cache_salt must be a non-empty string")),
+    }
+}
+
+/// Upstream's own fields. One that only helps the engine schedule is checked
+/// and left; one that would change the answer is refused.
 fn check_extras(body: &Map<String, Value>) -> Result<(), ApiError> {
     let unsupported = |name| Err(ApiError::invalid(format!("{name} is not supported")));
     let no_bias = |bias: &Value| bias.as_object().is_some_and(Map::is_empty);
@@ -199,10 +209,6 @@ fn check_extras(body: &Map<String, Value>) -> Result<(), ApiError> {
         return Err(ApiError::invalid(
             "priority must be foreground, normal, or background",
         ));
-    }
-    let salt = |salt: &Value| salt.as_str().is_some_and(|salt| !salt.is_empty());
-    if !given(body, "cache_salt").is_none_or(salt) {
-        return Err(ApiError::invalid("cache_salt must be a non-empty string"));
     }
     match given(body, "thinking_token_budget").map(|budget| (budget.as_i64(), budget.is_u64())) {
         None | Some((Some(-1), _)) => Ok(()),

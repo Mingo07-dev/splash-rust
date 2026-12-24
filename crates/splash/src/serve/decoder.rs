@@ -15,6 +15,10 @@ const WARM_UP: u32 = 64;
 impl Decoder for Sequence<'_> {
     type Error = ModelError;
 
+    fn forget(&mut self) {
+        self.forget_prompt();
+    }
+
     fn resume(&mut self, prompt: &[u32], sampling: Sampling) -> Result<usize, ModelError> {
         let seed = sampling.seed.unwrap_or_else(random_seed);
         Sequence::resume(self, prompt, of_the_model(sampling), seed)

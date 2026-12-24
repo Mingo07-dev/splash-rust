@@ -91,6 +91,7 @@ pub(super) fn run(
         prompt: request.prompt,
         sampling: request.generation.sampling,
         max_tokens: request.max_tokens,
+        cache_salt: request.generation.cache_salt,
         cancel: Arc::clone(&cancel.0),
     })?;
     let (mode, sink) = if request.delivery.stream {

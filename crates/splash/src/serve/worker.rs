@@ -19,6 +19,9 @@ const MOST_WAITING: usize = 32;
 pub trait Decoder {
     type Error: fmt::Display;
 
+    /// Has the next job begin with nothing of those before.
+    fn forget(&mut self);
+
     /// Goes on from the job before, whatever became of it, as far as `prompt`
     /// begins as that one did. Returns how many of its tokens that spares: the
     /// rest, one at least, is fed next.
@@ -127,8 +130,13 @@ impl Inbox {
     /// Answers jobs with `decoder`, for as long as the other end is there.
     pub fn work(self, decoder: &mut impl Decoder) {
         self.status.ready.store(true, Ordering::Release);
+        let mut salt = None;
         for Queued { job, events } in self.jobs {
             self.status.set_busy(true);
+            if job.cache_salt != salt {
+                decoder.forget();
+                salt.clone_from(&job.cache_salt);
+            }
             answer(decoder, &job, &events, &self.status.stopping);
             self.status.set_busy(false);
         }
@@ -196,6 +204,7 @@ mod tests {
 
     #[derive(Debug, PartialEq)]
     enum Call {
+        Forget,
         Resume(Vec<u32>, Sampling),
         Feed(Vec<u32>),
     }
@@ -212,6 +221,10 @@ mod tests {
 
     impl Decoder for Scripted {
         type Error = &'static str;
+
+        fn forget(&mut self) {
+            let _ = self.calls.send(Call::Forget);
+        }
 
         fn resume(&mut self, prompt: &[u32], sampling: Sampling) -> Result<usize, Self::Error> {
             let _ = self.calls.send(Call::Resume(prompt.to_vec(), sampling));
@@ -301,6 +314,7 @@ mod tests {
                 seed: Some(first.into()),
             },
             max_tokens: 3,
+            cache_salt: None,
             cancel: Arc::default(),
         }
     }
@@ -354,6 +368,34 @@ mod tests {
         assert_eq!(event(&events), Some(Event::Started { cached_tokens: 1 }));
         assert_eq!(bench.call(), Call::Resume(job.prompt.clone(), job.sampling));
         assert_eq!(bench.call(), Call::Feed(job.prompt[1..].to_vec()));
+    }
+
+    #[test]
+    fn a_prompt_goes_on_only_from_one_of_the_same_salt() {
+        let bench = Bench::new(true);
+        let salted = |salt: &str| Job {
+            cache_salt: Some(salt.to_owned()),
+            ..job(1)
+        };
+        let run = |job: &Job| {
+            let events = bench.submit(job);
+            bench.choose(Ok(vec![STOP_TOKENS[0]]));
+            assert_eq!(all(&events).len(), 2);
+        };
+        for (job, forgets) in [
+            (job(1), false),
+            (salted("a"), true),
+            (salted("a"), false),
+            (salted("b"), true),
+            (job(1), true),
+            (job(1), false),
+        ] {
+            run(&job);
+            if forgets {
+                assert_eq!(bench.call(), Call::Forget);
+            }
+            bench.begins(&job);
+        }
     }
 
     #[test]

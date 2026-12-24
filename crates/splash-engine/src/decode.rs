@@ -94,6 +94,11 @@ impl<'a> Sequence<'a> {
         Ok(self)
     }
 
+    /// Has the next [`Self::resume`] begin with nothing.
+    pub fn forget_prompt(&mut self) {
+        self.prefix.forget();
+    }
+
     /// Makes the sequence ready for another `prompt`, whatever became of the
     /// one before: it goes back to the last copy of its states that the new one
     /// begins with, or to nothing. Returns how many tokens it holds; the rest

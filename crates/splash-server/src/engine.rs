@@ -24,6 +24,9 @@ pub struct Job {
     pub sampling: Sampling,
     /// The most tokens to generate.
     pub max_tokens: u32,
+    /// A prompt may go on only from one with the same salt, so that a client
+    /// learns nothing of another's from what is cached.
+    pub cache_salt: Option<String>,
     /// Set by the server when nobody waits for the answer any more.
     pub cancel: Arc<AtomicBool>,
 }

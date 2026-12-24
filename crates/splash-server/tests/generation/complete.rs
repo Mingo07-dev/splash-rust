@@ -84,6 +84,7 @@ fn a_text_completion_is_raw() {
     assert_eq!(job.prompt, [97, 258, 98]);
     assert_eq!(job.max_tokens, 3);
     assert_eq!(job.sampling.temperature, 0.0);
+    assert_eq!(job.cache_salt.as_deref(), Some("x"));
 }
 
 #[test]

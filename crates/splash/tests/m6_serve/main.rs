@@ -20,13 +20,17 @@ const CHAT: &str = "/v1/chat/completions";
 const TEXT: &str = "/v1/completions";
 /// Tokens after each of the oracle's texts.
 const COUNT: u32 = 257;
-/// Generations in the whole test: two texts, two of mingo's, two with the
-/// tool, one whose client leaves, one after it, one that SIGTERM ends.
-const REQUESTS: u32 = 9;
+/// Generations in the whole test: two texts, three that count, two of
+/// mingo's, two with the tool, one whose client leaves, one after it, one that
+/// SIGTERM ends.
+const REQUESTS: u32 = 12;
+/// The one that counts on from the one before; the next does too, but with
+/// another salt.
+const COUNTS_ON: usize = 4;
 /// The one that the model answers with a tool's call; its result comes next.
-const CALL: usize = 5;
+const CALL: usize = 8;
 /// The one whose client leaves.
-const LEFT: u32 = 7;
+const LEFT: u32 = 10;
 
 /// The prompt of the oracle's text `name`.
 fn oracle(name: &str) -> String {
@@ -74,6 +78,7 @@ fn a_server_does_what_llmbar_and_its_clients_need() {
     for (name, prompt, text) in &texts {
         completes_as_generate(&served, name, prompt, text);
     }
+    counts_on(&served);
     answers_mingo(&served);
     calls_a_tool(&served);
     a_client_that_leaves_frees_the_engine(&served);
@@ -101,6 +106,19 @@ fn completes_as_generate(served: &Served, name: &str, prompt: &str, text: &str) 
     let body = json!({"prompt": prompt, "temperature": 0, "max_tokens": COUNT});
     let answer = served.post(TEXT, &body).json();
     assert_eq!(answer["choices"][0]["text"], text, "{name}");
+}
+
+/// Three prompts, each beginning as the one before it, the last of them
+/// another client's.
+fn counts_on(served: &Served) {
+    for (prompt, salt) in [
+        ("One, two, three,", None),
+        ("One, two, three, four,", None),
+        ("One, two, three, four, five,", Some("another")),
+    ] {
+        let body = json!({"prompt": prompt, "max_tokens": 2, "cache_salt": salt});
+        assert_eq!(served.post(TEXT, &body).status, 200);
+    }
 }
 
 /// The request of `mingo llm run --provider llama`, while whose answer is
@@ -262,6 +280,9 @@ fn llmbar_reads(lines: &[String]) {
     assert!(time < 1000.0, "the first client waits: {first}");
     let ([input, ..], [_, cached, _]) = (done[CALL - 1], done[CALL]);
     assert_eq!(cached, input, "the call's prompt was read again");
+    let [own, another] = [COUNTS_ON, COUNTS_ON + 1].map(|request| done[request - 1][1]);
+    assert!(own > 0, "the client's own prompt was read again");
+    assert_eq!(another, 0, "gone on from another client's prompt");
 }
 
 /// The input, cached and output tokens of a request's last line.
