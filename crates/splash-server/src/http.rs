@@ -5,6 +5,8 @@
 //! server/server.py (Apache-2.0; see NOTICE). Changes: an own parser in place
 //! of Python's, UTF-8 bodies only, no chunked or compressed bodies, 32 MiB at most.
 
+mod events;
+
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
@@ -13,6 +15,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::error::ApiError;
+pub(crate) use events::EventStream;
 
 const MOST_HEAD_BYTES: usize = 64 * 1024;
 /// Several times what the longest context takes with every character escaped.
@@ -437,6 +440,7 @@ fn reason(status: u16) -> &'static str {
         431 => "Request Header Fields Too Large",
         501 => "Not Implemented",
         503 => "Service Unavailable",
+        504 => "Gateway Timeout",
         505 => "HTTP Version Not Supported",
         _ => "Internal Server Error",
     }

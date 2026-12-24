@@ -4,14 +4,21 @@
 //! can generate.
 
 mod access;
+mod answer;
 mod chat;
 mod engine;
 mod error;
+mod fields;
 mod http;
+mod log;
 pub mod output;
 mod server;
+#[cfg(test)]
+#[path = "../tests/common/tiny.rs"]
+mod tiny;
 
 pub use chat::Chat;
 pub use engine::{Engine, Event, FinishReason, Job, Sampling, SubmitError};
 pub use error::ApiError;
+pub use log::Log;
 pub use server::{Config, Server, ServerError};

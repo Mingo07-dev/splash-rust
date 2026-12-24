@@ -7,6 +7,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+# The local time of day, which the standard library cannot tell.
+libc = "0.2"
 serde = "1"
 # `unbounded_depth` lifts the parser's own nesting limit where `http` has
 # already applied the server's.

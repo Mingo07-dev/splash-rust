@@ -2,7 +2,8 @@
 //!
 //! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
 //! server/chat_templates.py and server/tool_schema.py (Apache-2.0; see
-//! NOTICE). Changes: the Qwen family's effort names only.
+//! NOTICE). Changes: the Qwen family's effort names only; a tool's name may be in
+//! any Unicode form.
 
 use std::collections::HashSet;
 
@@ -10,6 +11,7 @@ use serde_json::{Map, Value, json};
 use splash_tokenizer::RenderOptions;
 
 use crate::error::ApiError;
+use crate::fields::{flag, given};
 
 /// Names the renderer sets itself.
 const RESERVED_KWARGS: [&str; 9] = [
@@ -30,21 +32,6 @@ pub(super) fn render_options(body: &Map<String, Value>) -> Result<RenderOptions,
         tools: tools(body)?,
         kwargs: kwargs(body)?,
     })
-}
-
-/// The value of `name`, where null is as good as absent.
-fn given<'a>(body: &'a Map<String, Value>, name: &str) -> Option<&'a Value> {
-    body.get(name).filter(|value| !value.is_null())
-}
-
-fn flag(body: &Map<String, Value>, name: &str) -> Result<Option<bool>, ApiError> {
-    given(body, name)
-        .map(|value| {
-            value
-                .as_bool()
-                .ok_or_else(|| ApiError::invalid(format!("{name} must be a boolean")))
-        })
-        .transpose()
 }
 
 fn tools(body: &Map<String, Value>) -> Result<Option<Value>, ApiError> {
@@ -68,15 +55,38 @@ fn tools(body: &Map<String, Value>) -> Result<Option<Value>, ApiError> {
             }
             let name = function["name"]
                 .as_str()
-                .filter(|name| !name.is_empty())
-                .ok_or_else(|| ApiError::invalid("a function tool needs a name"))?;
+                .filter(|name| is_tag_name(name))
+                .ok_or_else(|| {
+                    ApiError::invalid(
+                        "tool name must be 1 to 256 characters without <, >, line breaks or \
+                         surrounding whitespace",
+                    )
+                })?;
             if !names.insert(name) {
                 return Err(ApiError::invalid(format!("duplicate tool name: {name}")));
+            }
+            let schema = &function["parameters"];
+            if !(schema.is_null() || schema.is_object() || schema.is_boolean()) {
+                return Err(ApiError::invalid(format!("invalid tool schema for {name}")));
+            }
+            if !(function["strict"].is_null() || function["strict"].is_boolean()) {
+                return Err(ApiError::invalid(format!(
+                    "strict must be a boolean for tool {name}"
+                )));
             }
             Ok(typed(tool))
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(Some(Value::Array(tools)))
+}
+
+/// Whether the model can write `name` in a call's opening tag.
+fn is_tag_name(name: &str) -> bool {
+    let blank = [' ', '\t', '\n', '\r'];
+    (1..=256).contains(&name.chars().count())
+        && !name.contains(['<', '>', '\n', '\r'])
+        && !name.starts_with(blank)
+        && !name.ends_with(blank)
 }
 
 /// `tool` with its type, which comes first where it was left out.

@@ -15,7 +15,7 @@ use std::sync::atomic::Ordering;
 
 use common::{FakeEngine, config, connect, get, post, read_answer, send, start};
 use serde_json::json;
-use splash_server::{Chat, Config, Server};
+use splash_server::{Chat, Config, Log, Server};
 
 fn chat() -> Chat {
     Chat::new(tiny::tokenizer(), tiny::template())
@@ -23,7 +23,8 @@ fn chat() -> Chat {
 
 fn serve(config: Config) -> (SocketAddr, Arc<FakeEngine>) {
     let engine = Arc::new(FakeEngine::default());
-    (start(config, chat(), engine.clone()), engine)
+    let log = Log::new(std::io::sink());
+    (start(config, chat(), engine.clone(), log), engine)
 }
 
 #[test]
@@ -74,10 +75,15 @@ fn unknown_paths_and_other_methods_are_refused() {
         get(address, "/nothing").json()["error"]["code"],
         "not_found"
     );
-    for (path, allow) in [("/tokenize", "POST"), ("/apply-template", "POST")] {
+    for path in [
+        "/tokenize",
+        "/apply-template",
+        "/v1/chat/completions",
+        "/v1/completions",
+    ] {
         let answer = get(address, path);
         assert_eq!(answer.status, 405, "{path}");
-        assert!(answer.head.contains(&format!("Allow: {allow}")));
+        assert!(answer.head.contains("Allow: POST"));
     }
     let answer = post(address, "/v1/models", &json!({}));
     assert_eq!(answer.status, 405);
@@ -229,6 +235,6 @@ fn a_key_or_name_that_no_request_could_give_is_refused_at_start() {
         },
     ] {
         let engine = Arc::new(FakeEngine::default());
-        assert!(Server::bind(bad, chat(), engine).is_err());
+        assert!(Server::bind(bad, chat(), engine, Log::stdout()).is_err());
     }
 }

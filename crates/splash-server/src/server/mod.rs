@@ -1,11 +1,13 @@
 //! Listens, and gives each connection a thread and one answer.
 
+mod generation;
+mod request;
 mod routes;
 
 use std::io;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -14,6 +16,7 @@ use crate::chat::Chat;
 use crate::engine::Engine;
 use crate::error::ApiError;
 use crate::http::{self, IDLE_TIMEOUT, RequestReader, Response, Timed};
+use crate::log::{self, Log};
 
 const MOST_CONNECTIONS: usize = 64;
 /// Threads that tell further clients the server is busy; past them a
@@ -50,6 +53,9 @@ struct State {
     served_name: String,
     chat: Chat,
     engine: Arc<dyn Engine>,
+    log: Log,
+    /// The generations the engine took, each known in the log by its number.
+    requests: AtomicU64,
 }
 
 pub struct Server {
@@ -60,7 +66,12 @@ pub struct Server {
 
 impl Server {
     /// Takes the port; the engine need not be ready.
-    pub fn bind(config: Config, chat: Chat, engine: Arc<dyn Engine>) -> Result<Self, ServerError> {
+    pub fn bind(
+        config: Config,
+        chat: Chat,
+        engine: Arc<dyn Engine>,
+        log: Log,
+    ) -> Result<Self, ServerError> {
         let visible = |key: &String| !key.is_empty() && key.bytes().all(|b| b.is_ascii_graphic());
         if !config.api_key.as_ref().is_none_or(visible) {
             return Err(ServerError::ApiKey);
@@ -79,6 +90,8 @@ impl Server {
             served_name: config.served_name,
             chat,
             engine,
+            log,
+            requests: AtomicU64::new(0),
         };
         Ok(Self {
             listener,
@@ -158,17 +171,26 @@ fn handle(state: &State, stream: &TcpStream) {
     if stream.set_write_timeout(Some(IDLE_TIMEOUT)).is_err() {
         return;
     }
+    // A token is a small packet that must not wait for the next one; where this
+    // cannot be set, it does.
+    let _ = stream.set_nodelay(true);
     let mut reader = RequestReader::new(Timed::new(stream, IDLE_TIMEOUT, IDLE_TIMEOUT));
-    let mut writer = stream;
     let (response, head_only) = match reader.head() {
-        Ok(head) => (
-            routes::answer(state, &head, local.ip(), &mut reader, &mut writer)
-                .unwrap_or_else(Response::from),
-            head.method == "HEAD",
-        ),
-        Err(error) => (error.into(), false),
+        Ok(head) => {
+            let answered = routes::answer(state, &head, local.ip(), &mut reader, stream);
+            let response = answered.unwrap_or_else(|error| {
+                let line = log::refused(error.code, &head.method, &head.path);
+                state.log.line(&line);
+                Some(error.into())
+            });
+            (response, head.method == "HEAD")
+        }
+        Err(error) => (Some(error.into()), false),
     };
-    finish(stream, &response, head_only);
+    match response {
+        Some(response) => finish(stream, &response, head_only),
+        None => close(stream),
+    }
 }
 
 fn refuse(stream: &TcpStream) {
@@ -179,12 +201,15 @@ fn refuse(stream: &TcpStream) {
     finish(stream, &busy.into(), false);
 }
 
-/// Answers and closes. What the client still sends is read first: closing with
-/// it unread would reset the connection and could lose the answer.
 fn finish(mut stream: &TcpStream, response: &Response, head_only: bool) {
-    if http::write_response(&mut stream, response, head_only).is_err() {
-        return;
+    if http::write_response(&mut stream, response, head_only).is_ok() {
+        close(stream);
     }
+}
+
+/// Closes an answered connection. What the client still sends is read first:
+/// closing with it unread would reset the connection and could lose the answer.
+fn close(stream: &TcpStream) {
     if stream.shutdown(Shutdown::Write).is_ok() {
         // Ends at the client's close or at the deadline, either way done.
         let _ = io::copy(

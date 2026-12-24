@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 use splash_tokenizer::{ChatTemplate, ChatTemplateError, Tokenizer};
 
 use crate::error::ApiError;
+use crate::output::Tag;
 use quote::Quoter;
 
 /// The model's tokenizer and chat template.
@@ -18,6 +19,8 @@ pub struct Chat {
     tokenizer: Tokenizer,
     template: ChatTemplate,
     quoter: Quoter,
+    /// The tokens that mean something in an answer.
+    tags: Vec<(Tag, u32)>,
 }
 
 /// A prompt as the template wrote it.
@@ -26,7 +29,6 @@ pub(crate) struct Rendered {
     marked: String,
     mark: String,
     /// Whether the prompt ends inside the model's reasoning.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the chat routes"))]
     pub thinking: bool,
 }
 
@@ -39,10 +41,15 @@ impl Rendered {
 impl Chat {
     pub fn new(tokenizer: Tokenizer, template: ChatTemplate) -> Self {
         let quoter = Quoter::new(tokenizer.added_tokens().map(|(text, _)| text));
+        let tags = Tag::ALL
+            .into_iter()
+            .filter_map(|tag| Some((tag, tokenizer.token_to_id(tag.text())?)))
+            .collect();
         Self {
             tokenizer,
             template,
             quoter,
+            tags,
         }
     }
 
@@ -52,10 +59,29 @@ impl Chat {
     }
 
     /// The ids of a prompt: special only where the template wrote the token.
-    #[cfg_attr(not(test), expect(dead_code, reason = "for the chat routes"))]
     pub(crate) fn ids(&self, rendered: &Rendered) -> Vec<u32> {
         self.tokenizer
             .encode_marked(&rendered.marked, &rendered.mark)
+    }
+
+    /// Ids run from 0 to one less than this.
+    pub(crate) fn vocabulary_size(&self) -> usize {
+        self.tokenizer.vocab_size()
+    }
+
+    /// What token `id` is to the output's parsers, if not just text.
+    pub(crate) fn tag(&self, id: u32) -> Option<Tag> {
+        self.tags
+            .iter()
+            .find_map(|&(tag, tag_id)| (tag_id == id).then_some(tag))
+    }
+
+    /// The bytes token `id` adds to a text: none for a control token.
+    pub(crate) fn text_bytes(&self, id: u32) -> Vec<u8> {
+        if self.tokenizer.is_special(id) {
+            return Vec::new();
+        }
+        self.tokenizer.token_bytes(id).unwrap_or_default()
     }
 
     /// Renders the chat request `body`.

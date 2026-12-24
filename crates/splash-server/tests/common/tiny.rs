@@ -19,7 +19,7 @@ const ADDED: [(&str, bool); 7] = [
 const TEMPLATE: &str = r#"
 {%- if messages[0].content == 'refuse' %}{{ raise_exception('this template refuses') }}{% endif %}
 {%- if tools %}<|im_start|>tools
-{% for tool in tools %}{{ tool.type }}:{{ tool.function.name }};{% endfor %}<|im_end|>
+{% for tool in tools %}{{ tool.type }}:{{ tool.function.name }}{{ tool.function.description }};{% endfor %}<|im_end|>
 {% endif %}
 {%- for message in messages %}<|im_start|>{{ message.role }}
 {% if message.reasoning_content %}<think>{{ message.reasoning_content }}</think>{% endif %}

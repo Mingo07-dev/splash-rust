@@ -36,6 +36,10 @@ impl Reasoning {
         }
     }
 
+    pub fn is_open(&self) -> bool {
+        matches!(self.state, State::Reasoning)
+    }
+
     /// Takes marked text; the deltas it gives are still marked.
     pub fn put(&mut self, text: &str, deltas: &mut Vec<Delta>) {
         self.pending.push_str(text);
