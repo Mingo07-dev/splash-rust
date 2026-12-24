@@ -32,6 +32,8 @@ pub enum ModelError {
     },
     #[error("tensor {0} holds values bf16 cannot represent exactly")]
     InexactBf16(String),
+    #[error("logits row {0} has no value to choose a token by")]
+    NoToken(u32),
     #[error("{0}")]
     Unsupported(String),
 }

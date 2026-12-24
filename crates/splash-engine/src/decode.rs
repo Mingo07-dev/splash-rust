@@ -1,10 +1,12 @@
-//! Greedy decoding of one sequence: its prompt, then a token a step.
+//! Decoding of one sequence: its prompt, then a token a step.
 
 use splash_metal::{CommandGraph, Device, Running, SubmitOptions};
 use splash_model::Result;
 use splash_model::ops::{MAX_BLOCK_ROWS, MAX_PROMPT_ROWS};
 use splash_model::qwen4::graph::{Model, Scratch, States};
-use splash_model::reference::argmax;
+use splash_model::sampling::Sampling;
+
+use crate::sampler::Sampler;
 
 /// Rows of a prompt's steps, as upstream's: another size rounds otherwise, and
 /// smaller ones are slower (670 tokens/s with 512 rows, 740 with 2048).
@@ -19,41 +21,51 @@ pub enum Finish {
     Length,
 }
 
-/// A sequence that takes tokens and tells the likeliest next one.
+/// A sequence that takes tokens and chooses the next one.
 pub struct Sequence<'a> {
     device: &'a Device,
     model: &'a Model<'a>,
     scratch: Scratch,
     states: States,
+    sampler: Sampler,
 }
 
 impl<'a> Sequence<'a> {
-    /// An empty sequence with room for `tokens` tokens.
+    /// An empty greedy sequence with room for `tokens` tokens.
     pub fn new(device: &'a Device, model: &'a Model<'a>, tokens: u32) -> Result<Self> {
         Ok(Self {
             device,
             model,
             scratch: model.scratch(device, 1, tokens.clamp(MAX_BLOCK_ROWS, PROMPT_ROWS), tokens)?,
             states: States::new(device, &model.dims, 1, tokens)?,
+            sampler: Sampler::new(device, model.dims.vocabulary, Sampling::GREEDY, 0)?,
         })
     }
 
-    /// Appends `tokens` and returns the likeliest token after them. Many take
-    /// a prompt's steps, but only before the first decode step. After an error
-    /// the sequence is of no more use.
+    /// The sequence, still empty, choosing its tokens as `sampling` asks; the
+    /// same `seed` draws the same ones.
+    pub fn with_sampling(mut self, sampling: Sampling, seed: u64) -> Result<Self> {
+        self.sampler = Sampler::new(self.device, self.model.dims.vocabulary, sampling, seed)?;
+        Ok(self)
+    }
+
+    /// Appends `tokens`, the first time the prompt and then output, and returns
+    /// the token chosen after them. Many take a prompt's steps, but only before
+    /// the first decode step. After an error the sequence is of no more use.
     ///
     /// # Panics
     ///
     /// If `tokens` is empty.
     pub fn feed(&mut self, tokens: &[u32]) -> Result<u32> {
         assert!(!tokens.is_empty(), "no tokens to feed");
-        let mut last = 0;
+        self.sampler.follow(tokens)?;
         if tokens.len() > 1 && self.states.takes_prompt(0) {
             // Each step is started while the one before it runs, so the GPU
             // does not wait for the host in between.
             let mut running: Option<Running> = None;
-            for tokens in tokens.chunks(PROMPT_ROWS as usize) {
-                let next = self.start_prompt(tokens)?;
+            let mut steps = tokens.chunks(PROMPT_ROWS as usize).peekable();
+            while let Some(tokens) = steps.next() {
+                let next = self.start_prompt(tokens, steps.peek().is_none())?;
                 if let Some(before) = running.replace(next) {
                     before.wait()?;
                 }
@@ -61,28 +73,36 @@ impl<'a> Sequence<'a> {
             if let Some(step) = running {
                 step.wait()?;
             }
-        } else {
-            for tokens in tokens.chunks(MAX_BLOCK_ROWS as usize) {
-                self.step(tokens)?;
-                last = tokens.len() - 1;
-            }
+            // A prompt's step leaves the logits of its last row alone.
+            return self.sampler.token(0);
         }
-        let row = self.model.dims.vocabulary as usize * size_of::<f32>();
-        let logits = self.scratch.logits.view(last * row, row)?;
-        Ok(argmax(&logits.read::<f32>()?))
+        let mut steps = tokens.chunks(MAX_BLOCK_ROWS as usize).peekable();
+        let mut row = 0;
+        while let Some(tokens) = steps.next() {
+            row = tokens.len() as u32 - 1;
+            let choice = steps.peek().is_none().then_some(row);
+            self.step(tokens, choice)?;
+        }
+        self.sampler.token(row)
     }
 
-    fn start_prompt(&mut self, tokens: &[u32]) -> Result<Running> {
+    /// Starts a step of a prompt; the `last` one chooses the next token.
+    fn start_prompt(&mut self, tokens: &[u32], last: bool) -> Result<Running> {
         let (device, states) = (self.device, &mut self.states);
         let step = self.model.prompt(device, states, 0, tokens)?;
         let mut graph = CommandGraph::new();
         self.model.decode(&mut graph, &step, &self.scratch)?;
+        if last {
+            self.sampler
+                .select(&mut graph, device, &self.scratch.logits, 0)?;
+        }
         let running = device.start(graph, SubmitOptions::default())?;
         states.keep_prompt(&step);
         Ok(running)
     }
 
-    fn step(&mut self, tokens: &[u32]) -> Result<()> {
+    /// Runs a decode step, and chooses the next token after row `choice`.
+    fn step(&mut self, tokens: &[u32], choice: Option<u32>) -> Result<()> {
         let (device, states) = (self.device, &mut self.states);
         let step = self.model.step(device, states, &[0], &[tokens])?;
         let mut graph = CommandGraph::new();
@@ -90,6 +110,10 @@ impl<'a> Sequence<'a> {
         // Every row is kept, so its keys can move in the same command.
         let path = (1 << tokens.len()) - 1;
         states.accept(device, &mut graph, &step, &[path])?;
+        if let Some(row) = choice {
+            self.sampler
+                .select(&mut graph, device, &self.scratch.logits, row)?;
+        }
         device.run(&graph)?;
         Ok(())
     }

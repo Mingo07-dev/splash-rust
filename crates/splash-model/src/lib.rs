@@ -7,6 +7,7 @@ pub mod ops;
 pub mod quant;
 pub mod qwen4;
 pub mod reference;
+pub mod sampling;
 pub mod selection;
 
 pub use error::{ModelError, Result};

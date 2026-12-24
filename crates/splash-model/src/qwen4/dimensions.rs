@@ -5,6 +5,7 @@
 
 use splash_gguf::header::Metadata;
 
+use crate::sampling::Sampling;
 use crate::{ModelError, Result};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -47,6 +48,15 @@ pub struct Dimensions {
 /// The tokens that end a text: `<|endoftext|>` and `<|im_end|>` (upstream's
 /// `stopTokens` in `runtime/model/Qwen4Exp.hpp`).
 pub const STOP_TOKENS: [u32; 2] = [248_044, 248_046];
+
+/// How tokens are chosen when a request does not say (upstream's
+/// `QWEN_SAMPLING` in `install/families.py`).
+pub const DEFAULT_SAMPLING: Sampling = Sampling {
+    temperature: 1.0,
+    top_p: 0.95,
+    top_k: 20,
+    ..Sampling::GREEDY
+};
 
 /// Qwen4-35B-A3B, which M6 Cyber derives from.
 pub const QWEN4_35B: Dimensions = Dimensions {

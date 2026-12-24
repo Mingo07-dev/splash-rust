@@ -18,13 +18,21 @@ fn usage() -> &'static str {
      Commands:\n  \
      --version         Print the program name and version\n  \
      gguf-info <path>  Map a GGUF file and summarise it\n  \
-     generate          Continue a text greedily, on the GPU\n\n\
+     generate          Continue a text, on the GPU\n\n\
      Options of generate:\n  \
      --model <path>    GGUF file of the model\n  \
      --prompt <text>   Text to continue, as it is (no chat template)\n  \
      --prompt-file <path>  File of the text instead\n  \
      --max-tokens <n>  Most tokens to write (default 256)\n  \
-     --context <n>     Tokens to make room for (default: what the request needs)"
+     --context <n>     Tokens to make room for (default: what the request needs)\n  \
+     --temperature <x>  0 takes the likeliest token (default 1)\n  \
+     --top-p <x>       Keep the likeliest tokens up to this share (default 0.95)\n  \
+     --top-k <n>       Keep as many of them; 0 keeps all (default 20)\n  \
+     --min-p <x>       Drop those below this share of the likeliest (default 0)\n  \
+     --repetition-penalty <x>  Of tokens in the prompt or output (default 1)\n  \
+     --presence-penalty <x>    Of tokens in the output (default 0)\n  \
+     --frequency-penalty <x>   Of each time they are in it (default 0)\n  \
+     --seed <n>        Of the random numbers (default: a random one)"
 }
 
 /// Prints the `gguf-info` report of the GGUF file at `path`.

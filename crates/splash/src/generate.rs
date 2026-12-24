@@ -1,8 +1,9 @@
-//! `splash generate`: greedy text after a prompt.
+//! `splash generate`: text after a prompt.
 
 use std::borrow::Cow;
 use std::error::Error;
 use std::fs;
+use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Write};
 use std::str::FromStr;
 use std::time::Instant;
@@ -11,9 +12,10 @@ use splash_engine::decode::{Finish, Sequence, generate};
 use splash_gguf::GgufFile;
 use splash_metal::Device;
 use splash_model::qwen4::Dimensions;
-use splash_model::qwen4::dimensions::STOP_TOKENS;
+use splash_model::qwen4::dimensions::{DEFAULT_SAMPLING, STOP_TOKENS};
 use splash_model::qwen4::graph::Model;
 use splash_model::qwen4::kv::KvLayout;
+use splash_model::sampling::Sampling;
 use splash_tokenizer::Tokenizer;
 
 /// Where the text to go on from is.
@@ -37,28 +39,40 @@ impl Prompt {
 }
 
 /// What `splash generate` is asked for.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub struct Options {
     model: String,
     prompt: Prompt,
     max_tokens: usize,
     /// Tokens to make room for; what the request needs if not given.
     context: Option<u32>,
+    sampling: Sampling,
+    /// Of the random numbers; a random one if not given.
+    seed: Option<u64>,
 }
 
 impl Options {
-    /// Reads `--model`, `--prompt` or `--prompt-file`, `--max-tokens` and
-    /// `--context`, each with its value. The last prompt given counts.
+    /// Reads the flags, each with its value. The last prompt given counts, and
+    /// what is not said of the sampling is the model's default.
     pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Self, String> {
         let (mut model, mut prompt, mut max_tokens, mut context) = (None, None, 256, None);
+        let (mut sampling, mut seed) = (DEFAULT_SAMPLING, None);
         while let Some(flag) = args.next() {
             let mut value = || args.next().ok_or(format!("{flag} needs a value"));
             match flag.as_str() {
                 "--model" => model = Some(value()?),
                 "--prompt" => prompt = Some(Prompt::Text(value()?)),
                 "--prompt-file" => prompt = Some(Prompt::File(value()?)),
-                "--max-tokens" => max_tokens = count(&flag, &value()?)?,
-                "--context" => context = Some(count(&flag, &value()?)?),
+                "--max-tokens" => max_tokens = number(&flag, &value()?)?,
+                "--context" => context = Some(number(&flag, &value()?)?),
+                "--temperature" => sampling.temperature = number(&flag, &value()?)?,
+                "--top-p" => sampling.top_p = number(&flag, &value()?)?,
+                "--top-k" => sampling.top_k = number(&flag, &value()?)?,
+                "--min-p" => sampling.min_p = number(&flag, &value()?)?,
+                "--repetition-penalty" => sampling.repetition = number(&flag, &value()?)?,
+                "--presence-penalty" => sampling.presence = number(&flag, &value()?)?,
+                "--frequency-penalty" => sampling.frequency = number(&flag, &value()?)?,
+                "--seed" => seed = Some(number(&flag, &value()?)?),
                 _ => return Err(format!("unknown option {flag}")),
             }
         }
@@ -67,13 +81,15 @@ impl Options {
             prompt: prompt.ok_or("--prompt or --prompt-file is missing")?,
             max_tokens,
             context,
+            sampling: sampling.requested()?,
+            seed,
         })
     }
 }
 
-fn count<T: FromStr>(flag: &str, number: &str) -> Result<T, String> {
-    let parsed = number.parse();
-    parsed.map_err(|_| format!("{flag}: {number} is not a count"))
+fn number<T: FromStr>(flag: &str, text: &str) -> Result<T, String> {
+    let parsed = text.parse();
+    parsed.map_err(|_| format!("{flag}: {text} is not a number it takes"))
 }
 
 /// Tokens to make room for: `context`, or what the request needs, which must
@@ -127,7 +143,11 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
 
     let device = Device::new()?;
     let model = Model::load(&device, &file)?;
-    let mut sequence = Sequence::new(&device, &model, room)?;
+    let seed = options
+        .seed
+        .unwrap_or_else(|| RandomState::new().hash_one(0));
+    let mut sequence =
+        Sequence::new(&device, &model, room)?.with_sampling(options.sampling, seed)?;
 
     let decode = |tokens: &[u32]| tokenizer.decode(tokens, true);
     let mut pending = Pending::default();
@@ -156,8 +176,12 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         Finish::Stop => "stop token",
         Finish::Length => "token limit",
     };
+    let choice = match options.sampling.samples() {
+        true => format!("seed {seed}"),
+        false => "greedy".to_owned(),
+    };
     eprintln!(
-        "prompt: {} tokens in {:.2} s; output: {count} tokens, {:.1} tokens/s after the first; ended by {reason}",
+        "prompt: {} tokens in {:.2} s; output: {count} tokens, {:.1} tokens/s after the first, {choice}; ended by {reason}",
         prompt.len(),
         (first - start).as_secs_f64(),
         f64::from(count - 1).max(0.0) / (end - first).as_secs_f64(),
@@ -180,6 +204,8 @@ mod tests {
             prompt: Prompt::Text("Hi".into()),
             max_tokens: 5,
             context: None,
+            sampling: DEFAULT_SAMPLING,
+            seed: None,
         };
         let args = ["--max-tokens", "5", "--prompt", "Hi", "--model", "m.gguf"];
         assert_eq!(parse(&args), Ok(want));
@@ -226,11 +252,34 @@ mod tests {
             "--prompt or --prompt-file is missing"
         );
         assert_eq!(error(&["--model"]), "--model needs a value");
-        assert_eq!(error(&["--top-k", "1"]), "unknown option --top-k");
+        assert_eq!(error(&["--top", "1"]), "unknown option --top");
         let count = error(&["--max-tokens", "-1"]);
-        assert_eq!(count, "--max-tokens: -1 is not a count");
+        assert_eq!(count, "--max-tokens: -1 is not a number it takes");
         let count = error(&["--context", "4k"]);
-        assert_eq!(count, "--context: 4k is not a count");
+        assert_eq!(count, "--context: 4k is not a number it takes");
+        let hot = error(&["--model", "m", "--prompt", "Hi", "--temperature", "3"]);
+        assert_eq!(hot, "temperature 3 is not in [0, 2]");
+    }
+
+    #[test]
+    fn each_sampling_option_sets_its_field() {
+        let mut args = vec!["--model", "m", "--prompt", "Hi"];
+        args.extend(["--temperature", "0.7", "--top-p", "0.8", "--top-k", "40"]);
+        args.extend(["--min-p", "0.05", "--repetition-penalty", "1.1"]);
+        args.extend(["--presence-penalty", "0.5", "--frequency-penalty", "-0.25"]);
+        args.extend(["--seed", "18446744073709551615"]);
+        let options = parse(&args).unwrap();
+        let want = Sampling {
+            temperature: 0.7,
+            top_p: 0.8,
+            top_k: 40,
+            min_p: 0.05,
+            repetition: 1.1,
+            presence: 0.5,
+            frequency: -0.25,
+        };
+        assert_eq!(options.sampling, want);
+        assert_eq!(options.seed, Some(u64::MAX));
     }
 
     #[test]

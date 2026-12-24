@@ -96,7 +96,7 @@ impl Block {
 
 /// A `SplashTreeRow` as two words: the path to the row, itself included, then
 /// its parent and depth of 16 bits each.
-fn chain_row(row: u32) -> [u32; 2] {
+pub(super) fn chain_row(row: u32) -> [u32; 2] {
     let parent = row.checked_sub(1).unwrap_or(NO_PARENT);
     [(2 << row) - 1, parent | row << 16]
 }

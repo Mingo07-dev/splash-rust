@@ -31,7 +31,7 @@ pub use moe::{MoePlan, MoeScratch, moe_combine, moe_experts, moe_route};
 pub use ngram::{ngram_commit, ngram_convolution, ngram_gate};
 pub use normalization::rms_norm;
 pub use rope::{TARGET_PAIRS, target_rope_tables};
-pub use sampling::{ArgmaxScratch, LaneRows, MAX_LANES, argmax};
+pub use sampling::{LaneRows, MAX_LANES, PENALTY_COUNT, PENALTY_PROMPT, SamplingScratch, select};
 
 use splash_metal::{Buffer, Dispatch, Grid, PipelineKey, Size3};
 

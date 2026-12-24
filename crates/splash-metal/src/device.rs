@@ -7,10 +7,11 @@ use std::sync::Mutex;
 
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::{NSString, NSURL};
+use objc2_foundation::{NSError, NSString, NSURL};
 use objc2_metal::{
-    MTLCommandQueue, MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDataType, MTLDevice,
-    MTLFunction, MTLFunctionConstantValues, MTLGPUFamily, MTLLibrary,
+    MTLCommandQueue, MTLComputePipelineDescriptor, MTLComputePipelineState,
+    MTLCreateSystemDefaultDevice, MTLDataType, MTLDevice, MTLFunction, MTLFunctionConstantValues,
+    MTLGPUFamily, MTLLibrary, MTLPipelineOption,
 };
 
 use crate::buffer::{Buffer, Plain, Storage};
@@ -107,20 +108,38 @@ impl Device {
         Ok(buffer)
     }
 
-    /// The pipeline for `key`, built once and cached.
-    pub(crate) fn pipeline(&self, key: &PipelineKey) -> Result<Pipeline> {
+    /// The pipeline for `key` that takes groups of `threads` threads if the
+    /// device can run them, built once and cached.
+    pub(crate) fn pipeline(&self, key: &PipelineKey, threads: usize) -> Result<Pipeline> {
         let mut pipelines = self.pipelines.lock().expect("pipeline cache poisoned");
-        if let Some(pipeline) = pipelines.get(key) {
+        let takes = |pipeline: &Pipeline| pipeline.maxTotalThreadsPerThreadgroup() >= threads;
+        if let Some(pipeline) = pipelines.get(key).filter(|p| takes(p)) {
             return Ok(pipeline.clone());
         }
         let function = self.function(key)?;
-        let pipeline = self
+        let failed = |error: Retained<NSError>| MetalError::Pipeline {
+            name: key.name.clone(),
+            message: error.localizedDescription().to_string(),
+        };
+        let mut pipeline = self
             .raw
             .newComputePipelineStateWithFunction_error(&function)
-            .map_err(|error| MetalError::Pipeline {
-                name: key.name.clone(),
-                message: error.localizedDescription().to_string(),
-            })?;
+            .map_err(failed)?;
+        // The compiler may give a thread so many registers that fewer threads
+        // fit in a group (576 of a sampling kernel's 1024 on an M1 Max).
+        if !takes(&pipeline) && threads <= self.raw.maxThreadsPerThreadgroup().width {
+            let descriptor = MTLComputePipelineDescriptor::new();
+            descriptor.setComputeFunction(Some(&function));
+            descriptor.setMaxTotalThreadsPerThreadgroup(threads);
+            pipeline = self
+                .raw
+                .newComputePipelineStateWithDescriptor_options_reflection_error(
+                    &descriptor,
+                    MTLPipelineOption::None,
+                    None,
+                )
+                .map_err(failed)?;
+        }
         pipelines.insert(key.clone(), pipeline.clone());
         Ok(pipeline)
     }

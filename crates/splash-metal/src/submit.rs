@@ -114,7 +114,7 @@ impl Device {
             .iter()
             .enumerate()
             .map(|(index, dispatch)| {
-                let pipeline = self.pipeline(&dispatch.pipeline)?;
+                let pipeline = self.pipeline(&dispatch.pipeline, group_threads(dispatch))?;
                 check_dispatch(dispatch, &pipeline).map_err(|message| {
                     MetalError::InvalidDispatch {
                         index,
@@ -202,6 +202,12 @@ impl Drop for Running {
     }
 }
 
+/// Threads of one of the dispatch's groups.
+fn group_threads(dispatch: &Dispatch) -> usize {
+    let threads = &dispatch.threads_per_group;
+    threads.x as usize * threads.y as usize * threads.z as usize
+}
+
 fn check_dispatch(
     dispatch: &Dispatch,
     pipeline: &ProtocolObject<dyn MTLComputePipelineState>,
@@ -216,8 +222,7 @@ fn check_dispatch(
     if addresses > MAX_ADDRESSES {
         return Err(format!("{addresses} addresses, at most {MAX_ADDRESSES}"));
     }
-    let threads = &dispatch.threads_per_group;
-    let total = threads.x as usize * threads.y as usize * threads.z as usize;
+    let total = group_threads(dispatch);
     let limit = pipeline.maxTotalThreadsPerThreadgroup();
     if total == 0 || total > limit {
         return Err(format!(

@@ -12,9 +12,8 @@ use splash_gguf::TensorType;
 use splash_metal::{CommandGraph, Device, Storage};
 use splash_model::float::bf16_round;
 use splash_model::ops::{
-    ArgmaxScratch, HyperMix, HyperOps, HyperScratch, Input, LaneRows, LinearOps, LinearScratch,
-    PACKED_STRIDE, TARGET_PAIRS, Target, argmax, embed_iq4_nl, float_projection, rms_norm,
-    target_rope_tables,
+    HyperMix, HyperOps, HyperScratch, Input, LinearOps, LinearScratch, PACKED_STRIDE, TARGET_PAIRS,
+    Target, embed_iq4_nl, float_projection, rms_norm, target_rope_tables,
 };
 use splash_model::qwen4::Dimensions;
 use splash_model::qwen4::dimensions::QWEN4_35B;
@@ -456,50 +455,4 @@ fn rope_tables_match_the_reference() {
         1e-6,
     );
     assert_close("sines", &sine.read::<f32>().unwrap(), &sines, 0.0, 1e-6);
-}
-
-#[test]
-fn argmax_takes_the_lowest_of_equal_logits_in_every_lane() {
-    let device = Device::new().unwrap();
-    let vocabulary = QWEN4_35B.vocabulary as usize;
-    let rows = 4;
-    let mut logits = sample(rows, vocabulary, 5.0);
-    // Ties inside a shard, across shards and at both ends of a row.
-    for (row, ties) in [
-        vec![70_001, 70_002],
-        vec![9, 200_000],
-        vec![0, vocabulary - 1],
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        for index in ties {
-            logits[row * vocabulary + index] = 9.0;
-        }
-    }
-    let lanes = [
-        LaneRows { first: 0, rows: 1 },
-        LaneRows { first: 1, rows: 3 },
-    ];
-    let tokens = device.buffer(rows * 4, Storage::Shared).unwrap();
-    let scratch = ArgmaxScratch::new(&device, rows as u32).unwrap();
-    let input = device.buffer_with(&logits).unwrap();
-    let mut graph = CommandGraph::new();
-    argmax(
-        &mut graph,
-        &device,
-        &input,
-        &tokens,
-        &lanes,
-        QWEN4_35B.vocabulary,
-        &scratch,
-    )
-    .unwrap();
-    device.run(&graph).unwrap();
-    let want: Vec<u32> = logits
-        .chunks_exact(vocabulary)
-        .map(reference::argmax)
-        .collect();
-    assert_eq!(want[..3], [70_001, 9, 0]);
-    assert_eq!(tokens.read::<u32>().unwrap(), want);
 }
