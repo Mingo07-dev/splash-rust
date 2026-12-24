@@ -7,7 +7,7 @@
 //! two cells a lane.
 
 use splash_gguf::header::Metadata;
-use splash_gguf::{GgufFile, TensorType};
+use splash_gguf::{GgufFile, TensorType, prefetch};
 use splash_metal::{Buffer, CommandGraph, Device, Storage};
 
 use super::Dimensions;
@@ -143,9 +143,11 @@ impl<'a> PleTable<'a> {
         })
     }
 
-    /// The table's `rows` one after another, as stored.
+    /// The table's `rows` one after another, as stored. They lie far apart in
+    /// a table mostly still on the disk, so they are all asked for first.
     fn gather(&self, rows: &[u64]) -> Vec<u8> {
         let row = |&row: &u64| &self.bytes[row as usize * self.row_bytes..][..self.row_bytes];
+        rows.iter().map(row).for_each(prefetch);
         rows.iter().flat_map(row).copied().collect()
     }
 }

@@ -12,7 +12,7 @@ mod test_support;
 
 pub use crate::dequant::{dequantize, dequantize_to_vec};
 pub use crate::error::{GgufError, Result};
-pub use crate::file::{GgufFile, TensorView};
+pub use crate::file::{GgufFile, TensorView, prefetch};
 pub use crate::header::{Header, Metadata, Value, ValueType, parse_header};
 pub use crate::tensor::{TensorIndex, TensorInfo, parse_tensor_infos};
 pub use crate::tensor_type::TensorType;

@@ -95,6 +95,18 @@ impl std::fmt::Debug for GgufFile {
     }
 }
 
+/// Asks the system to read `bytes` of a mapped file from the disk, without
+/// waiting for them: many far apart come together, not one after another as
+/// they are touched. Only a hint: a refusal is ignored.
+pub fn prefetch(bytes: &[u8]) {
+    // SAFETY: `MADV_WILLNEED` changes neither the memory's contents nor its
+    // access, and the range is that of a live slice.
+    unsafe {
+        let start = bytes.as_ptr().cast_mut().cast();
+        libc::madvise(start, bytes.len(), libc::MADV_WILLNEED);
+    }
+}
+
 /// Maps a failure to read or map `path` to a crate error.
 fn io_error(path: &Path, err: std::io::Error) -> GgufError {
     GgufError::Io(format!("{}: {err}", path.display()))
