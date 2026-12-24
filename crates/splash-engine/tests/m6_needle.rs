@@ -1,4 +1,4 @@
-//! One fact in a haystack of 128K tokens, asked for after it.
+//! One fact in a haystack of up to 512K tokens, asked for after it.
 //!
 //! Run: `SPLASH_RUST_M6_GGUF=<path> cargo test -p splash-engine --release
 //! --test m6_needle -- --ignored --nocapture`, with the ids of
@@ -19,13 +19,12 @@ use splash_model::qwen4::dimensions::STOP_TOKENS;
 use splash_model::qwen4::graph::Model;
 use splash_tokenizer::{ChatTemplate, RenderOptions, Tokenizer};
 
-/// Tokens of a prompt and its answer.
-const CONTEXT: usize = 131_072;
+/// Tokens of a prompt and its answer, and where in the haystack the fact is,
+/// in percent.
+const CASES: [(usize, usize); 4] = [(131_072, 10), (131_072, 50), (131_072, 90), (524_288, 50)];
 const ANSWER: usize = 32;
 /// Room for the chat's turns, the fact and the question.
 const FRAME: usize = 160;
-/// Where in the haystack the fact is, in percent.
-const DEPTHS: [usize; 3] = [10, 50, 90];
 const CODE: &str = "748215";
 const FACT: &str = "The access code of the lighthouse at Porto Vento is 748215.";
 const QUESTION: &str = "What is the access code of the lighthouse at Porto Vento? \
@@ -57,7 +56,7 @@ fn ask(template: &ChatTemplate, haystack: &str) -> String {
 
 #[test]
 #[ignore = "needs the M6 GGUF (SPLASH_RUST_M6_GGUF)"]
-fn a_fact_is_found_at_every_depth_of_128k_tokens() {
+fn a_fact_is_found_in_a_long_haystack() {
     let path = std::env::var("SPLASH_RUST_M6_GGUF").expect("set SPLASH_RUST_M6_GGUF");
     let file = GgufFile::open(&path).expect("the M6 GGUF opens");
     let metadata = &file.header().metadata;
@@ -65,21 +64,20 @@ fn a_fact_is_found_at_every_depth_of_128k_tokens() {
     let template = ChatTemplate::from_metadata(metadata).unwrap();
     let bytes = std::fs::read(format!("{FOLDER}/ids.u32")).expect("the ids of dump_long.py");
     let ids = bytes.as_chunks().0.iter().map(|&id| u32::from_le_bytes(id));
-    let ids: Vec<u32> = ids.take(CONTEXT - ANSWER - FRAME).collect();
-    let haystack = tokenizer.decode(&ids, true);
-    assert!(!haystack.contains(CODE), "the haystack has the code");
-    let prompts = DEPTHS.map(|depth| {
+    let ids: Vec<u32> = ids.collect();
+    let prompts = CASES.map(|(context, depth)| {
+        let room = context - ANSWER;
+        let haystack = tokenizer.decode(&ids[..room - FRAME], true);
+        assert!(!haystack.contains(CODE), "the haystack has the code");
         let prompt = tokenizer.encode(&ask(&template, &hide(&haystack, depth)), true);
-        let room = CONTEXT - ANSWER;
         assert!(prompt.len() <= room, "{} tokens", prompt.len());
         assert!(prompt.len() > room - FRAME, "{} tokens", prompt.len());
         prompt
     });
-    let named: Vec<Value> = DEPTHS
-        .iter()
-        .zip(&prompts)
-        .map(|(depth, ids)| json!({"depth": depth, "code": CODE, "ids": ids}))
-        .collect();
+    let named = CASES.iter().zip(&prompts).map(
+        |((context, depth), ids)| json!({"context": context, "depth": depth, "code": CODE, "ids": ids}),
+    );
+    let named: Vec<Value> = named.collect();
     std::fs::write(
         format!("{FOLDER}/needle.json"),
         serde_json::to_string(&named).unwrap(),
@@ -89,8 +87,8 @@ fn a_fact_is_found_at_every_depth_of_128k_tokens() {
     let device = Device::new().unwrap();
     let model = Model::load(&device, &file).unwrap();
     let mut answers = Vec::new();
-    for (depth, prompt) in DEPTHS.iter().zip(&prompts) {
-        let mut sequence = Sequence::new(&device, &model, CONTEXT as u32).unwrap();
+    for ((context, depth), prompt) in CASES.iter().zip(&prompts) {
+        let mut sequence = Sequence::new(&device, &model, *context as u32).unwrap();
         let mut got = Vec::new();
         let start = Instant::now();
         let feed = |tokens: &[u32]| sequence.feed(tokens);
@@ -104,7 +102,10 @@ fn a_fact_is_found_at_every_depth_of_128k_tokens() {
         );
         answers.push(answer);
     }
-    for (depth, answer) in DEPTHS.iter().zip(&answers) {
-        assert!(answer.contains(CODE), "depth {depth} %: {answer:?}");
+    for ((context, depth), answer) in CASES.iter().zip(&answers) {
+        assert!(
+            answer.contains(CODE),
+            "{context} tokens, {depth} %: {answer:?}"
+        );
     }
 }

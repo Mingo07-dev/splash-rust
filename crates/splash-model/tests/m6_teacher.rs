@@ -35,6 +35,15 @@ const ROWS_A_MISS: usize = 20;
 /// What macOS may give a command buffer, with room to spare.
 const LONGEST_BUFFER: Duration = Duration::from_secs(2);
 
+/// The long texts, by the tokens before their last row.
+const LONG_TEXTS: [&str; 6] = [
+    "end_4096",
+    "end_8192",
+    "end_32768",
+    "end_131072",
+    "end_262144",
+    "end_524288",
+];
 /// Every text of the oracle.
 const TEXTS: [&str; 20] = [
     "chat_canary_think",
@@ -167,7 +176,7 @@ fn check_logits(name: &str, text: &Teacher, rows: &[Vec<f32>], bound: f64) -> us
 fn check_long_texts(m6: &M6, model: &Model) {
     let device = &m6.device;
     let vocabulary = model.dims.vocabulary as usize;
-    for name in ["end_4096", "end_8192", "end_32768", "end_131072"] {
+    for name in LONG_TEXTS {
         let text = Teacher::read("long", name);
         let ids = &text.ids[..text.prompt - 1 + text.top.len()];
         let (prompt, forced) = ids.split_at(text.prompt);

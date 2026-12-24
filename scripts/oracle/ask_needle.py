@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ask splash-m1 (LLMBar, on loopback) for the fact in the 128K needle prompts.
+"""Ask splash-m1 (LLMBar, on loopback) for the fact in the needle prompts.
 
 Run the ``m6_needle`` test first: it leaves its prompts in gitignored
 ``testdata/oracle/long/needle.json``. Each prompt goes out as ids, at temperature 0 and with
@@ -62,7 +62,8 @@ def main() -> None:
         found = prompt["code"] in answer
         missed += not found
         print(
-            f"depth {prompt['depth']} %: {len(prompt['ids'])} tokens, {answer!r}, "
+            f"{prompt['context']} tokens of context, depth {prompt['depth']} %: "
+            f"{len(prompt['ids'])} tokens, {answer!r}, "
             f"{'found' if found else 'MISSED'} in {time.monotonic() - start:.0f} s"
         )
     if missed:

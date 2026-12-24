@@ -3,8 +3,9 @@
 //!
 //! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
 //! runtime/metal/abi/KvExtent.h, runtime/ops/PageStorage.cpp and
-//! runtime/ops/BlockIndexer.cpp (Apache-2.0; see NOTICE). Changes: one extent
-//! of bf16 pages, of which each lane owns a run.
+//! runtime/ops/BlockIndexer.cpp (Apache-2.0; see NOTICE). Changes: equal
+//! extents of bf16 pages, all there from the start, of which each lane owns a
+//! run.
 //!
 //! A step writes its rows' keys and values in their positions' slots before it
 //! attends. A lane's rows follow one another, so those it accepts are already
@@ -28,14 +29,19 @@ const ADDRESS_ALIGNMENT: u64 = 16 * 1024;
 /// The most pages of an extent, whose index the low bits of an entry hold
 /// (`SPLASH_KV_PAGE_INDEX_BITS`).
 const MAX_EXTENT_PAGES: u32 = 1 << 14;
+/// The most tokens of a lane. The model's own window is twice as long, but
+/// nothing past these was ever checked.
+pub const MOST_TOKENS: u32 = 1 << 19;
 const BF16: usize = 2;
 
-/// Where the pages of the attention layers are in the extent, in bytes: each
+/// Where the pages of the attention layers are in their extent, in bytes: each
 /// layer's keys, then its values, `[page][head][token][dimension]`; after all
 /// layers' the indexer's keys, `[layer][page][block][dimension]`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KvLayout {
     pub layers: u32,
+    /// Extents of as many pages, which the lanes' pages fill in turn.
+    pub extents: u32,
     pub extent_pages: u32,
     /// A page of keys, or of values, of a layer.
     pub page_bytes: usize,
@@ -49,12 +55,17 @@ pub struct KvLayout {
 }
 
 impl KvLayout {
+    /// For at least `pages` pages, in as few extents as reach them.
     pub fn new(dims: &Dimensions, pages: u32) -> Self {
         let index_key = dims.indexer_head as usize * BF16;
+        let layers = dims.attention_layers();
+        let page_bytes = (PAGE_TOKENS * dims.kv_width()) as usize * BF16;
+        let extents = pages.div_ceil(most_extent_pages(layers, page_bytes)).max(1);
         Self {
-            layers: dims.attention_layers(),
-            extent_pages: pages.next_multiple_of(EXTENT_PAGES),
-            page_bytes: (PAGE_TOKENS * dims.kv_width()) as usize * BF16,
+            layers,
+            extents,
+            extent_pages: pages.div_ceil(extents).next_multiple_of(EXTENT_PAGES),
+            page_bytes,
             index_page_bytes: (PAGE_TOKENS / dims.block_tokens) as usize * index_key,
             pending_bytes: (dims.block_tokens - 1) as usize * index_key,
             block_tokens: dims.block_tokens,
@@ -90,23 +101,14 @@ impl KvLayout {
             + page as usize * self.index_page_bytes
     }
 
-    fn bytes(&self) -> usize {
+    /// The extent that holds a page of the lanes', and which of its pages it is.
+    pub fn place(&self, page: u32) -> (usize, u32) {
+        let extent = page / self.extent_pages;
+        (extent as usize, page % self.extent_pages)
+    }
+
+    fn extent_bytes(&self) -> usize {
         self.index(self.layers, 0)
-    }
-
-    /// Whether the kernels reach every page: they take a layer's offset in 32
-    /// bits, and a page's index in the low bits of its entry.
-    fn addressable(&self) -> bool {
-        self.extent_pages <= MAX_EXTENT_PAGES
-            && u32::try_from(self.keys(self.layers - 1, 0)).is_ok()
-    }
-
-    /// The most tokens of an extent whose every page the kernels reach.
-    pub fn most_tokens(dims: &Dimensions) -> u32 {
-        let extents = (1..=MAX_EXTENT_PAGES / EXTENT_PAGES).rev();
-        let mut pages = extents.map(|extents| extents * EXTENT_PAGES);
-        let most = pages.find(|&pages| Self::new(dims, pages).addressable());
-        most.unwrap_or(0) * PAGE_TOKENS
     }
 
     pub(crate) fn kv_layer(&self, layer: u32) -> KvLayer {
@@ -115,6 +117,18 @@ impl KvLayout {
             offset: self.keys(layer, 0) as u32,
         }
     }
+}
+
+/// The most pages of an extent whose every page the kernels reach: they take a
+/// layer's offset in 32 bits, and a page's index in the low bits of its entry.
+fn most_extent_pages(layers: u32, page_bytes: usize) -> u32 {
+    let before_last = 2 * (layers as usize - 1) * page_bytes;
+    let pages = (u32::MAX as usize)
+        .checked_div(before_last)
+        .map_or(MAX_EXTENT_PAGES, |most| {
+            most.min(MAX_EXTENT_PAGES as usize) as u32
+        });
+    pages / EXTENT_PAGES * EXTENT_PAGES
 }
 
 /// One lane's part of a step.
@@ -137,7 +151,7 @@ pub struct KvLaneStep {
 #[derive(Clone, Debug)]
 pub struct KvStep {
     pub layout: KvLayout,
-    pub extent: Buffer,
+    pub extents: Vec<Buffer>,
     pub lane_pages: u32,
     pub block: Block,
     pub lanes: Vec<KvLaneStep>,
@@ -172,6 +186,13 @@ impl KvStep {
         );
     }
 
+    /// Declares the pages, which the kernels reach through the lanes' tables.
+    pub(crate) fn reach_pages(&self, graph: &mut CommandGraph) {
+        for extent in &self.extents {
+            graph.reach(extent);
+        }
+    }
+
     /// Tokens of the longest lane, the step's rows with them.
     pub fn most_tokens(&self) -> u32 {
         let lanes = self.lanes.iter().zip(self.block.lanes());
@@ -202,7 +223,7 @@ struct Lane {
 #[derive(Debug)]
 pub struct KvStates {
     layout: KvLayout,
-    extent: Buffer,
+    extents: Vec<Buffer>,
     lane_pages: u32,
     lanes: Vec<Lane>,
     inverse_frequencies: Buffer,
@@ -237,33 +258,38 @@ impl RowBuffers {
 }
 
 impl KvStates {
-    /// Lanes of up to `tokens` tokens each, all in one extent.
+    /// Lanes of up to `tokens` tokens each.
     pub fn new(device: &Device, dims: &Dimensions, lanes: usize, tokens: u32) -> Result<Self> {
         let refused = || {
             ModelError::Unsupported(format!(
                 "attention states of {lanes} lanes of {tokens} tokens"
             ))
         };
-        if dims.block_tokens != 4 || tokens == 0 || !(1..=MAX_LANES).contains(&lanes) {
+        let holds = (1..=MOST_TOKENS).contains(&tokens) && (1..=MAX_LANES).contains(&lanes);
+        if dims.block_tokens != 4 || !holds {
             return Err(refused());
         }
         let lane_pages = tokens.div_ceil(PAGE_TOKENS);
         let layout = KvLayout::new(dims, lane_pages * lanes as u32);
-        if !layout.addressable() {
-            return Err(refused());
-        }
         // Shared storage starts zeroed.
         let shared = |bytes: usize| device.buffer(bytes, Storage::Shared);
-        let extent = shared(layout.bytes())?;
-        let address = extent.gpu_address();
-        if !address.is_multiple_of(ADDRESS_ALIGNMENT) {
+        let extents = (0..layout.extents).map(|_| shared(layout.extent_bytes()));
+        let extents: Vec<Buffer> = extents.collect::<std::result::Result<_, _>>()?;
+        let addresses: Vec<u64> = extents.iter().map(Buffer::gpu_address).collect();
+        if let Some(address) = addresses
+            .iter()
+            .find(|a| !a.is_multiple_of(ADDRESS_ALIGNMENT))
+        {
             return Err(ModelError::Unsupported(format!(
                 "an extent at {address:#x}"
             )));
         }
         let table = |lane: usize, plane: usize| {
             let first = lane as u32 * lane_pages;
-            let entry = |page: u32| (address + plane as u64) | u64::from(page);
+            let entry = |page: u32| {
+                let (extent, page) = layout.place(page);
+                (addresses[extent] + plane as u64) | u64::from(page)
+            };
             let entries: Vec<u64> = (first..first + lane_pages).map(entry).collect();
             device.buffer_with(&entries)
         };
@@ -284,7 +310,7 @@ impl KvStates {
             lanes: (0..lanes).map(lane).collect::<Result<_>>()?,
             inverse_frequencies: device.buffer_with(&dims.inverse_frequencies())?,
             rows: RowBuffers::new(device, &layout, lanes as u32 * MAX_BLOCK_ROWS)?,
-            extent,
+            extents,
         })
     }
 
@@ -370,7 +396,7 @@ impl KvStates {
         }
         Ok(KvStep {
             layout: self.layout,
-            extent: self.extent.clone(),
+            extents: self.extents.clone(),
             lane_pages: self.lane_pages,
             lanes: steps,
             layer_rows: buffers.rows,
@@ -428,7 +454,8 @@ mod tests {
     #[test]
     fn the_layers_parts_follow_each_other() {
         let layout = KvLayout::new(&QWEN4_35B, 3);
-        assert_eq!((layout.layers, layout.extent_pages), (10, 32));
+        assert_eq!((layout.layers, layout.extents), (10, 1));
+        assert_eq!(layout.extent_pages, 32);
         assert_eq!(layout.page_bytes, 2 * 32 * 256 * 2);
         assert_eq!(layout.values(0, 0), 32 * 32768);
         assert_eq!(layout.keys(1, 2), 32 * 65536 + 2 * 32768);
@@ -449,8 +476,7 @@ mod tests {
         const KEYS: u64 = 0;
         const VALUES: u64 = 2;
         let layout = KvLayout::new(&QWEN4_35B, 131_072 / PAGE_TOKENS);
-        assert_eq!(layout.extent_pages, 4096);
-        assert!(layout.addressable());
+        assert_eq!((layout.extents, layout.extent_pages), (1, 4096));
         for layer in 0..layout.layers {
             let want = |tensor, page| upstream_offset(4096, 32768, layer.into(), tensor, page);
             assert_eq!(u64::from(layout.kv_layer(layer).offset), want(KEYS, 0));
@@ -463,17 +489,32 @@ mod tests {
 
     #[test]
     fn an_extent_ends_where_a_layers_offset_does_not_fit() {
-        // The last layer's keys start after 18 regions of 32 KiB pages.
-        assert!(KvLayout::new(&QWEN4_35B, 7264).addressable());
-        assert_eq!(KvLayout::most_tokens(&QWEN4_35B), 7264 * PAGE_TOKENS);
-        assert!(!KvLayout::new(&QWEN4_35B, 7296).addressable());
-        // With fewer layers, where a page's index does not.
-        let short = Dimensions {
-            layers: 4,
-            ..QWEN4_35B
+        let extents = |dims: &Dimensions, pages: u32| {
+            let layout = KvLayout::new(dims, pages);
+            assert!(layout.extents * layout.extent_pages >= pages);
+            assert!(u32::try_from(layout.keys(layout.layers - 1, 0)).is_ok());
+            (layout.extents, layout.extent_pages)
         };
-        assert!(KvLayout::new(&short, 1 << 14).addressable());
-        assert!(!KvLayout::new(&short, (1 << 14) + 1).addressable());
+        // The last layer's keys start after 18 regions of 32 KiB pages.
+        assert_eq!(extents(&QWEN4_35B, 7264), (1, 7264));
+        assert_eq!(extents(&QWEN4_35B, 7265), (2, 3648));
+        assert_eq!(extents(&QWEN4_35B, MOST_TOKENS / PAGE_TOKENS), (3, 5472));
+        // With fewer layers, where a page's index does not.
+        for layers in [4, 8] {
+            let short = Dimensions {
+                layers,
+                ..QWEN4_35B
+            };
+            assert_eq!(extents(&short, 1 << 14), (1, 1 << 14));
+            assert_eq!(extents(&short, (1 << 14) + 1), (2, (1 << 13) + 32));
+        }
+    }
+
+    #[test]
+    fn a_page_is_in_one_extent() {
+        let layout = KvLayout::new(&QWEN4_35B, MOST_TOKENS / PAGE_TOKENS);
+        let places = [0, 5471, 5472, 10_944, 16_383].map(|page| layout.place(page));
+        assert_eq!(places, [(0, 0), (0, 5471), (1, 0), (2, 0), (2, 5439)]);
     }
 
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -534,7 +575,7 @@ mod tests {
             let index = |page: u32| {
                 let layout = &step.layout;
                 let at = layout.index(layer as u32, page);
-                let page = step.extent.view(at, layout.index_page_bytes);
+                let page = step.extents[0].view(at, layout.index_page_bytes);
                 firsts(&page.unwrap())
             };
             // Lane 1's pages come after lane 0's two.
@@ -597,13 +638,22 @@ mod tests {
         #[test]
         fn a_long_context_has_a_page_entry_every_32_tokens() {
             let device = Device::new().unwrap();
-            let states = KvStates::new(&device, &QWEN4_35B, 1, 131_072).unwrap();
-            let entries: Vec<u64> = states.lanes[0].pages.read().unwrap();
-            let address = states.extent.gpu_address();
-            assert_eq!(entries.len(), 4096);
-            assert_eq!(entries[4095], address + 4095);
-            assert_eq!(states.extent.len(), 4096 * (10 * 65536 + 10 * 2048));
-            for (lanes, tokens) in [(1, 0), (1, 262_144), (2, 131_072), (1, u32::MAX)] {
+            let states = KvStates::new(&device, &QWEN4_35B, 1, MOST_TOKENS).unwrap();
+            let plane = states.layout.index_plane() as u64;
+            let lane = &states.lanes[0];
+            for (table, plane) in [(&lane.pages, 0), (&lane.index_pages, plane)] {
+                let entries: Vec<u64> = table.read().unwrap();
+                assert_eq!(entries.len(), 16_384);
+                for (page, extent, of_extent) in [(5471, 0, 5471), (5472, 1, 0), (16_383, 2, 5439)]
+                {
+                    let address = states.extents[extent].gpu_address() + plane;
+                    assert_eq!(entries[page], address + of_extent, "page {page}");
+                }
+            }
+            for extent in &states.extents {
+                assert_eq!(extent.len(), 5472 * (10 * 65536 + 10 * 2048));
+            }
+            for (lanes, tokens) in [(1, 0), (0, 32), (1, MOST_TOKENS + 1), (1, u32::MAX)] {
                 let refused = KvStates::new(&device, &QWEN4_35B, lanes, tokens);
                 assert!(refused.is_err(), "{lanes} lanes of {tokens} tokens");
             }

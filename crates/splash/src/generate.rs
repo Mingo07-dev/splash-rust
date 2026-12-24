@@ -11,10 +11,9 @@ use std::time::Instant;
 use splash_engine::decode::{Finish, Sequence, generate};
 use splash_gguf::GgufFile;
 use splash_metal::Device;
-use splash_model::qwen4::Dimensions;
 use splash_model::qwen4::dimensions::{DEFAULT_SAMPLING, STOP_TOKENS};
 use splash_model::qwen4::graph::Model;
-use splash_model::qwen4::kv::KvLayout;
+use splash_model::qwen4::kv::MOST_TOKENS;
 use splash_model::sampling::Sampling;
 use splash_tokenizer::Tokenizer;
 
@@ -138,8 +137,12 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     if prompt.is_empty() {
         return Err("the prompt is empty".into());
     }
-    let most = KvLayout::most_tokens(&Dimensions::from_metadata(metadata)?);
-    let room = capacity(prompt.len(), options.max_tokens, options.context, most)?;
+    let room = capacity(
+        prompt.len(),
+        options.max_tokens,
+        options.context,
+        MOST_TOKENS,
+    )?;
 
     let device = Device::new()?;
     let model = Model::load(&device, &file)?;

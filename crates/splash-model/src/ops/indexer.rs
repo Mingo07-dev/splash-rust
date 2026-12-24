@@ -4,12 +4,12 @@
 //! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
 //! runtime/ops/BlockIndexer.cpp (`addProject`, `addTreePool`, `addCommit`,
 //! `addPool`, `addPending`, `addSelect`, `addTreeProjectPool` and
-//! `addTreeSelect`; Apache-2.0; see NOTICE). Changes: a row's selection is
-//! never sharded.
+//! `addTreeSelect`; Apache-2.0; see NOTICE). Changes: whether decode rows share
+//! a selection among many groups follows from the scratch's capacity.
 
 use splash_metal::{Buffer, CommandGraph, Device, PipelineKey, Size3, Storage};
 
-use super::{GROUP_THREADS, MAX_LANES, dispatch, lane_bindings};
+use super::{GROUP_THREADS, MAX_BLOCK_ROWS, MAX_LANES, dispatch, lane_bindings};
 use crate::qwen4::kv::{KvLaneStep, KvStep};
 use crate::qwen4::weights::{AttentionWeights, Floats};
 use crate::{ModelError, Result};
@@ -24,6 +24,14 @@ const BLOCK_TOKENS: u32 = 4;
 const SCORE_ROWS: u32 = 8;
 const SCORE_BLOCKS: u32 = 32;
 const SELECT_THREADS: u32 = 1024;
+/// Past this many blocks (131,072 tokens) many groups, the shards, share the
+/// selection of a decode row; before it the extra dispatches cost more.
+const SHARDED_BLOCKS: u32 = 1 << 15;
+const MAX_SHARDS: u32 = 8;
+const SHARD_THREADS: u32 = 256;
+/// `BLOCK_INDEXER_SELECT_SCRATCH_ROW_BYTES`: a histogram of 2048 bins a shard,
+/// 32 bytes of counts and 8192 candidates of a score and a block.
+const SHARD_SCRATCH: u32 = MAX_SHARDS * 2048 * 4 + 32 + 8192 * 8;
 /// Rows of a tile of the attention, and how many blocks past a row's open one
 /// the tile's list reads its mask.
 const TILE_ROWS: u32 = 8;
@@ -46,6 +54,16 @@ const fn mask_words(tokens: u32) -> u32 {
 pub fn prompt_score_rows(tokens: u32) -> u32 {
     let rows = WINDOW_SCORE_ROWS * mask_words(WINDOW_TOKENS) / mask_words(tokens);
     (rows / SCORE_ROWS).max(1) * SCORE_ROWS
+}
+
+/// Groups that share the selection of each decode row, of lanes of up to
+/// `history` blocks: fewer the more rows there are to select for.
+fn select_shards(history: u32, lane_rows: u32, lanes: u32) -> u32 {
+    if history <= SHARDED_BLOCKS {
+        return 1;
+    }
+    let by_rows = (64 / (lane_rows * lanes)).max(2);
+    by_rows.min(history / 1024).min(MAX_SHARDS)
 }
 
 /// `BlockIndexerProjectParams`.
@@ -151,6 +169,9 @@ pub struct SelectionScratch {
     pub masks: Buffer,
     /// The rows of its lane each decode row attends, a u32 mask.
     pub row_masks: Buffer,
+    /// What the shards of a decode row's selection share, of lanes that need
+    /// them.
+    shards: Option<Buffer>,
     rows: u32,
     score_rows: u32,
     mask_words: u32,
@@ -169,11 +190,15 @@ impl SelectionScratch {
         let score_rows = score_rows.min(rows);
         let shared =
             |rows: u32, bytes: u32| device.buffer(rows as usize * bytes as usize, Storage::Shared);
+        let sharded = tokens / BLOCK_TOKENS > SHARDED_BLOCKS;
+        let decode_rows = rows.min(MAX_LANES as u32 * MAX_BLOCK_ROWS);
+        let shards = sharded.then(|| shared(decode_rows, SHARD_SCRATCH));
         Ok(Self {
             queries: shared(rows, HEADS * DIMENSION * 2)?,
             scores: shared(score_rows, mask_words * WORD_BITS * 4)?,
             masks: shared(rows, mask_words * 4)?,
             row_masks: shared(rows, 4)?,
+            shards: shards.transpose()?,
             rows,
             score_rows,
             mask_words,
@@ -251,7 +276,7 @@ pub fn indexer_select(
     let index_offset = index_offset(step, layer)?;
     let (first_position, rows) = (lane.committed, step.block.rows());
     let blocks = (first_position + rows) / BLOCK_TOKENS;
-    graph.reach(&step.extent);
+    step.reach_pages(graph);
     for row_offset in (0..rows).step_by(selection.score_rows as usize) {
         let params = SequenceParams {
             first_position,
@@ -311,13 +336,6 @@ pub fn indexer_select_rows(
             "a decode selection of {rows} rows"
         )));
     }
-    let params = TreeParams {
-        top_blocks,
-        mask_words: selection.mask_words,
-        score_stride: selection.mask_words * WORD_BITS,
-        index_offset: index_offset(step, layer)?,
-        ..TreeParams::new(step)
-    };
     let SelectionScratch {
         queries,
         scores,
@@ -328,6 +346,18 @@ pub fn indexer_select_rows(
     let (tree, lane_rows) = (&step.block.tree, &step.block.lane_rows);
     let history = step.lanes.iter().map(|l| l.committed / BLOCK_TOKENS);
     let history = history.max().unwrap_or(0);
+    let (lanes, most_rows) = (step.lanes.len() as u32, step.block.most_rows());
+    let shards = selection.shards.as_ref();
+    let shards = shards.map(|scratch| (scratch, select_shards(history, most_rows, lanes)));
+    let shards = shards.filter(|&(_, count)| count > 1);
+    let params = TreeParams {
+        top_blocks,
+        mask_words: selection.mask_words,
+        score_stride: selection.mask_words * WORD_BITS,
+        index_offset: index_offset(step, layer)?,
+        select_shards: shards.map_or(1, |(_, count)| count),
+        ..TreeParams::new(step)
+    };
 
     let block_keys = step.layer_keys(&step.block_keys, layer)?;
     let mut buffers = [queries, &block_keys, tree, lane_rows]
@@ -335,7 +365,7 @@ pub fn indexer_select_rows(
         .to_vec();
     buffers.extend(lanes_of(step, |l| &l.index_pages));
     buffers.push(scores.clone());
-    graph.reach(&step.extent);
+    step.reach_pages(graph);
     graph.push(dispatch(
         PipelineKey::new("block_indexer_score_tree_sgf"),
         buffers,
@@ -343,20 +373,49 @@ pub fn indexer_select_rows(
         // The last tile of blocks is of those the rows end.
         Size3::new(
             history.div_ceil(SCORE_BLOCKS) + 1,
-            step.block.most_rows().div_ceil(SCORE_ROWS),
-            params.lanes,
+            most_rows.div_ceil(SCORE_ROWS),
+            lanes,
         ),
         GROUP_THREADS,
     ));
-    // The scores stand in for the scratch of a sharded selection.
-    let buffers = [scores, tree, lane_rows, masks, row_masks, scores];
-    graph.push(dispatch(
-        PipelineKey::new("block_indexer_select_tree"),
-        buffers.map(Buffer::clone).to_vec(),
-        &params,
-        Size3::new(step.block.most_rows(), params.lanes, 1),
-        SELECT_THREADS,
-    ));
+    let mut select = |kernel, buffers: &[&Buffer], groups, threads| {
+        let buffers = buffers.iter().copied().cloned().collect();
+        let kernel = PipelineKey::new(kernel);
+        graph.push(dispatch(kernel, buffers, &params, groups, threads));
+    };
+    let of_rows = Size3::new(most_rows, lanes, 1);
+    if let Some((scratch, count)) = shards {
+        let of_shards = Size3::new(count, most_rows, lanes);
+        select(
+            "block_indexer_select_hist_tree",
+            &[scores, tree, lane_rows, scratch],
+            of_shards,
+            SHARD_THREADS,
+        );
+        select(
+            "block_indexer_select_thresh_tree",
+            &[tree, lane_rows, scratch],
+            of_rows,
+            SHARD_THREADS,
+        );
+        select(
+            "block_indexer_select_gather_tree",
+            &[scores, tree, lane_rows, masks, scratch],
+            of_shards,
+            SHARD_THREADS,
+        );
+    }
+    // Without shards the scores stand in for their scratch.
+    let (scratch, threads) = match shards {
+        Some((scratch, _)) => (scratch, SHARD_THREADS),
+        None => (scores, SELECT_THREADS),
+    };
+    select(
+        "block_indexer_select_tree",
+        &[scores, tree, lane_rows, masks, row_masks, scratch],
+        of_rows,
+        threads,
+    );
     Ok(())
 }
 
@@ -497,7 +556,7 @@ pub fn indexer_prompt(
     let ended = |tokens: u32| tokens / layout.block_tokens;
     let blocks = ended(first_position + rows) - ended(first_position);
     if blocks > 0 {
-        graph.reach(&step.extent);
+        step.reach_pages(graph);
         let buffers = [
             &step.blocks,
             &raw_keys,
@@ -550,7 +609,7 @@ pub fn indexer_commit(graph: &mut CommandGraph, step: &KvStep, paths: &Buffer) {
     buffers.extend(lanes_of(step, |l| &l.next_pending));
     buffers.extend(lanes_of(step, |l| &l.index_pages));
     let lanes = step.lanes.len() as u32;
-    graph.reach(&step.extent);
+    step.reach_pages(graph);
     graph.push(dispatch(
         PipelineKey::new("block_indexer_commit"),
         buffers,
@@ -574,10 +633,19 @@ mod tests {
     fn a_prompts_scores_take_no_more_than_the_windows() {
         assert_eq!(prompt_score_rows(WINDOW_TOKENS), 256);
         assert_eq!(prompt_score_rows(2 * WINDOW_TOKENS), 128);
-        for tokens in [1, 2052, 8192, 131_072, 232_448] {
+        for tokens in [1, 2052, 8192, 131_072, 524_288] {
             let rows = prompt_score_rows(tokens);
             assert!(rows >= 256 && rows.is_multiple_of(SCORE_ROWS));
             assert!(rows * mask_words(tokens) <= 256 * mask_words(WINDOW_TOKENS));
         }
+    }
+
+    #[test]
+    fn only_long_histories_are_sharded() {
+        assert_eq!(select_shards(SHARDED_BLOCKS, 1, 1), 1);
+        let long = SHARDED_BLOCKS + 1;
+        let shards = [(1, 1), (8, 1), (16, 1), (16, 2), (16, 8)];
+        let shards = shards.map(|(rows, lanes)| select_shards(long, rows, lanes));
+        assert_eq!(shards, [8, 8, 4, 2, 2]);
     }
 }

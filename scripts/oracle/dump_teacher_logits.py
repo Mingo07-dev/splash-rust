@@ -15,7 +15,7 @@ runs one cold window per END in ``--ends``: ids[0 : END+1], the last ``--rows`` 
 Usage: .venv-oracle/bin/python -I scripts/oracle/dump_teacher_logits.py [--only NAME]
        [--rows 256] [--top 32]
        .venv-oracle/bin/python -I scripts/oracle/dump_teacher_logits.py --long
-       [--ends 4096,8192,32768,131072] [--rows 256] [--top 32]
+       [--ends 4096,8192,32768,131072,262144,524288] [--rows 256] [--top 32]
 """
 
 from __future__ import annotations
@@ -157,11 +157,18 @@ def _long_windows(args: argparse.Namespace, root: Path) -> None:
     ids_all = np.fromfile(LONG_DIR / "ids.u32", dtype="<u4").astype(np.int64).tolist()
     output = LONG_DIR / "teacher"
     output.mkdir(parents=True, exist_ok=True)
+    ends = [end for end in args.ends if not args.only or f"end_{end}" in args.only]
+    # Windows of earlier runs that this one leaves out keep their entries.
+    earlier = output / "summary.json"
     summary: list[dict] = []
-    for end in args.ends:
+    if earlier.exists():
+        rerun = {f"end_{end}" for end in ends}
+        summary = [
+            entry for entry in json.loads(earlier.read_text())["windows"]
+            if entry["name"] not in rerun
+        ]
+    for end in ends:
         name = f"end_{end}"
-        if args.only and name not in args.only:
-            continue
         ids = ids_all[: end + 1]
         try:
             with tempfile.TemporaryDirectory(prefix="teacher-") as directory:
@@ -244,7 +251,7 @@ def main() -> None:
     parser.add_argument("--top", type=int, default=32)
     parser.add_argument("--only", type=str, action="append")
     parser.add_argument("--long", action="store_true", help="windows of the long text")
-    parser.add_argument("--ends", type=str, default="4096,8192,32768,131072")
+    parser.add_argument("--ends", type=str, default="4096,8192,32768,131072,262144,524288")
     args = parser.parse_args()
     if args.gguf is None:
         parser.error("--gguf is required, or set SPLASH_RUST_M6_GGUF")

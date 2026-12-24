@@ -125,7 +125,11 @@ fn stored_history(step: &KvStep, index: u32, lane: usize, tokens: u32) -> Attent
         let page = tensor(index, first_page + token / PAGE_TOKENS);
         let slot = |head: usize| {
             let row = head * PAGE_TOKENS as usize + (token % PAGE_TOKENS) as usize;
-            read_bf16(&step.extent.view(page + row * HEAD * 2, HEAD * 2).unwrap())
+            read_bf16(
+                &step.extents[0]
+                    .view(page + row * HEAD * 2, HEAD * 2)
+                    .unwrap(),
+            )
         };
         (0..KV_HEADS).flat_map(slot).collect()
     };
@@ -225,7 +229,7 @@ fn run(m6: &M6, weights: &AttentionWeights, layer: u32, steps: &[Step]) -> Vec<O
             outcome.lanes.push(LaneOutcome {
                 history: stored_history(&step, index, lane, of_step.committed + rows[lane]),
                 index: view(
-                    &step.extent,
+                    &step.extents[0],
                     layout.index(index, page),
                     blocks * layout.index_key,
                 ),

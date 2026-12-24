@@ -12,10 +12,11 @@ mod common;
 
 use common::*;
 use splash_model::qwen4::graph::{Model, States};
+use splash_model::qwen4::kv::MOST_TOKENS;
 use splash_model::reference::argmax;
 
-/// Tokens of the long context.
-const LONG: u32 = 131_072;
+/// Tokens of the long context, whose pages take three extents.
+const LONG: u32 = MOST_TOKENS;
 /// Mean error of the logits of the same tokens in steps of other sizes, which
 /// take other kernels and round otherwise (0.13 when measured).
 const STEP_ERROR: f32 = 0.4;
@@ -46,7 +47,7 @@ fn logits_after(
 }
 
 /// The dense attention reads up to 2051 tokens, the same in a long context's
-/// extent as in one of their own, and the sparse one reads all of them too.
+/// extents as in one of their own, and the sparse one reads all of them too.
 #[test]
 #[ignore = "needs the M6 GGUF (SPLASH_RUST_M6_GGUF)"]
 fn a_full_dense_history_is_the_same_in_a_long_context() {

@@ -39,7 +39,7 @@ const MAX_SPLITS: u32 = 128;
 /// Threadgroups a KV head's reduction takes.
 const REDUCE_GROUPS: u32 = 64;
 
-/// `SplashKvLayer`: where a layer is in the extent.
+/// `SplashKvLayer`: where a layer is in an extent.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct KvLayer {
@@ -357,7 +357,7 @@ pub fn attention_rows(
     if !fits {
         return Err(ModelError::Unsupported(format!("attention layer {layer}")));
     }
-    graph.reach(&step.extent);
+    step.reach_pages(graph);
     let tables = page_tables(step);
     let lane_rows = &step.block.lane_rows;
     let AttentionScratch {
