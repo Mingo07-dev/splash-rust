@@ -108,7 +108,7 @@ impl Device {
     }
 
     /// Checks every dispatch and resolves its pipeline before anything is encoded.
-    fn prepare(&self, graph: &CommandGraph) -> Result<Vec<Pipeline>> {
+    pub(crate) fn prepare(&self, graph: &CommandGraph) -> Result<Vec<Pipeline>> {
         graph
             .dispatches()
             .iter()
@@ -240,7 +240,7 @@ fn check_dispatch(
     Ok(())
 }
 
-fn encode_dispatch(
+pub(crate) fn encode_dispatch(
     encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
     dispatch: &Dispatch,
     pipeline: &Pipeline,

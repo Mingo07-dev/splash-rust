@@ -10,7 +10,7 @@ repository.workspace = true
 thiserror = "2.0.21"
 block2 = "0.6.2"
 objc2 = "0.6.5"
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSError", "NSString", "NSURL", "NSValue"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSError", "NSRange", "NSString", "NSURL", "NSValue"] }
 objc2-metal = { version = "0.3.2", default-features = false, features = [
     "std",
     "block2",
@@ -21,7 +21,9 @@ objc2-metal = { version = "0.3.2", default-features = false, features = [
     "MTLCommandEncoder",
     "MTLCommandQueue",
     "MTLComputeCommandEncoder",
+    "MTLComputePass",
     "MTLComputePipeline",
+    "MTLCounters",
     "MTLDataType",
     "MTLDevice",
     "MTLFunctionConstantValues",

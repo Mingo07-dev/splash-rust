@@ -10,6 +10,7 @@ mod device;
 mod error;
 mod gpu_cores;
 mod graph;
+mod profile;
 mod submit;
 
 pub use buffer::{Buffer, Plain, Storage};

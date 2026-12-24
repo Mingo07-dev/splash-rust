@@ -81,6 +81,10 @@ impl Device {
         })
     }
 
+    pub(crate) fn raw(&self) -> &ProtocolObject<dyn MTLDevice> {
+        &self.raw
+    }
+
     pub fn capabilities(&self) -> &Capabilities {
         &self.capabilities
     }

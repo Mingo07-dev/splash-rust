@@ -249,3 +249,22 @@ fn the_core_count_is_the_systems() {
     let device = Device::new().unwrap();
     assert_eq!(device.capabilities().gpu_cores.to_string(), cores);
 }
+
+#[test]
+fn a_profile_times_every_dispatch() {
+    let device = Device::new().unwrap();
+    let source = device.buffer_with(&pattern(1 << 20)).unwrap();
+    let destination = device.buffer(2 << 20, Storage::Shared).unwrap();
+    let mut graph = CommandGraph::new();
+    for _ in 0..3 {
+        graph.push(copy_rows(
+            &source,
+            &destination,
+            whole_rows(1 << 10, 1 << 10),
+        ));
+    }
+    let times = device.profile(&graph).unwrap();
+    assert_eq!(times.len(), 3);
+    assert!(times.iter().all(|time| !time.is_zero()), "{times:?}");
+    assert_eq!(destination.read::<u16>().unwrap(), pattern(1 << 20));
+}
