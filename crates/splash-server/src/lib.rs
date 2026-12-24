@@ -1,5 +1,7 @@
 //! Future role: OpenAI-compatible HTTP server.
 
+pub mod output;
+
 /// Name of this crate.
 pub const CRATE_NAME: &str = "splash-server";
 
