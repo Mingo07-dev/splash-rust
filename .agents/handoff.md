@@ -9,8 +9,8 @@ P7: the quality harness (coding, maths, tool calls, refusals) against splash-m1,
 
 ## State
 
-- P3 to P6 are finished, but for P5's speed: 75 tok/s mean greedy on the 20 oracle prompts (70 sampled, 35 without the draft; splash-m1 83.6, goal 100). The run's report: `.agents/autopilot/2026-12-24-p4-to-p6/report.md`.
-- Speed levers left, in `p5-draft.md`'s decisions log: the one-row attention tile past 2K tokens (designed as "lever E"; 7.5-10 ms a cycle at 6000 tokens, nothing on the short prompts); narrower linear tiles (about 4 %). `CYCLE_COSTS` must follow when a step's cost changes.
+- P3 to P6 are finished, but for P5's speed: 77 tok/s mean greedy on the 20 oracle prompts (71 sampled, 36 without the draft; splash-m1 83.6, goal 100). The run's report: `.agents/autopilot/2026-12-24-p4-to-p6/report.md`.
+- Speed lever E (the one-row attention tile) is done: 8.65 ms less on a step of 8 rows at 6000 tokens, 1.3 at 300. Lever left, in `p5-draft.md`'s decisions log: narrower linear tiles (about 4 %). `CYCLE_COSTS` must follow when a step's cost changes.
 - Exact mode (`RowMode::Independent`) is the default of `generate` and `serve`: a row's bits do not depend on its step's other rows (`m6_rows`). The oracle tests keep `RowMode::Shared`, equal to upstream.
 - `splash serve` answers one request at a time and goes on from the last prompt's states. LLMBar has not started it yet: its settings are the user's.
 - The whole suite with the ignored tests takes about 95 min; the long ones are `m6_teacher` (31 min), `m6_needle` (29) and `m6_prefill` (10). `Model::load` takes about 27 GB: one model at a time, LLMBar's included.
@@ -23,7 +23,7 @@ Not investigated:
 - `blk.40` (the MTP block; its attention and MoE tensors are Q5_K) is not covered.
 
 .:
-- Branch: dev; `main` is fast-forwarded to it locally, nothing pushed
+- Branch: dev; `main` and both on GitHub at 400cacc, the commits after it are local
 - Uncommitted: nothing
 
 reference/ clones: untouched, clean.

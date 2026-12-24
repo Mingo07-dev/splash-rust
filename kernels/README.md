@@ -14,5 +14,6 @@
 - Not built: upstream's `host_step.metal` (Metal internals pragma, only used by
   ANE host steps, out of scope).
 - Kernels are rewritten only where a measurement justifies it; a rewritten file
-  says so in its notice.
+  says so in its notice. Our own files (notice "new file") sit beside upstream's:
+  `import-kernels.sh` deletes them, so restore them from git after a sync.
 - Requires the Xcode Metal toolchain (`xcrun -sdk macosx metal --version`).

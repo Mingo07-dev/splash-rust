@@ -36,6 +36,8 @@ const PAGES_PER_SPLIT: u32 = 16;
 /// Splits the tiles of a lane share, and the most of them.
 const SHARED_SPLITS: u32 = 32;
 const MAX_SPLITS: u32 = 128;
+/// Threads of a SIMD group.
+const SIMD_WIDTH: u32 = 32;
 /// Threadgroups a KV head's reduction takes.
 const REDUCE_GROUPS: u32 = 64;
 
@@ -415,12 +417,13 @@ pub fn attention_rows(
     buffers.extend(tables);
     buffers.extend([step.block.tree.clone(), sequence_rows.clone()]);
     buffers.extend([entries, counts, row_masks].map(Buffer::clone));
+    let (split, threads) = split_tile(step.block.by_tree, step.block.sequence_most_rows());
     graph.push(dispatch(
-        PipelineKey::new("attention_bf16_sparse_sgf_kv2_g8_vt"),
+        PipelineKey::new(split),
         buffers,
         &plan.params,
         Size3::new(KV_HEADS * plan.splits, plan.params.tiles, 1),
-        GROUP_THREADS,
+        threads,
     ));
 
     let (to_table, [table, sums]) = match table {
@@ -447,10 +450,29 @@ pub fn attention_rows(
     Ok(())
 }
 
+/// The pipeline of a tile's split, and the threads of its threadgroups. A tile
+/// gives each of its rows a SIMD group; of a row apart, one is enough.
+fn split_tile(by_tree: bool, most_rows: u32) -> (&'static str, u32) {
+    if !by_tree && most_rows == 1 {
+        ("attention_bf16_sparse_row_kv2_g8_vt", SIMD_WIDTH)
+    } else {
+        ("attention_bf16_sparse_sgf_kv2_g8_vt", GROUP_THREADS)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::qwen4::dimensions::QWEN4_35B;
+
+    #[test]
+    fn a_split_of_a_row_apart_is_one_simd_group() {
+        let row = ("attention_bf16_sparse_row_kv2_g8_vt", 32);
+        let tile = ("attention_bf16_sparse_sgf_kv2_g8_vt", 256);
+        assert_eq!(split_tile(false, 1), row);
+        assert_eq!(split_tile(false, 2), tile);
+        assert_eq!(split_tile(true, 1), tile);
+    }
 
     #[test]
     fn a_tile_splits_by_the_blocks_it_reads() {

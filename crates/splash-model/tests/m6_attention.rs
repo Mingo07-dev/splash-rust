@@ -11,7 +11,7 @@ use std::ops::Range;
 
 use common::*;
 use splash_metal::Buffer;
-use splash_model::ops::{ATTENTION_PACKED, Block, LinearOps, SelectionScratch};
+use splash_model::ops::{ATTENTION_PACKED, Block, LinearOps, MAX_PROMPT_ROWS, SelectionScratch};
 use splash_model::qwen4::dimensions::QWEN4_35B;
 use splash_model::qwen4::kv::{KvStates, KvStep, PAGE_TOKENS};
 use splash_model::qwen4::layers::AttentionLayer;
@@ -43,6 +43,8 @@ type LaneStep = (u32, u32);
 
 enum Step {
     Decode(Vec<LaneStep>),
+    /// Rows that the attention reads each as in a step of its own.
+    Apart(Vec<LaneStep>),
     /// Rows of the first lane's prompt.
     Prompt(u32),
 }
@@ -50,7 +52,7 @@ enum Step {
 impl Step {
     fn lanes(&self) -> Vec<LaneStep> {
         match self {
-            Self::Decode(lanes) => lanes.clone(),
+            Self::Decode(lanes) | Self::Apart(lanes) => lanes.clone(),
             Self::Prompt(rows) => vec![(*rows, *rows)],
         }
     }
@@ -147,7 +149,13 @@ fn lane_count(steps: &[Step]) -> usize {
 }
 
 /// Runs the steps from empty lanes, each on rows of its own.
-fn run(m6: &M6, weights: &AttentionWeights, layer: u32, steps: &[Step]) -> Vec<Outcome> {
+fn run(
+    m6: &M6,
+    weights: &AttentionWeights,
+    layer: u32,
+    mode: RowMode,
+    steps: &[Step],
+) -> Vec<Outcome> {
     let index = QWEN4_35B.attention_index(layer);
     let layer = AttentionLayer {
         dims: &QWEN4_35B,
@@ -155,7 +163,7 @@ fn run(m6: &M6, weights: &AttentionWeights, layer: u32, steps: &[Step]) -> Vec<O
         index,
         linear: LinearOps {
             cores: m6.device.capabilities().gpu_cores,
-            mode: RowMode::Shared,
+            mode,
         },
     };
     let total: u32 = steps.iter().map(Step::rows).sum();
@@ -182,6 +190,10 @@ fn run(m6: &M6, weights: &AttentionWeights, layer: u32, steps: &[Step]) -> Vec<O
                 let block = Block::chains(&m6.device, &rows).unwrap();
                 states.step(&m6.device, &lanes, block)
             }
+            Step::Apart(_) => {
+                let block = Block::rows_apart(&m6.device, &rows).unwrap();
+                states.step(&m6.device, &lanes, block)
+            }
             Step::Prompt(rows) => {
                 let block = Block::prompt(&m6.device, *rows).unwrap();
                 states.prefill(&m6.device, 0, block)
@@ -204,7 +216,7 @@ fn run(m6: &M6, weights: &AttentionWeights, layer: u32, steps: &[Step]) -> Vec<O
             output: rows_of(&output, HIDDEN, 0),
             raw_keys: rows_of(&step.raw_keys, INDEX_KEY, raw_from),
             block_keys: match of_lanes {
-                Step::Decode(_) => rows_of(&step.block_keys, INDEX_KEY, raw_from),
+                Step::Decode(_) | Step::Apart(_) => rows_of(&step.block_keys, INDEX_KEY, raw_from),
                 Step::Prompt(_) => Vec::new(),
             },
             selection: (step.most_tokens() > QWEN4_35B.dense_tokens()).then(|| {
@@ -216,7 +228,7 @@ fn run(m6: &M6, weights: &AttentionWeights, layer: u32, steps: &[Step]) -> Vec<O
             lanes: Vec::new(),
         };
         match of_lanes {
-            Step::Decode(lanes) => {
+            Step::Decode(lanes) | Step::Apart(lanes) => {
                 let paths: Vec<u32> = lanes.iter().map(|l| (1 << l.1) - 1).collect();
                 m6.run(|g| states.accept(&m6.device, g, &step, &paths).unwrap());
             }
@@ -263,8 +275,8 @@ fn check(m6: &M6, layer: u32, tables: bool, steps: &[Step]) {
     let tabulated = [1, 3].map(|rows| linear.takes_table(&[&weights.output], rows).unwrap());
     println!("layer {layer}: output tables from one and three rows on: {tabulated:?}");
     assert_eq!(tabulated[1], tables, "layer {layer}: tables");
-    let outcomes = run(m6, &weights, layer, steps);
-    let again = run(m6, &weights, layer, steps);
+    let outcomes = run(m6, &weights, layer, RowMode::Shared, steps);
+    let again = run(m6, &weights, layer, RowMode::Shared, steps);
     assert!(outcomes == again, "layer {layer}: a second run differs");
 
     let reference = reference_attention(m6, layer);
@@ -326,7 +338,7 @@ fn check(m6: &M6, layer: u32, tables: bool, steps: &[Step]) {
             if let Some(selection) = &outcome.selection {
                 let index = match of_lanes {
                     Step::Prompt(_) => got.index.clone(),
-                    Step::Decode(_) => {
+                    Step::Decode(_) | Step::Apart(_) => {
                         // Rows also read the blocks of rows not accepted.
                         let keys = outcome.block_keys.as_chunks::<INDEX_KEY>().0;
                         let own = (committed..).zip(&keys[of_lane.clone()]);
@@ -424,7 +436,7 @@ fn raw_indexer_keys_are_the_projected_rows() {
     let m6 = M6::open();
     let weights = attention_weights(&m6, 3);
     let steps = [Step::Decode(vec![(5, 5)])];
-    let outcome = &run(&m6, &weights, 3, &steps)[0];
+    let outcome = &run(&m6, &weights, 3, RowMode::Shared, &steps)[0];
     let outputs: Vec<usize> = (0..INDEX_KEY).collect();
     let dense = m6.stored("blk.3.indexer.k_proj.weight", HIDDEN, 0..INDEX_KEY);
     let input = sample(5, HIDDEN, 1.0);
@@ -475,7 +487,7 @@ fn a_long_prompt_attends_the_blocks_it_selects() {
     check(&m6, 11, false, &steps);
 
     let weights = attention_weights(&m6, 3);
-    let outcomes = run(&m6, &weights, 3, &steps);
+    let outcomes = run(&m6, &weights, 3, RowMode::Shared, &steps);
     let input = sample(2992, HIDDEN, 1.0);
     let got = &outcomes[3].selection.as_ref().unwrap().queries;
     let (first, rows) = (2071, 513);
@@ -537,4 +549,63 @@ fn lanes_of_one_step_keep_to_their_own_pages() {
     // Q8_0 output planes, then F16 ones, which read rows and no table.
     check(&m6, 7, true, &steps);
     check(&m6, 11, false, &steps);
+}
+
+#[test]
+#[ignore = "needs the M6 GGUF (SPLASH_RUST_M6_GGUF)"]
+fn rows_apart_attend_as_the_reference_does() {
+    let m6 = M6::open();
+    let apart = |lanes: &[LaneStep]| Step::Apart(lanes.to_vec());
+    // Few tokens, then past those that the dense attention reads.
+    let one_lane = [
+        apart(&[(5, 3)]),
+        apart(&[(8, 8)]),
+        Step::Prompt(2025),
+        apart(&[(8, 8)]),
+        apart(&[(8, 5)]),
+        Step::Prompt(700),
+        apart(&[(1, 1)]),
+        apart(&[(8, 2)]),
+    ];
+    // Beside a lane that keeps every block.
+    let lanes = [
+        Step::Prompt(2046),
+        apart(&[(5, 3), (3, 3)]),
+        apart(&[(7, 7), (1, 1)]),
+    ];
+    for steps in [&one_lane[..], &lanes[..]] {
+        check(&m6, 3, true, steps);
+        check(&m6, 11, false, steps);
+    }
+}
+
+/// The reference is the tile of a chain's step, of which a row alone attends
+/// the same tokens.
+#[test]
+#[ignore = "needs the M6 GGUF (SPLASH_RUST_M6_GGUF)"]
+fn rows_apart_leave_the_bits_of_a_chains_single_rows() {
+    let m6 = M6::open();
+    let weights = attention_weights(&m6, 3);
+    // The hidden rows of `decode` steps after a prompt.
+    let hidden = |prompt: u32, decode: Vec<Step>| -> Vec<f32> {
+        let full = (0..prompt / MAX_PROMPT_ROWS).map(|_| Step::Prompt(MAX_PROMPT_ROWS));
+        let mut steps: Vec<Step> = full.collect();
+        steps.push(Step::Prompt(prompt % MAX_PROMPT_ROWS));
+        let prompts = steps.len();
+        steps.extend(decode);
+        let outcomes = run(&m6, &weights, 3, RowMode::Independent, &steps);
+        let decoded = outcomes.into_iter().skip(prompts);
+        decoded.flat_map(|outcome| outcome.hidden).collect()
+    };
+    // Few tokens, more splits, the step that is the first to select, and full
+    // lists.
+    for prompt in [3, 100, 700, 2040, 6000] {
+        let single = (0..16).map(|_| Step::Decode(vec![(1, 1)])).collect();
+        let apart = (0..2).map(|_| Step::Apart(vec![(8, 8)])).collect();
+        let (single, apart) = (hidden(prompt, single), hidden(prompt, apart));
+        assert_eq!((single.len(), apart.len()), (16 * WIDTH, 16 * WIDTH));
+        let pairs = single.iter().zip(&apart);
+        let differ = pairs.filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        assert_eq!(differ, 0, "after {prompt}");
+    }
 }
