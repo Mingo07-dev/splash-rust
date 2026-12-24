@@ -1,0 +1,91 @@
+#!/usr/bin/env python3
+"""Time a server's greedy decode (LLMBar's splash-m1, or ours, on loopback) on the oracle prompts.
+
+Sends the 20 prompts of ``dump_teacher_logits.py`` as ids, each with a fresh ``cache_salt``,
+and streams 257 tokens of each, past an end of text unless ``--eos`` is given (our server
+refuses ``ignore_eos``): the speed is the tokens after the first over the time from the first
+text to the last. A short request goes first: it starts LLMBar's model. The
+``m6_speculate`` test times ours without a server on the same prompts. The LLMBar API key is
+read from its settings at run time and never printed or stored. Needs only the standard library.
+
+Usage: python3 -I scripts/oracle/time_decode.py [--port 8080] [--model local/qwen4-m6] [--eos]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import secrets
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+PROMPTS = ROOT / "testdata" / "oracle" / "decode" / "teacher"
+SETTINGS = Path.home() / "Library" / "Application Support" / "LLMBar" / "settings.json"
+TOKENS = 257
+TIMEOUT_S = 600
+
+
+def _speed(args: argparse.Namespace, key: str, tokens: list[int], count: int) -> float:
+    """Tokens a second after the first one."""
+    body = {
+        "model": args.model,
+        "prompt": tokens,
+        "max_tokens": count,
+        "temperature": 0,
+        "stream": True,
+        "stream_options": {"include_usage": True},
+        "cache_salt": secrets.token_hex(16),
+    }
+    if not args.eos:
+        body["ignore_eos"] = True
+    request = urllib.request.Request(
+        f"http://127.0.0.1:{args.port}/v1/completions",
+        json.dumps(body).encode(),
+        {"Content-Type": "application/json", "Authorization": f"Bearer {key}"},
+    )
+    times = []
+    written = 0
+    try:
+        with urllib.request.urlopen(request, timeout=TIMEOUT_S) as response:
+            for line in response:
+                if not line.startswith(b"data: {"):
+                    continue
+                event = json.loads(line.removeprefix(b"data: "))
+                if event.get("choices") and event["choices"][0].get("text"):
+                    times.append(time.monotonic())
+                if event.get("usage"):
+                    written = event["usage"]["completion_tokens"]
+    except urllib.error.HTTPError as error:
+        text = error.read().decode(errors="replace")[:500]
+        raise SystemExit(f"error: HTTP {error.code}: {text}")
+    if len(times) < 2 or (written != count and not args.eos):
+        raise SystemExit(f"error: {written} tokens in {len(times)} parts, {count} asked")
+    return (written - 1) / (times[-1] - times[0])
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--model", type=str, default="local/qwen4-m6")
+    parser.add_argument("--eos", action="store_true", help="stop at an end of text")
+    args = parser.parse_args()
+    files = sorted(file for file in PROMPTS.glob("*.json") if file.name != "summary.json")
+    if not files:
+        parser.error(f"no prompts, run dump_teacher_logits.py first: {PROMPTS}")
+    key = json.loads(SETTINGS.read_text())["apiKey"]
+    speeds = []
+    for file in files:
+        prompt = json.loads(file.read_text())
+        ids = prompt["ids"][: prompt["prompt_len"]]
+        if not speeds:
+            _speed(args, key, ids, 16)
+        speeds.append(_speed(args, key, ids, TOKENS))
+        print(f"{file.stem}: {speeds[-1]:.1f} tok/s", flush=True)
+    print(f"mean of {len(speeds)}: {sum(speeds) / len(speeds):.1f} tok/s")
+
+
+if __name__ == "__main__":
+    main()
