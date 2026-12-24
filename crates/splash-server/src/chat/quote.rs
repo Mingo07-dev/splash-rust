@@ -57,13 +57,8 @@ impl Quoter {
         for (at, character) in text.char_indices() {
             quoted.push(character);
             let rest = &text[at..];
-            let cut_off =
-                |token: &str| rest.len() > character.len_utf8() && token.starts_with(rest);
-            if self
-                .tokens
-                .iter()
-                .any(|token| rest.starts_with(token.as_str()) || cut_off(token))
-            {
+            let begins = |token: &String| rest.starts_with(token) || token.starts_with(rest);
+            if self.tokens.iter().any(begins) {
                 quoted.push_str(&self.mark);
             }
         }

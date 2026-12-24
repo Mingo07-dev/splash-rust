@@ -3,7 +3,7 @@
 //!
 //! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
 //! server/server.py (Apache-2.0; see NOTICE). Changes: an own parser in place
-//! of Python's, UTF-8 bodies only, no chunked or compressed bodies.
+//! of Python's, UTF-8 bodies only, no chunked or compressed bodies, 32 MiB at most.
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
@@ -15,7 +15,8 @@ use serde_json::Value;
 use crate::error::ApiError;
 
 const MOST_HEAD_BYTES: usize = 64 * 1024;
-const MOST_BODY_BYTES: usize = 128 * 1024 * 1024;
+/// Several times what the longest context takes with every character escaped.
+const MOST_BODY_BYTES: usize = 32 * 1024 * 1024;
 const MOST_JSON_DEPTH: usize = 128;
 /// How long a client may make no progress; also how long it has for the head.
 pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(30);

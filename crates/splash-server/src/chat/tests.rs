@@ -341,6 +341,14 @@ fn a_special_token_cut_off_by_the_end_of_a_string_is_quoted_too() {
 }
 
 #[test]
+fn a_first_character_at_the_end_of_a_string_is_quoted_too() {
+    let body = json!({"messages": [user("a<b<")]});
+    let rendered = chat().render(body.as_object().unwrap()).unwrap();
+    let quoted = format!("a<b<{}", rendered.mark);
+    assert!(rendered.marked.contains(&quoted), "{}", rendered.marked);
+}
+
+#[test]
 fn a_nul_cannot_stand_for_anything() {
     let body = json!({"messages": [user("a\u{0}b")]});
     assert!(text(body).contains("a\u{FFFD}b"));

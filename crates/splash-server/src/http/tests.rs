@@ -101,7 +101,7 @@ fn only_json_of_a_stated_length_is_read() {
         ),
         (json.into(), 400),
         (format!("{json}Content-Length: 0\r\n"), 400),
-        (format!("{json}Content-Length: 134217729\r\n"), 413),
+        (format!("{json}Content-Length: 33554433\r\n"), 413),
         (format!("{json}Content-Length: 3\r\n"), 400),
     ];
     for (headers, want) in cases {
