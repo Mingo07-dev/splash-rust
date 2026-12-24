@@ -220,6 +220,18 @@ impl PleStates {
         })
     }
 
+    /// Empties the lanes. No step may be running.
+    pub fn reset(&mut self) -> Result<()> {
+        for lane in &mut self.lanes {
+            // The other history is written before it is read.
+            lane.history[0].clear()?;
+            lane.turn = 0;
+            lane.before.clear();
+            lane.stepped = 0;
+        }
+        Ok(())
+    }
+
     /// The next step of `lanes`, whose rows are the block's in turn and hold
     /// `tokens`. Until [`Self::accept`], another step of a lane replaces this
     /// one. All steps share the buffer of their convolution inputs.
@@ -470,6 +482,29 @@ mod tests {
             states.keep_prefill(&step);
             assert_eq!(states.lanes[0].before, [138, 139]);
             assert_eq!(states.lanes[0].turn, 1);
+        }
+
+        #[test]
+        fn a_reset_lane_has_nothing_before_it() {
+            let device = Device::new().unwrap();
+            let bytes = [0; 72];
+            let table = table(&bytes);
+            let mut states = PleStates::new(&device, &QWEN4_35B, 1).unwrap();
+            for prompts in 1..3 {
+                for _ in 0..prompts {
+                    let block = Block::prompt(&device, 4).unwrap();
+                    let step = states.prefill(&device, &table, 0, &[1, 2, 3, 4], block);
+                    let step = step.unwrap();
+                    step.lanes[0].history.write(&[1u16; WIDTH]).unwrap();
+                    step.lanes[0].next_history.write(&[1u16; WIDTH]).unwrap();
+                    states.keep_prefill(&step);
+                }
+                states.reset().unwrap();
+                let lane = &states.lanes[0];
+                assert!(lane.before.is_empty());
+                let history: Vec<u16> = lane.history[lane.turn].read().unwrap();
+                assert!(history.iter().all(|&value| value == 0), "{prompts} prompts");
+            }
         }
     }
 }

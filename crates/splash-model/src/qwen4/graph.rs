@@ -106,6 +106,13 @@ impl States {
         })
     }
 
+    /// Empties the lanes, which keep their room. No step may be running.
+    pub fn reset(&mut self) -> Result<()> {
+        self.gdn.reset()?;
+        self.kv.reset();
+        self.ple.reset()
+    }
+
     /// Keeps rows of each lane of the last step, a bit each: a path from its
     /// first row on. `graph` must run after the step's own and before the next
     /// step's.

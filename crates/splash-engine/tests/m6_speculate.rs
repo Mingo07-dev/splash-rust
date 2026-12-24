@@ -12,6 +12,7 @@
 
 mod common;
 
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::time::Instant;
 
@@ -53,6 +54,7 @@ fn run(mut sequence: Sequence<'_>, prompt: &[u32]) -> Run {
     let emit = |token| {
         first.get_or_insert_with(Instant::now);
         tokens.push(token);
+        ControlFlow::Continue(())
     };
     generate(prompt, COUNT, &[], feed, emit).unwrap();
     let later = (tokens.len() - 1) as f64;

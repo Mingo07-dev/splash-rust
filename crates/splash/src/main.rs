@@ -2,7 +2,10 @@
 
 mod generate;
 mod gguf_info;
+mod load;
+mod serve;
 
+use std::error::Error;
 use std::process::ExitCode;
 
 use splash_gguf::GgufFile;
@@ -14,11 +17,12 @@ fn version_string() -> String {
 
 /// Returns the help text listing every command.
 fn usage() -> &'static str {
-    "Usage: splash --version | gguf-info <path> | generate <options>\n\n\
+    "Usage: splash --version | gguf-info <path> | generate <options> | serve <options>\n\n\
      Commands:\n  \
      --version         Print the program name and version\n  \
      gguf-info <path>  Map a GGUF file and summarise it\n  \
-     generate          Continue a text, on the GPU\n\n\
+     generate          Continue a text, on the GPU\n  \
+     serve             Answer an OpenAI client over HTTP, as Splash does\n\n\
      Options of generate:\n  \
      --model <path>    GGUF file of the model\n  \
      --draft <folder>  Its DFlash2 draft: tokens come sooner\n  \
@@ -33,7 +37,20 @@ fn usage() -> &'static str {
      --repetition-penalty <x>  Of tokens in the prompt or output (default 1)\n  \
      --presence-penalty <x>    Of tokens in the output (default 0)\n  \
      --frequency-penalty <x>   Of each time they are in it (default 0)\n  \
-     --seed <n>        Of the random numbers (default: a random one)"
+     --seed <n>        Of the random numbers (default: a random one)\n\n\
+     Options of serve:\n  \
+     --model-dir <path>      GGUF file of the model\n  \
+     --draft-model <folder>  Its DFlash2 draft: tokens come sooner\n  \
+     --served-model-name <name>  What clients call it (default: that of --model)\n  \
+     --model <name>          Its name where no other is given\n  \
+     --max-context <n>       Most tokens of a prompt and its answer (default 131072,\n                          \
+     up to 524288)\n  \
+     --host <address>        Where to listen (default 127.0.0.1)\n  \
+     --port <n>              On which port\n  \
+     --api-key <key>         What clients must send (default: nothing)\n  \
+     --mmproj <path>         Taken but ignored: no images\n  \
+     --language-only, --offline, --max-cache-disk 0, --verify-rows all,\n  \
+     --kv-format bf16        Taken as they are: it does nothing else"
 }
 
 /// Prints the `gguf-info` report of the GGUF file at `path`.
@@ -50,16 +67,19 @@ fn gguf_info(path: &str) -> ExitCode {
     }
 }
 
-/// Continues a text as the options after `generate` tell.
-fn generate(args: impl Iterator<Item = String>) -> ExitCode {
-    let options = match generate::Options::parse(args) {
+/// Runs a command as the options `parsed` from what follows it tell.
+fn command<T>(
+    parsed: Result<T, String>,
+    run: impl FnOnce(&T) -> Result<(), Box<dyn Error>>,
+) -> ExitCode {
+    let options = match parsed {
         Ok(options) => options,
         Err(err) => {
             eprintln!("error: {err}\n");
             return usage_error();
         }
     };
-    match generate::run(&options) {
+    match run(&options) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             eprintln!("error: {err}");
@@ -86,7 +106,8 @@ fn main() -> ExitCode {
             Some(path) => gguf_info(&path),
             None => usage_error(),
         },
-        Some("generate") => generate(args),
+        Some("generate") => command(generate::Options::parse(args), generate::run),
+        Some("serve") => command(serve::Options::parse(args), serve::run),
         Some(_) => usage_error(),
         None => {
             println!("{}", usage());

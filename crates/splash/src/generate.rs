@@ -3,22 +3,20 @@
 use std::borrow::Cow;
 use std::error::Error;
 use std::fs;
-use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Write};
-use std::path::Path;
+use std::ops::ControlFlow;
 use std::str::FromStr;
 use std::time::Instant;
 
 use splash_engine::decode::{Finish, Sequence, generate};
 use splash_gguf::GgufFile;
 use splash_metal::Device;
-use splash_model::draft::Draft;
 use splash_model::qwen4::dimensions::{DEFAULT_SAMPLING, STOP_TOKENS};
-use splash_model::qwen4::graph::Model;
 use splash_model::qwen4::kv::MOST_TOKENS;
 use splash_model::sampling::Sampling;
-use splash_model::selection::RowMode;
 use splash_tokenizer::Tokenizer;
+
+use crate::load;
 
 /// Where the text to go on from is.
 #[derive(Debug, PartialEq, Eq)]
@@ -94,7 +92,7 @@ impl Options {
     }
 }
 
-fn number<T: FromStr>(flag: &str, text: &str) -> Result<T, String> {
+pub fn number<T: FromStr>(flag: &str, text: &str) -> Result<T, String> {
     let parsed = text.parse();
     parsed.map_err(|_| format!("{flag}: {text} is not a number it takes"))
 }
@@ -153,16 +151,8 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     )?;
 
     let device = Device::new()?;
-    let mut model = Model::load(&device, &file)?;
-    // A draft then changes no token, or how likely each is if they are drawn.
-    model.mode = RowMode::Independent;
-    let draft = match &options.draft {
-        Some(folder) => Some(Draft::load(&device, Path::new(folder), &model)?),
-        None => None,
-    };
-    let seed = options
-        .seed
-        .unwrap_or_else(|| RandomState::new().hash_one(0));
+    let (model, draft) = load::model(&device, &file, options.draft.as_deref())?;
+    let seed = options.seed.unwrap_or_else(load::random_seed);
     let mut sequence =
         Sequence::new(&device, &model, room)?.with_sampling(options.sampling, seed)?;
     if let Some(draft) = &draft {
@@ -187,8 +177,10 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
             first = Instant::now();
         }
         count += 1;
-        if written.is_ok() {
-            written = write(&pending.push(token, decode));
+        written = write(&pending.push(token, decode));
+        match written {
+            Ok(()) => ControlFlow::Continue(()),
+            Err(_) => ControlFlow::Break(()),
         }
     })?;
     let end = Instant::now();
@@ -199,6 +191,7 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     let reason = match finish {
         Finish::Stop => "stop token",
         Finish::Length => "token limit",
+        Finish::Cancelled => "a failed write",
     };
     let choice = match options.sampling.samples() {
         true => format!("seed {seed}"),

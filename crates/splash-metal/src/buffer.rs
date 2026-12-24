@@ -159,6 +159,17 @@ impl Buffer {
         Ok(())
     }
 
+    /// Makes every byte of the view zero, as shared storage starts.
+    ///
+    /// The caller must not clear while a submitted command uses the buffer.
+    pub fn clear(&self) -> Result<()> {
+        let target = self.cpu_pointer()?;
+        // SAFETY: the view's `length` bytes lie within the allocation, whose shared
+        // storage is CPU-visible.
+        unsafe { target.write_bytes(0, self.length) };
+        Ok(())
+    }
+
     /// Reads the whole view as values of `T`.
     ///
     /// The caller must not read while a submitted command writes the buffer.

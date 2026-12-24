@@ -118,6 +118,16 @@ fn views_bind_at_their_offset() {
 }
 
 #[test]
+fn clearing_a_view_leaves_what_is_around_it() {
+    let device = Device::new().unwrap();
+    let whole = device.buffer_with(&[1u16, 2, 3, 4]).unwrap();
+    whole.view(2, 4).unwrap().clear().unwrap();
+    assert_eq!(whole.read::<u16>().unwrap(), [1, 0, 0, 4]);
+    let private = device.buffer(64, Storage::Private).unwrap();
+    assert!(matches!(private.clear(), Err(MetalError::PrivateBuffer)));
+}
+
+#[test]
 fn chained_dispatches_split_over_command_buffers_keep_order() {
     let device = Device::new().unwrap();
     let values = pattern(256);

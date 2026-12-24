@@ -314,6 +314,16 @@ impl KvStates {
         })
     }
 
+    /// Empties the lanes, in the room they have. What they held stays there
+    /// unread: rows read only the tokens before them and their own.
+    pub fn reset(&mut self) {
+        for lane in &mut self.lanes {
+            lane.turn = 0;
+            lane.committed = 0;
+            lane.stepped = 0;
+        }
+    }
+
     /// Tokens the lane has accepted.
     pub fn committed(&self, lane: usize) -> u32 {
         self.lanes[lane].committed
@@ -633,6 +643,23 @@ mod tests {
                 states.step(&device, &[0], block(16)).is_err(),
                 "a full lane"
             );
+        }
+
+        #[test]
+        fn a_reset_lane_has_all_its_room_again() {
+            let device = Device::new().unwrap();
+            let mut states = KvStates::new(&device, &QWEN4_35B, 1, 32).unwrap();
+            let block = |rows: u32| Block::prompt(&device, rows).unwrap();
+            let first = states.prefill(&device, 0, block(32)).unwrap();
+            states.keep_prefill(&first);
+            assert!(states.prefill(&device, 0, block(1)).is_err(), "a full lane");
+            states.reset();
+            assert_eq!(states.committed(0), 0);
+            let again = states.prefill(&device, 0, block(32)).unwrap();
+            let (first, again) = (&first.lanes[0], &again.lanes[0]);
+            assert_eq!(again.committed, 0);
+            assert!(again.pages.same_allocation(&first.pages));
+            assert!(again.pending.same_allocation(&first.pending));
         }
 
         #[test]

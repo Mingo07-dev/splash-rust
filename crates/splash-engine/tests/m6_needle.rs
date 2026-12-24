@@ -9,6 +9,7 @@
 // GPU tests need an Apple-silicon Mac; elsewhere they are not built.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
+use std::ops::ControlFlow;
 use std::time::Instant;
 
 use serde_json::{Value, json};
@@ -92,7 +93,11 @@ fn a_fact_is_found_in_a_long_haystack() {
         let mut got = Vec::new();
         let start = Instant::now();
         let feed = |tokens: &[u32]| sequence.feed(tokens);
-        generate(prompt, ANSWER, &STOP_TOKENS, feed, |t| got.push(t)).unwrap();
+        let emit = |token| {
+            got.push(token);
+            ControlFlow::Continue(())
+        };
+        generate(prompt, ANSWER, &STOP_TOKENS, feed, emit).unwrap();
         let answer = tokenizer.decode(&got, true);
         println!(
             "depth {depth} %: {} tokens, {answer:?} in {:.0?}, {:.1} GB allocated",
