@@ -15,12 +15,12 @@ P4: bounded prefill, sampling (temperature, top-p, seed) and long context to 128
 - Prefill of 2040 tokens: 730-744 tok/s in one chunk of 2048, 582-591 in chunks of 256. Decode without a draft: about 36 tok/s.
 - `Model::prompt` runs only before the first decode step, at most 2048 rows a chunk. Decode steps take at most 16 rows a lane.
 - The KV takes any capacity up to 232,448 tokens (P4 slice 1) and `splash generate` uses all of it; checked to 131,072 (P4 slice 5): every row of the 4096, 8192, 32768 and 131072 windows has upstream's best token, and the needle is found at 10, 50 and 90 % of 130,944 tokens (233-247 s; splash-m1 finds it at all three too, 223-244 s).
-- Single runs: prefill 709 / 681 / 618 / 578 tok/s at 4096 / 8192 / 32768 / 131072 (upstream's tool: 698 / 696 / 653 / 600); 30.4 GB allocated at 128K, no swap.
+- Prefill (P4 slice 6): 723-758 / 688 / 633 / 591 tok/s at 2048 / 8192 / 32768 / 131072 (splash-m1 cold: 753-763 / 704-707 / 554-643 / 580); every target met. `Sequence::feed` starts each prompt step while the one before runs (`Device::start`, `Running`); after an error the sequence is of no more use. 30.4 GB allocated at 128K, no swap.
 - The sparse selection ops (P4 slice 2) are checked on constructed inputs (`tests/selection.rs`, no model needed).
 - Past 2051 tokens prompts and decode steps go through the sparse attention (P4 slices 3-4): all 257 rows of the 4096 and 8192 windows, decoded 8 rows a step, have upstream's best token.
 - Free one-row greedy runs share 13 (4096) and 11 (8192) of 257 tokens with splash-m1's streams; why they part was not traced.
 - A prompt step takes at most 2048 rows (`MAX_PROMPT_ROWS`): the kernels skip more without an error, so `Block::prompt` refuses it.
-- `cargo test --workspace --release -- --include-ignored` last passed whole after P4 slice 4; after slice 5 only its two model tests, `mingo test`, clippy and fmt (add `--no-fail-fast`: a failure hides the binaries after it). clippy and fmt clean.
+- `cargo test --workspace --release --no-fail-fast -- --include-ignored` passed whole after P4 slice 6 (about 40 min or more; keep `--no-fail-fast`: a failure hides the binaries after it). clippy and fmt clean.
 - `Model::load` takes about 27 GB: one `#[test]` a binary that loads it, and no local model running meanwhile. None is running now.
 
 Not investigated:
@@ -40,10 +40,10 @@ reference/ clones: untouched, clean.
 
 ## Next step
 
-P4 (`.agents/plans/2026-12-19-rust-port/p4-long-context.md`, approved, D1-D4 in its Decisions log): slice 0 done (`c7bd54e`, long oracle in `testdata/oracle/long/`); slice 1 done (KV to a capacity, `splash generate --context`); slice 2 done (`indexer_project`, `indexer_select`, `attention_block_lists`); slices 3 and 4 done (sparse prefill and decode); slice 5 done (to 128K, needle). Next slice 6, prefill speed: measure 2K/8K/32K/128K on a quiet machine, the same lengths through splash-m1 cold, fix only what the profile names (Done when 3, D2). Scope goes to the native 1M in slice 8, D5 on memory still open.
+P4 (`.agents/plans/2026-12-19-rust-port/p4-long-context.md`, approved, D1-D4 in its Decisions log): slice 0 done (`c7bd54e`, long oracle in `testdata/oracle/long/`); slice 1 done (KV to a capacity, `splash generate --context`); slice 2 done (`indexer_project`, `indexer_select`, `attention_block_lists`); slices 3 and 4 done (sparse prefill and decode); slice 5 done (to 128K, needle); slice 6 done (prefill speed). Next slice 7, the sampler: copy the sampling kernels with a change notice, `ops/sampling.rs`, splitmix64 and the counter per D1, the `splash generate` flags and defaults (Done when 5). Then slice 8 to the native 1M; D5 on memory is the user's decision, still open.
 
 ## Open questions
 
 - Before P5: what "token-identical to splash-m1" should mean. Its greedy output depends on its decode path with the draft: 182 of 4972 rows are not its own target's best token. Either match that path, numerics included, or require our speculative output to equal our own greedy. The second needs care too: our near ties flip with the step size, which speculative decoding varies.
 - Not acted on: `mingo project setup --apply` (checkers for javascript, shell and swift, the dependency scanner).
-- Not reported to Mingo-Suite: its rustfmt hook checks with edition 2021, the project is edition 2024, so it reports false differences. `cargo fmt --check` is the authority.
+- The rustfmt hook of the suite falsely used edition 2021; fixed in mingo-core 2.17.2, which a new session loads. Mingo07-dev/Mingo-Suite#53 (open): `mingo-llama stop` should say when LLMBar's model still runs. Check it with `mingo-llama status`.
