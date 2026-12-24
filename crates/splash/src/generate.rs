@@ -3,23 +3,20 @@
 use std::borrow::Cow;
 use std::error::Error;
 use std::fs;
-use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Write};
 use std::ops::ControlFlow;
-use std::path::Path;
 use std::str::FromStr;
 use std::time::Instant;
 
 use splash_engine::decode::{Finish, Sequence, generate};
 use splash_gguf::GgufFile;
 use splash_metal::Device;
-use splash_model::draft::Draft;
 use splash_model::qwen4::dimensions::{DEFAULT_SAMPLING, STOP_TOKENS};
-use splash_model::qwen4::graph::Model;
 use splash_model::qwen4::kv::MOST_TOKENS;
 use splash_model::sampling::Sampling;
-use splash_model::selection::RowMode;
 use splash_tokenizer::Tokenizer;
+
+use crate::load;
 
 /// Where the text to go on from is.
 #[derive(Debug, PartialEq, Eq)]
@@ -154,16 +151,8 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     )?;
 
     let device = Device::new()?;
-    let mut model = Model::load(&device, &file)?;
-    // The same tokens with a draft as without.
-    model.mode = RowMode::Independent;
-    let draft = match &options.draft {
-        Some(folder) => Some(Draft::load(&device, Path::new(folder), &model)?),
-        None => None,
-    };
-    let seed = options
-        .seed
-        .unwrap_or_else(|| RandomState::new().hash_one(0));
+    let (model, draft) = load::model(&device, &file, options.draft.as_deref())?;
+    let seed = options.seed.unwrap_or_else(load::random_seed);
     let mut sequence =
         Sequence::new(&device, &model, room)?.with_sampling(options.sampling, seed)?;
     if let Some(draft) = &draft {

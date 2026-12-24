@@ -268,10 +268,13 @@ dependencies = [
 name = "splash"
 version = "0.0.1"
 dependencies = [
+ "libc",
+ "serde_json",
  "splash-engine",
  "splash-gguf",
  "splash-metal",
  "splash-model",
+ "splash-server",
  "splash-tokenizer",
 ]
 
