@@ -329,7 +329,7 @@ fn check_mix(m6: &M6, stem: &str, fused: bool, weights: &HyperWeights, rows: usi
 
     let down = m6.project(&[&weights.down], &values, count, TensorType::BF16);
     let low_buffer = m6.device.buffer_with(&to_bf16(&down)).unwrap();
-    m6.run(|g| ops.low(g, &low_buffer, count));
+    m6.run(|g| ops.low(g, &low_buffer, None, count));
     let low = read_bf16(&low_buffer);
     let want: Vec<f32> = down
         .iter()
@@ -340,7 +340,7 @@ fn check_mix(m6: &M6, stem: &str, fused: bool, weights: &HyperWeights, rows: usi
     let gate = m6.project(&[&weights.up], &low, count, TensorType::BF16);
     let gate_buffer = m6.device.buffer_with(&to_bf16(&gate)).unwrap();
     let mixed = m6.bf16(rows * HIDDEN);
-    m6.run(|g| ops.mix(g, &normalized, &gate_buffer, &mixed, count));
+    m6.run(|g| ops.mix(g, &normalized, &gate_buffer, &mixed, None, count));
     let want: Vec<f32> = values
         .chunks_exact(width)
         .zip(gate.chunks_exact(width))

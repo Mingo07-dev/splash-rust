@@ -88,6 +88,17 @@ pub enum Input<'a> {
     Table,
 }
 
+impl<'a> Input<'a> {
+    /// The scratch's table if it is `tabulated`, else `rows`.
+    pub fn tabulated_or(tabulated: bool, rows: &'a Buffer) -> Self {
+        if tabulated {
+            Self::Table
+        } else {
+            Self::Rows(rows)
+        }
+    }
+}
+
 /// Where a projection writes its rows: F32 or BF16, `columns` apart. What a
 /// row has past the projection's outputs is not written.
 #[derive(Clone, Copy)]

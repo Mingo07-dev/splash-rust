@@ -63,6 +63,25 @@ pub(crate) fn linear_scratch<'a>(
     LinearScratch::new(device, size)
 }
 
+/// The bf16 rows a mixer reads.
+#[derive(Clone, Copy, Debug)]
+pub struct MixerInput<'a> {
+    pub rows: &'a Buffer,
+    /// Whether the table of the mixer's scratch holds them already, for the
+    /// projection that reads them first ([`GdnLayer::input_table`],
+    /// [`AttentionLayer::input_table`]).
+    pub tabulated: bool,
+}
+
+impl<'a> From<&'a Buffer> for MixerInput<'a> {
+    fn from(rows: &'a Buffer) -> Self {
+        Self {
+            rows,
+            tabulated: false,
+        }
+    }
+}
+
 fn over_scratch(what: &str, rows: u32, held: u32) -> Result<()> {
     if rows > held {
         let step = format!("{what} of {rows} rows over its scratch's {held}");

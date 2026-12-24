@@ -8,7 +8,7 @@
 
 use splash_metal::{Buffer, CommandGraph, Device, PipelineKey, Size3, Storage};
 
-use super::{GROUP_THREADS, dispatch};
+use super::{GROUP_THREADS, LinearScratch, dispatch};
 use crate::{ModelError, Result};
 
 /// The hidden width the norm kernels are built for.
@@ -153,28 +153,51 @@ impl HyperOps {
         Ok(())
     }
 
-    /// Activates the down projection's bf16 output in place.
-    pub fn low(&self, graph: &mut CommandGraph, low: &Buffer, rows: u32) {
+    /// Activates the down projection's bf16 output: in place, or only into
+    /// the up projection's `table` where that reads one.
+    pub fn low(
+        &self,
+        graph: &mut CommandGraph,
+        low: &Buffer,
+        table: Option<&LinearScratch>,
+        rows: u32,
+    ) {
+        let mut buffers = vec![low.clone()];
+        let (name, groups) = if let Some(scratch) = table {
+            buffers.extend(scratch.table().map(Buffer::clone));
+            ("hyper_connection_low_table16f", rows)
+        } else {
+            let groups = (rows * self.rank).div_ceil(GROUP_THREADS);
+            ("hyper_connection_low", groups)
+        };
         graph.push(dispatch(
-            PipelineKey::new("hyper_connection_low"),
-            vec![low.clone()],
+            PipelineKey::new(name),
+            buffers,
             &self.params(rows, false),
-            Size3::linear((rows * self.rank).div_ceil(GROUP_THREADS)),
+            Size3::linear(groups),
             GROUP_THREADS,
         ));
     }
 
     /// The branch's bf16 input: the normalized streams' mean by their gates.
+    /// Also fills the `table` of the projection that reads it first, if any.
     pub fn mix(
         &self,
         graph: &mut CommandGraph,
         normalized: &Buffer,
         gate: &Buffer,
         mixed: &Buffer,
+        table: Option<&LinearScratch>,
         rows: u32,
     ) {
-        let buffers = vec![normalized.clone(), gate.clone(), mixed.clone()];
-        self.per_value(graph, "hyper_connection_mix", buffers, rows);
+        let mut buffers = vec![normalized.clone(), gate.clone(), mixed.clone()];
+        let name = if let Some(scratch) = table {
+            buffers.extend(scratch.table().map(Buffer::clone));
+            "hyper_connection_mix_table16f"
+        } else {
+            "hyper_connection_mix"
+        };
+        self.per_value(graph, name, buffers, rows);
     }
 
     /// Adds the bf16 `branch` to every stream by its weight.

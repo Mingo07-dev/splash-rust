@@ -6,7 +6,7 @@
 
 use splash_metal::{Buffer, CommandGraph, Device};
 
-use super::{Rows, linear_scratch, over_scratch};
+use super::{MixerInput, Rows, linear_scratch, over_scratch};
 use crate::Result;
 use crate::ops::{
     GdnPrefillScratch, Input, LinearOps, LinearScratch, PACKED_STRIDE, Target, gdn_decode,
@@ -57,13 +57,23 @@ impl GdnLayer<'_> {
         })
     }
 
+    /// The table that a decode step of `rows` rows reads its input from, if any.
+    pub fn input_table<'s>(
+        &self,
+        rows: u32,
+        scratch: &'s GdnScratch,
+    ) -> Result<Option<&'s LinearScratch>> {
+        let tabulated = self.linear.takes_table(&self.packed(), rows)?;
+        Ok(tabulated.then_some(&scratch.linear))
+    }
+
     /// `output = mixer(input)` for the step's bf16 rows. From three rows on
     /// both must hold whole lanes of [`LANE_ROWS`] rows.
-    pub fn decode(
+    pub fn decode<'a>(
         &self,
         graph: &mut CommandGraph,
         step: &GdnStep,
-        input: &Buffer,
+        input: impl Into<MixerInput<'a>>,
         output: &Buffer,
         scratch: &GdnScratch,
     ) -> Result<()> {
@@ -75,31 +85,27 @@ impl GdnLayer<'_> {
             linear,
             ..
         } = scratch;
-        self.project_packed(graph, rows, input, scratch)?;
+        self.project_packed(graph, rows, input.into(), scratch)?;
         let last = [&self.weights.output];
         let tabulated = self.linear.takes_table(&last, rows)?;
         let table = tabulated.then_some(linear);
         gdn_decode(graph, self.weights, self.index, step, packed, hidden, table)?;
-        let hidden = if tabulated {
-            Input::Table
-        } else {
-            Input::Rows(hidden)
-        };
+        let hidden = Input::tabulated_or(tabulated, hidden);
         self.project_output(graph, rows, hidden, output, scratch)
     }
 
     /// [`Self::decode`] for a prompt's rows.
-    pub fn prefill(
+    pub fn prefill<'a>(
         &self,
         graph: &mut CommandGraph,
         step: &GdnPrefill,
-        input: &Buffer,
+        input: impl Into<MixerInput<'a>>,
         output: &Buffer,
         scratch: &GdnScratch,
     ) -> Result<()> {
         let rows = step.rows;
         over_scratch("a GDN prompt", rows, scratch.rows)?;
-        self.project_packed(graph, rows, input, scratch)?;
+        self.project_packed(graph, rows, input.into(), scratch)?;
         let GdnScratch {
             packed,
             hidden,
@@ -122,11 +128,11 @@ impl GdnLayer<'_> {
         &self,
         graph: &mut CommandGraph,
         rows: u32,
-        input: &Buffer,
+        input: MixerInput<'_>,
         scratch: &GdnScratch,
     ) -> Result<()> {
         let target = Target::bf16(&scratch.packed, PACKED_STRIDE);
-        let input = Input::Rows(input);
+        let input = Input::tabulated_or(input.tabulated, input.rows);
         self.linear
             .project(graph, &self.packed(), input, target, rows, &scratch.linear)
     }

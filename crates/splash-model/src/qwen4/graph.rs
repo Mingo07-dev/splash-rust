@@ -10,8 +10,8 @@ use splash_metal::{Buffer, CommandGraph, Device};
 use super::Dimensions;
 use super::kv::{KvStates, KvStep};
 use super::layers::{
-    AttentionLayer, AttentionLayerScratch, GdnLayer, GdnScratch, MixLayer, MixScratch, MoeLayer,
-    PleLayer, PleScratch, Residual, Rows, linear_scratch,
+    AttentionLayer, AttentionLayerScratch, GdnLayer, GdnScratch, MixLayer, MixScratch, MixerInput,
+    MoeLayer, PleLayer, PleScratch, Residual, Rows, linear_scratch,
 };
 use super::ple::{PleStates, PleStep, PleTable};
 use super::state::{GdnPrefill, GdnStates, GdnStep};
@@ -350,17 +350,18 @@ impl<'a> Model<'a> {
             ple.decode(graph, &step.ple, &residual.streams, scratch)?;
         }
         let combines = index > 0 && self.defers_combine(index - 1);
-        self.mix(&layer.mixer_hyper).decode(
-            graph,
-            rows,
-            residual,
-            combines,
-            mixed,
-            &scratch.mix,
-        )?;
-        if let Some(captures) = scratch.captures.as_ref().filter(|_| step.captured) {
-            self.capture(graph, index as u32, mixed, captures, rows);
-        }
+        // The rows the mixer reads, and its first projection's table of them.
+        let mix = |graph: &mut CommandGraph, table: Option<&LinearScratch>| {
+            let mix = self.mix(&layer.mixer_hyper);
+            mix.decode(graph, rows, residual, combines, mixed, table, &scratch.mix)?;
+            if let Some(captures) = scratch.captures.as_ref().filter(|_| step.captured) {
+                self.capture(graph, index as u32, mixed, captures, rows);
+            }
+            Ok::<_, ModelError>(MixerInput {
+                rows: mixed,
+                tabulated: table.is_some(),
+            })
+        };
         let linear = self.linear();
         match &layer.mixer {
             MixerWeights::Gdn(weights) => {
@@ -370,9 +371,10 @@ impl<'a> Model<'a> {
                     linear,
                 };
                 let (output, scratch) = (&residual.branch, &scratch.gdn);
+                let input = mix(graph, layer.input_table(rows, scratch)?)?;
                 match &step.gdn {
-                    GdnRows::Decode(step) => layer.decode(graph, step, mixed, output, scratch)?,
-                    GdnRows::Prompt(step) => layer.prefill(graph, step, mixed, output, scratch)?,
+                    GdnRows::Decode(step) => layer.decode(graph, step, input, output, scratch)?,
+                    GdnRows::Prompt(step) => layer.prefill(graph, step, input, output, scratch)?,
                 }
             }
             MixerWeights::Attention(weights) => {
@@ -383,7 +385,8 @@ impl<'a> Model<'a> {
                     linear,
                 };
                 let (output, scratch) = (&residual.branch, &scratch.attention);
-                layer.decode(graph, &step.kv, mixed, output, scratch)?;
+                let input = mix(graph, layer.input_table(rows, scratch)?)?;
+                layer.decode(graph, &step.kv, input, output, scratch)?;
                 // Ten long attention layers in one command buffer could pass
                 // the time macOS gives it.
                 if step.block.is_prompt() {
@@ -391,8 +394,16 @@ impl<'a> Model<'a> {
                 }
             }
         }
-        self.mix(&layer.moe_hyper)
-            .decode(graph, rows, residual, true, mixed, &scratch.mix)?;
+        // The experts and their routes read the rows themselves.
+        self.mix(&layer.moe_hyper).decode(
+            graph,
+            rows,
+            residual,
+            true,
+            mixed,
+            None,
+            &scratch.mix,
+        )?;
         MoeLayer {
             dims: &self.dims,
             weights: &layer.moe,
@@ -456,12 +467,22 @@ impl<'a> Model<'a> {
             (rows, residual)
         };
         let combines = self.defers_combine(self.layers.len() - 1);
-        self.mix(&self.head.hyper)
-            .decode(graph, rows, residual, combines, mixed, &scratch.mix)?;
-        self.linear().project(
+        let (linear, output) = (self.linear(), [&self.head.output]);
+        let tabulated = linear.takes_table(&output, rows)?;
+        let table = tabulated.then_some(&scratch.head);
+        self.mix(&self.head.hyper).decode(
             graph,
-            &[&self.head.output],
-            Input::Rows(mixed),
+            rows,
+            residual,
+            combines,
+            mixed,
+            table,
+            &scratch.mix,
+        )?;
+        linear.project(
+            graph,
+            &output,
+            Input::tabulated_or(tabulated, mixed),
             Target::f32(&scratch.logits, self.dims.vocabulary),
             rows,
             &scratch.head,

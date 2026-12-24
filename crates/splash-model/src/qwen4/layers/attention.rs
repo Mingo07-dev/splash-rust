@@ -7,7 +7,7 @@
 
 use splash_metal::{Buffer, CommandGraph, Device};
 
-use super::{Rows, linear_scratch, over_scratch};
+use super::{MixerInput, Rows, linear_scratch, over_scratch};
 use crate::ops::{
     ATTENTION_PACKED, AttentionScratch, BlockLists, Input, LinearOps, LinearScratch, MAX_LANES,
     SelectionScratch, Target, attention_block_lists, attention_rows, float_projection,
@@ -97,18 +97,32 @@ impl AttentionLayer<'_> {
         })
     }
 
+    /// The table that a step of `rows` rows reads its input from, if any.
+    pub fn input_table<'s>(
+        &self,
+        rows: u32,
+        scratch: &'s AttentionLayerScratch,
+    ) -> Result<Option<&'s LinearScratch>> {
+        let tabulated = self.linear.takes_table(&self.packed(), rows)?;
+        Ok(tabulated.then_some(&scratch.linear))
+    }
+
     /// `output = mixer(input)` for the step's bf16 rows, after the step's
     /// [`KvStep::rope_tables`]. From three rows on both must hold whole lanes
     /// of [`LANE_ROWS`] rows. Once a lane is past the dense attention's
     /// tokens, the rows of all read the blocks they select.
-    pub fn decode(
+    pub fn decode<'a>(
         &self,
         graph: &mut CommandGraph,
         step: &KvStep,
-        input: &Buffer,
+        input: impl Into<MixerInput<'a>>,
         output: &Buffer,
         scratch: &AttentionLayerScratch,
     ) -> Result<()> {
+        let MixerInput {
+            rows: input,
+            tabulated,
+        } = input.into();
         let rows = step.block.rows();
         over_scratch("an attention step", rows, scratch.rows)?;
         let selects = step.most_tokens() > self.dims.dense_tokens();
@@ -136,7 +150,7 @@ impl AttentionLayer<'_> {
         self.linear.project(
             graph,
             &self.packed(),
-            Input::Rows(input),
+            Input::tabulated_or(tabulated, input),
             Target::bf16(packed, ATTENTION_PACKED),
             rows,
             linear,
@@ -155,11 +169,7 @@ impl AttentionLayer<'_> {
             sparse.map(|s| (&s.lists, &s.selection)),
             attention,
         )?;
-        let hidden = if tabulated {
-            Input::Table
-        } else {
-            Input::Rows(hidden)
-        };
+        let hidden = Input::tabulated_or(tabulated, hidden);
         self.linear.project(
             graph,
             &last,

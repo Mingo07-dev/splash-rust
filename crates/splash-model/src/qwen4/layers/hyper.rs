@@ -3,7 +3,8 @@
 //!
 //! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
 //! runtime/model/Qwen4ExpTarget.cpp (Apache-2.0; see NOTICE). Changes: the
-//! low rank's activation and the mix are never folded into the projections.
+//! low rank's activation and the mix are folded into the table of the next
+//! projection where that reads one, never into the projection before them.
 
 use splash_metal::{Buffer, CommandGraph, Device};
 
@@ -62,7 +63,9 @@ impl<'l> MixLayer<'l> {
 
     /// `output = mix(streams)` for `rows` rows, bf16. A mix with an injection
     /// leaves its branch's weights. `combines`: the last branch is still to be
-    /// added to the streams, which is done first.
+    /// added to the streams, which is done first. `table`: of the projection
+    /// that reads `output` first, where that takes one, which is filled too.
+    #[allow(clippy::too_many_arguments)]
     pub fn decode(
         &self,
         graph: &mut CommandGraph,
@@ -70,6 +73,7 @@ impl<'l> MixLayer<'l> {
         residual: &Residual,
         combines: bool,
         output: &Buffer,
+        table: Option<&LinearScratch>,
         scratch: &MixScratch,
     ) -> Result<()> {
         over_scratch("a mix", rows, scratch.rows)?;
@@ -89,12 +93,20 @@ impl<'l> MixLayer<'l> {
         let low = Target::bf16(&scratch.low, down.rows);
         self.linear
             .project(graph, &[down], normalized, low, rows, linear)?;
-        self.hyper.low(graph, &scratch.low, rows);
-        let low = Input::Rows(&scratch.low);
+        let tabulated = self.linear.takes_table(&[up], rows)?;
+        self.hyper
+            .low(graph, &scratch.low, tabulated.then_some(linear), rows);
+        let low = Input::tabulated_or(tabulated, &scratch.low);
         let gate = Target::bf16(&scratch.gate, up.rows);
         self.linear.project(graph, &[up], low, gate, rows, linear)?;
-        self.hyper
-            .mix(graph, &scratch.normalized, &scratch.gate, output, rows);
+        self.hyper.mix(
+            graph,
+            &scratch.normalized,
+            &scratch.gate,
+            output,
+            table,
+            rows,
+        );
         Ok(())
     }
 }
