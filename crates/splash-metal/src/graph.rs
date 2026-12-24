@@ -10,15 +10,15 @@ use crate::buffer::{Buffer, Plain};
 pub struct PipelineKey {
     pub name: String,
     pub constants: Vec<u32>,
+    /// Of the experts' MMA passes, the build that rounds a row the same
+    /// whatever rows share its tile.
+    pub staged: bool,
 }
 
 impl PipelineKey {
     /// A function without function constants.
     pub fn new(name: impl Into<String>) -> Self {
-        Self {
-            name: name.into(),
-            constants: Vec::new(),
-        }
+        Self::with_constants(name, Vec::new())
     }
 
     /// A function specialised by `constants` at indices 0 up.
@@ -26,7 +26,13 @@ impl PipelineKey {
         Self {
             name: name.into(),
             constants,
+            staged: false,
         }
+    }
+
+    /// The function's staged build, if `staged`.
+    pub fn staged(self, staged: bool) -> Self {
+        Self { staged, ..self }
     }
 }
 

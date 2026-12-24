@@ -9,7 +9,7 @@ use splash_metal::{Buffer, CommandGraph, Device};
 
 use super::{Rows, linear_scratch, over_scratch};
 use crate::ops::{
-    ATTENTION_PACKED, AttentionScratch, BlockLists, Input, LinearOps, LinearScratch,
+    ATTENTION_PACKED, AttentionScratch, BlockLists, Input, LinearOps, LinearScratch, MAX_LANES,
     SelectionScratch, Target, attention_block_lists, attention_rows, float_projection,
     indexer_pool, indexer_project, indexer_project_pool, indexer_prompt, indexer_select,
     indexer_select_rows, prompt_score_rows,
@@ -79,8 +79,12 @@ impl AttentionLayer<'_> {
                 query: held.f32(weights.indexer_query.rows)?,
                 key: held.f32(weights.indexer_key.rows)?,
                 selection: SelectionScratch::new(device, tokens, rows, prompt_score_rows(tokens))?,
-                // Each lane may leave a tile short.
-                lists: BlockLists::new(device, top_blocks, rows / LANE_ROWS + lanes as u32)?,
+                // Each lane may leave a tile short; rows apart take one each.
+                lists: BlockLists::new(
+                    device,
+                    top_blocks,
+                    (rows / LANE_ROWS + lanes as u32).max(MAX_LANES as u32),
+                )?,
             })
         });
         Ok(AttentionLayerScratch {

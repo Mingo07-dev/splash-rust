@@ -17,6 +17,18 @@ pub const PREFILL_ROWS: u32 = 64;
 /// The inputs a K split of the MMA tile must keep whole.
 const MMA_UNIT: u32 = 32;
 
+/// Whether the rows of a step may sum in an order that depends on how many they
+/// are.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RowMode {
+    /// The tiles upstream picks by the number of rows.
+    #[default]
+    Shared,
+    /// The same tiles for any number of rows up to [`DECODE_ROWS`]: a row's
+    /// bits are those it would have alone.
+    Independent,
+}
+
 /// A tier asks for up to `splits` K partitions while the grid stays under
 /// `groups_per_core` threadgroups a core and a partition keeps `inputs`.
 struct SplitTier {
@@ -67,9 +79,15 @@ pub enum LinearTile {
     Prefill { tiles: u32, splits: u32 },
 }
 
+/// K partitions of an affine projection keep this many inputs, and are this many
+/// at most.
+const AFFINE_PARTITION_INPUTS: u32 = 1024;
+const AFFINE_MOST_SPLITS: u32 = 16;
+
 /// The tile of a projection of `rows` rows to `outputs` values in all, stored
 /// in `formats` one after another, or `None` without rows.
 pub fn linear_tile(
+    mode: RowMode,
     formats: &[&QuantFormat],
     rows: u32,
     outputs: u32,
@@ -80,7 +98,7 @@ pub fn linear_tile(
     let splits = |unit, tiers| k_splits(outputs / TILE_ROWS, inputs, cores, unit, tiers);
     match rows {
         0 => None,
-        1..=COLUMN_ROWS => Some(LinearTile::Column),
+        1..=COLUMN_ROWS if mode == RowMode::Shared => Some(LinearTile::Column),
         _ if rows > DECODE_ROWS => {
             let tiles = rows.div_ceil(PREFILL_ROWS);
             let grid = tiles * (outputs / TILE_ROWS);
@@ -91,10 +109,13 @@ pub fn linear_tile(
         }
         _ if formats.iter().all(|f| f.register_takes(inputs)) => {
             let unit = formats.iter().map(|f| f.register_unit()).max()?;
-            Some(LinearTile::Register {
-                lanes,
-                splits: splits(unit, &REGISTER_TIERS),
-            })
+            let splits = if formats.iter().all(|f| f.is_affine()) {
+                let bits16 = formats.iter().map(|f| f.bits16()).max()?;
+                affine_splits(outputs, inputs, bits16, cores)
+            } else {
+                splits(unit, &REGISTER_TIERS)
+            };
+            Some(LinearTile::Register { lanes, splits })
         }
         _ => Some(LinearTile::Mma {
             lanes,
@@ -124,13 +145,58 @@ fn k_splits(grid: u32, inputs: u32, cores: u32, unit: u32, tiers: &[SplitTier]) 
     splits
 }
 
+/// K partitions of an affine projection on the register tile: those of least
+/// time, whatever the rows, the fewest where they tie.
+fn affine_splits(outputs: u32, inputs: u32, bits16: u32, cores: u32) -> u32 {
+    let blocks = inputs / 32;
+    let mut best = (u64::MAX, 1);
+    let mut splits = 1;
+    while splits <= AFFINE_MOST_SPLITS
+        && blocks.is_multiple_of(splits)
+        && (splits == 1 || inputs / splits >= AFFINE_PARTITION_INPUTS)
+    {
+        let groups = outputs / TILE_ROWS * splits;
+        let time = affine_time(groups, blocks / splits, splits, bits16, cores);
+        best = best.min((time, splits));
+        splits *= 2;
+    }
+    best.1
+}
+
+/// The bits a core streams while the grid's `groups` threadgroups run in waves
+/// of 12 a core, `steps` blocks of 32 inputs each. A wave takes at least the
+/// time of 10 threadgroups a core, or 6 after another wave; split ones also
+/// store their partial sums of one lane, which the last reads back.
+fn affine_time(groups: u32, steps: u32, splits: u32, bits16: u32, cores: u32) -> u64 {
+    const RESIDENT: u32 = 12;
+    let waves = groups.div_ceil(cores).div_ceil(RESIDENT);
+    let full = (waves - 1) * RESIDENT * cores;
+    let floor = if waves > 1 { 6 } else { 10 } * cores;
+    let streamed = full + (groups - full).max(floor);
+    let step_bits = u64::from(TILE_ROWS * 32 * bits16 / 16);
+    let partial_bits = if splits > 1 {
+        2 * u64::from(LANE_ROWS * TILE_ROWS * 32)
+    } else {
+        0
+    };
+    u64::from(steps) * step_bits * u64::from(streamed) + u64::from(groups) * partial_bits
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::quant::AFFINE4;
     use splash_gguf::TensorType;
 
     fn tile(t: TensorType, rows: u32, n: u32, k: u32) -> Option<LinearTile> {
-        linear_tile(&[QuantFormat::of(t).unwrap()], rows, n, k, 32)
+        linear_tile(
+            RowMode::Shared,
+            &[QuantFormat::of(t).unwrap()],
+            rows,
+            n,
+            k,
+            32,
+        )
     }
 
     #[test]
@@ -177,6 +243,27 @@ mod tests {
     }
 
     #[test]
+    fn affine_splits_do_not_depend_on_the_rows() {
+        let tile = |rows, n, k| linear_tile(RowMode::Independent, &[&AFFINE4], rows, n, k, 32);
+        for (n, k, splits) in [
+            // The draft's projections: q+k+v, output, gate, down, captures.
+            (2560, 2048, 2),
+            (2048, 2048, 2),
+            (6144, 2048, 2),
+            (2048, 6144, 4),
+            (2048, 10_240, 8),
+        ] {
+            for (rows, lanes) in [(1, 1), (8, 1), (32, 4)] {
+                assert_eq!(
+                    tile(rows, n, k),
+                    Some(LinearTile::Register { lanes, splits }),
+                    "{n} x {k}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn a_format_the_register_tile_refuses_takes_the_mma_tile() {
         assert_eq!(
             tile(TensorType::F16, 3, 2048, 4096),
@@ -188,7 +275,7 @@ mod tests {
         // One refused part sends the whole projection there.
         let formats = [TensorType::Q8_0, TensorType::F16].map(|t| QuantFormat::of(t).unwrap());
         assert!(matches!(
-            linear_tile(&formats, 16, 12_544, 2048, 32),
+            linear_tile(RowMode::Shared, &formats, 16, 12_544, 2048, 32),
             Some(LinearTile::Mma { lanes: 2, .. })
         ));
     }

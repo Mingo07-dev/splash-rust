@@ -10,6 +10,8 @@ pub enum ModelError {
     Gguf(#[from] splash_gguf::GgufError),
     #[error(transparent)]
     Metal(#[from] splash_metal::MetalError),
+    #[error("safetensors: {0}")]
+    Safetensors(String),
     #[error("metadata {key}: expected {expected}, found {found}")]
     Metadata {
         key: String,

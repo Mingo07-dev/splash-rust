@@ -3,6 +3,8 @@
 
 mod attention;
 mod block;
+mod copy;
+mod draft;
 mod embedding;
 mod gdn;
 mod hyper;
@@ -13,12 +15,19 @@ mod ngram;
 mod normalization;
 mod rope;
 mod sampling;
+mod selector;
 
 pub(crate) use attention::KvLayer;
 pub use attention::{
     ATTENTION_PACKED, AttentionScratch, BlockLists, attention_block_lists, attention_rows,
 };
 pub use block::{Block, MAX_BLOCK_ROWS, MAX_PROMPT_ROWS};
+pub use copy::{RowsAt, copy_rows};
+pub use draft::{
+    CONV_GROUP, CONV_STAGES, CONV_TAPS, ConvStage, DRAFT_HEAD, DRAFT_HEADS, DRAFT_KV_HEADS,
+    DRAFT_ROWS, DRAFT_WINDOW, DraftAttentionScratch, DraftRing, HeadNorms, Rotation,
+    draft_attention, draft_context, draft_conv,
+};
 pub use embedding::embed_iq4_nl;
 pub use gdn::{GdnPrefillScratch, PACKED_STRIDE, gdn_decode, gdn_prefill};
 pub use hyper::{HyperMix, HyperOps, HyperScratch};
@@ -30,8 +39,9 @@ pub use linear::{Input, LinearOps, LinearScratch, ScratchSize, Target, float_pro
 pub use moe::{MoePlan, MoeScratch, moe_combine, moe_experts, moe_route};
 pub use ngram::{ngram_commit, ngram_convolution, ngram_gate};
 pub use normalization::rms_norm;
-pub use rope::{TARGET_PAIRS, target_rope_tables};
+pub use rope::{DRAFT_PAIRS, TARGET_PAIRS, draft_rope_tables, target_rope_tables};
 pub use sampling::{LaneRows, MAX_LANES, PENALTY_COUNT, PENALTY_PROMPT, SamplingScratch, select};
+pub use selector::{CANDIDATES, Lattice, PROPOSED, SELECTOR_RANK, SelectorScratch, draft_select};
 
 use splash_metal::{Buffer, Dispatch, Grid, PipelineKey, Size3};
 

@@ -109,7 +109,12 @@ impl Attention<'_> {
 
 /// The softmax of the scaled products of `query` with the keys of `tokens` at
 /// columns `from` on, over the values there.
-fn attend(query: &[f32], history: &AttentionHistory, tokens: &[usize], from: usize) -> Vec<f32> {
+pub(super) fn attend(
+    query: &[f32],
+    history: &AttentionHistory,
+    tokens: &[usize],
+    from: usize,
+) -> Vec<f32> {
     let scale = (query.len() as f64).sqrt().recip();
     let part = |row: &'_ Vec<f32>| row[from..][..query.len()].to_vec();
     let scores = tokens.iter().map(|&token| {

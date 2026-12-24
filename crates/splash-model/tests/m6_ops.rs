@@ -19,6 +19,7 @@ use splash_model::qwen4::Dimensions;
 use splash_model::qwen4::dimensions::QWEN4_35B;
 use splash_model::qwen4::weights::{Floats, HyperWeights, MixerWeights, Planes};
 use splash_model::reference;
+use splash_model::selection::RowMode;
 
 const STREAMS: usize = 4;
 
@@ -138,6 +139,7 @@ fn a_scratch_sized_for_closer_rows_is_refused() {
     let rows = 16;
     let ops = LinearOps {
         cores: m6.device.capabilities().gpu_cores,
+        mode: RowMode::Shared,
     };
     let input = m6.bf16(rows as usize * HIDDEN);
     let output = m6.bf16(rows as usize * PACKED_STRIDE as usize);

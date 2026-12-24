@@ -17,9 +17,10 @@ use super::ple::{PleStates, PleStep, PleTable};
 use super::state::{GdnPrefill, GdnStates, GdnStep};
 use super::weights::{HeadWeights, HyperWeights, LayerWeights, MixerWeights, WeightLoader};
 use crate::ops::{
-    Block, HyperOps, Input, LinearOps, LinearScratch, MAX_BLOCK_ROWS, MoeScratch, Target,
-    embed_iq4_nl,
+    Block, HyperOps, Input, LinearOps, LinearScratch, MAX_BLOCK_ROWS, MoeScratch, RowsAt, Target,
+    copy_rows, embed_iq4_nl,
 };
+use crate::selection::RowMode;
 use crate::{ModelError, Result};
 
 /// A model's weights, but for the n-gram table: that stays in the GGUF.
@@ -28,6 +29,8 @@ pub struct Model<'a> {
     pub dims: Dimensions,
     pub layers: Vec<LayerWeights>,
     pub head: HeadWeights,
+    /// Of the steps, their scratch and their graphs alike.
+    pub mode: RowMode,
     embedding: Buffer,
     table: PleTable<'a>,
     cores: u32,
@@ -55,7 +58,18 @@ pub struct Step {
     pub gdn: GdnRows,
     pub kv: KvStep,
     pub ple: PleStep,
+    /// Whether it leaves its rows in the scratch's captures, if it has them.
+    pub captured: bool,
     tokens: Buffer,
+}
+
+/// The inputs of some layers' mixers, kept for a draft.
+#[derive(Clone, Debug)]
+pub struct Captures {
+    /// bf16, for each row of a step the layers' one after the other.
+    pub rows: Buffer,
+    /// The layers whose outputs these are: the next one's mixer reads them.
+    layers: Vec<u32>,
 }
 
 /// What the layers of one command graph share, and the logits it leaves.
@@ -73,6 +87,13 @@ pub struct Scratch {
     moe: MoeScratch,
     ple: Option<PleScratch>,
     head: LinearScratch,
+    captures: Option<Captures>,
+}
+
+impl Scratch {
+    pub fn captures(&self) -> Option<&Captures> {
+        self.captures.as_ref()
+    }
 }
 
 impl States {
@@ -128,6 +149,7 @@ impl<'a> Model<'a> {
                 .map(|layer| loader.layer(layer))
                 .collect::<Result<_>>()?,
             head: loader.head()?,
+            mode: RowMode::default(),
             embedding: loader.embedding()?,
             table: PleTable::open(file, &dims)?,
             cores: device.capabilities().gpu_cores,
@@ -190,6 +212,31 @@ impl<'a> Model<'a> {
             moe: MoeScratch::new(device, &self.dims, rows)?,
             ple: ple.map(|l| l.scratch(device, rows)).transpose()?,
             head: linear_scratch(device, head.into_iter(), logit_rows)?,
+            captures: None,
+        })
+    }
+
+    /// Has the steps leave the outputs of `layers` in `scratch`, one of
+    /// [`Self::scratch`] for as many `rows`.
+    pub fn capturing(
+        &self,
+        device: &Device,
+        scratch: Scratch,
+        layers: &[u32],
+        rows: u32,
+    ) -> Result<Scratch> {
+        if let Some(last) = layers.iter().find(|&&l| l + 1 >= self.dims.layers) {
+            let what = format!("the output of layer {last}, which no mixer reads");
+            return Err(ModelError::Unsupported(what));
+        }
+        let width = layers.len() as u32 * self.dims.hidden;
+        let captures = Captures {
+            rows: Rows { device, rows }.bf16(width)?,
+            layers: layers.to_vec(),
+        };
+        Ok(Scratch {
+            captures: Some(captures),
+            ..scratch
         })
     }
 
@@ -205,7 +252,10 @@ impl<'a> Model<'a> {
         let rows: Vec<u32> = tokens.iter().map(|t| t.len() as u32).collect();
         let tokens = tokens.concat();
         self.check_tokens(&tokens)?;
-        let block = Block::chains(device, &rows)?;
+        let block = match self.mode {
+            RowMode::Shared => Block::chains(device, &rows)?,
+            RowMode::Independent => Block::rows_apart(device, &rows)?,
+        };
         let table = &self.table;
         Ok(Step {
             kv: states.kv.step(device, lanes, block.clone())?,
@@ -214,6 +264,7 @@ impl<'a> Model<'a> {
                 .ple
                 .step(device, table, lanes, &tokens, block.clone())?,
             tokens: device.buffer_with(&tokens)?,
+            captured: true,
             block,
         })
     }
@@ -238,6 +289,7 @@ impl<'a> Model<'a> {
                 .ple
                 .prefill(device, table, lane, tokens, block.clone())?,
             tokens: device.buffer_with(tokens)?,
+            captured: true,
             block,
         })
     }
@@ -262,22 +314,24 @@ impl<'a> Model<'a> {
     /// attention layers share.
     pub fn embed(&self, graph: &mut CommandGraph, step: &Step, scratch: &Scratch) {
         let rows = step.block.rows();
-        let Dimensions {
-            vocabulary, hidden, ..
-        } = self.dims;
-        let (tokens, output) = (&step.tokens, &scratch.mixed);
-        embed_iq4_nl(
-            graph,
-            tokens,
-            &self.embedding,
-            output,
-            rows,
-            vocabulary,
-            hidden,
-        );
+        let output = &scratch.mixed;
+        self.embed_tokens(graph, &step.tokens, output, rows);
         self.hyper()
             .init(graph, output, &scratch.residual.streams, rows);
         step.kv.rope_tables(graph);
+    }
+
+    /// The embedded `tokens`, bf16.
+    pub fn embed_tokens(
+        &self,
+        graph: &mut CommandGraph,
+        tokens: &Buffer,
+        output: &Buffer,
+        rows: u32,
+    ) {
+        let (weights, dims) = (&self.embedding, &self.dims);
+        let (vocabulary, hidden) = (dims.vocabulary, dims.hidden);
+        embed_iq4_nl(graph, tokens, weights, output, rows, vocabulary, hidden);
     }
 
     /// Runs a layer after the one before it. Where [`Self::defers_combine`],
@@ -304,6 +358,9 @@ impl<'a> Model<'a> {
             mixed,
             &scratch.mix,
         )?;
+        if let Some(captures) = scratch.captures.as_ref().filter(|_| step.captured) {
+            self.capture(graph, index as u32, mixed, captures, rows);
+        }
         let linear = self.linear();
         match &layer.mixer {
             MixerWeights::Gdn(weights) => {
@@ -339,6 +396,7 @@ impl<'a> Model<'a> {
         MoeLayer {
             dims: &self.dims,
             weights: &layer.moe,
+            mode: self.mode,
         }
         .decode(graph, rows, mixed, &residual.branch, &scratch.moe)?;
         if !self.defers_combine(index) {
@@ -350,6 +408,35 @@ impl<'a> Model<'a> {
             self.hyper().combine(graph, streams, branch, weights, rows);
         }
         Ok(())
+    }
+
+    /// Keeps the rows that the mixer of layer `index` reads, where a draft
+    /// wants them.
+    fn capture(
+        &self,
+        graph: &mut CommandGraph,
+        index: u32,
+        mixed: &Buffer,
+        captures: &Captures,
+        rows: u32,
+    ) {
+        let hidden = self.dims.hidden;
+        let slots = (0..).zip(&captures.layers);
+        for (slot, _) in slots.filter(|&(_, layer)| layer + 1 == index) {
+            let source = RowsAt {
+                buffer: mixed,
+                row: 0,
+                stride: hidden,
+                column: 0,
+            };
+            let kept = RowsAt {
+                buffer: &captures.rows,
+                row: 0,
+                stride: captures.layers.len() as u32 * hidden,
+                column: slot * hidden,
+            };
+            copy_rows(graph, source, kept, rows, hidden);
+        }
     }
 
     /// The logits after the last layer: of a prompt, only its last row's.
@@ -424,6 +511,9 @@ impl<'a> Model<'a> {
     }
 
     fn linear(&self) -> LinearOps {
-        LinearOps { cores: self.cores }
+        LinearOps {
+            cores: self.cores,
+            mode: self.mode,
+        }
     }
 }

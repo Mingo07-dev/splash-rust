@@ -31,6 +31,85 @@ pub struct Planes {
 }
 
 impl Planes {
+    /// Weights as stored, `rows` of them in `native`, in the planes of `format`.
+    pub fn repacked(
+        device: &Device,
+        format: &'static QuantFormat,
+        rows: u32,
+        columns: u32,
+        native: &[u8],
+    ) -> Result<Self> {
+        if !rows.is_multiple_of(TILE_ROWS) || !columns.is_multiple_of(format.meta_groups * GROUP) {
+            return Err(ModelError::Unsupported(format!(
+                "{rows} x {columns} weights do not fill {} tiles",
+                format.name
+            )));
+        }
+        let layout = format.layout(rows, columns);
+        let plane1_at = layout.plane0.next_multiple_of(SECTION);
+        let meta_at = plane1_at + layout.plane1.next_multiple_of(SECTION);
+        let offset = |at: usize| {
+            u32::try_from(at)
+                .map_err(|_| ModelError::Unsupported("a projection over 4 GiB".to_owned()))
+        };
+        let params = RepackParams {
+            rows,
+            input_size: columns,
+            fmt: format.id,
+            src_row_bytes: offset(native.len() / rows as usize)?,
+            dst_plane1: offset(plane1_at)?,
+            dst_meta: offset(meta_at)?,
+        };
+        let image = device.buffer(meta_at + layout.meta, Storage::Private)?;
+        let mut graph = CommandGraph::new();
+        graph.push(Dispatch {
+            pipeline: PipelineKey::new("gguf_repack_apple7_8"),
+            buffers: vec![device.buffer_with(native)?, image.clone()],
+            params: Some(Dispatch::params_bytes(&params)),
+            addressed: Vec::new(),
+            grid: Grid::Threadgroups(Size3::linear(
+                (rows * (columns / GROUP)).div_ceil(REPACK_THREADS),
+            )),
+            threads_per_group: Size3::linear(REPACK_THREADS),
+        });
+        device.run(&graph)?;
+        Ok(Self {
+            format,
+            rows,
+            columns,
+            plane0: image.view(0, layout.plane0)?,
+            plane1: (layout.plane1 > 0)
+                .then(|| image.view(plane1_at, layout.plane1))
+                .transpose()?,
+            meta: image.view(meta_at, layout.meta)?,
+        })
+    }
+
+    /// The weights of the outputs from `first` on: whole tiles.
+    pub fn rows_from(&self, first: u32) -> Result<Self> {
+        if !first.is_multiple_of(TILE_ROWS) || first >= self.rows {
+            return Err(ModelError::Unsupported(format!(
+                "outputs from {first} of {}",
+                self.rows
+            )));
+        }
+        // Each plane holds the tiles in turn, all of one size.
+        let rows = self.rows - first;
+        let at = self.format.layout(first, self.columns);
+        let held = self.format.layout(rows, self.columns);
+        let plane1 = self.plane1.as_ref();
+        Ok(Self {
+            format: self.format,
+            rows,
+            columns: self.columns,
+            plane0: self.plane0.view(at.plane0, held.plane0)?,
+            plane1: plane1
+                .map(|plane| plane.view(at.plane1, held.plane1))
+                .transpose()?,
+            meta: self.meta.view(at.meta, held.meta)?,
+        })
+    }
+
     /// What binds as plane1: formats without one bind plane0 again.
     pub fn plane1_slot(&self) -> Buffer {
         self.plane1.as_ref().unwrap_or(&self.plane0).clone()
@@ -398,62 +477,7 @@ impl<'a> WeightLoader<'a> {
             self.append_rows(&tensor, part, &mut native);
         }
         let rows = parts.iter().map(|p| p.rows).sum();
-        self.repack(format, rows, columns, &native)
-    }
-
-    fn repack(
-        &self,
-        format: &'static QuantFormat,
-        rows: u32,
-        columns: u32,
-        native: &[u8],
-    ) -> Result<Planes> {
-        if !rows.is_multiple_of(TILE_ROWS) || !columns.is_multiple_of(format.meta_groups * GROUP) {
-            return Err(ModelError::Unsupported(format!(
-                "{rows} x {columns} weights do not fill {} tiles",
-                format.name
-            )));
-        }
-        let layout = format.layout(rows, columns);
-        let plane1_at = layout.plane0.next_multiple_of(SECTION);
-        let meta_at = plane1_at + layout.plane1.next_multiple_of(SECTION);
-        let offset = |at: usize| {
-            u32::try_from(at)
-                .map_err(|_| ModelError::Unsupported("a projection over 4 GiB".to_owned()))
-        };
-        let params = RepackParams {
-            rows,
-            input_size: columns,
-            fmt: format.id,
-            src_row_bytes: offset(native.len() / rows as usize)?,
-            dst_plane1: offset(plane1_at)?,
-            dst_meta: offset(meta_at)?,
-        };
-        let image = self
-            .device
-            .buffer(meta_at + layout.meta, Storage::Private)?;
-        let mut graph = CommandGraph::new();
-        graph.push(Dispatch {
-            pipeline: PipelineKey::new("gguf_repack_apple7_8"),
-            buffers: vec![self.device.buffer_with(native)?, image.clone()],
-            params: Some(Dispatch::params_bytes(&params)),
-            addressed: Vec::new(),
-            grid: Grid::Threadgroups(Size3::linear(
-                (rows * (columns / GROUP)).div_ceil(REPACK_THREADS),
-            )),
-            threads_per_group: Size3::linear(REPACK_THREADS),
-        });
-        self.device.run(&graph)?;
-        Ok(Planes {
-            format,
-            rows,
-            columns,
-            plane0: image.view(0, layout.plane0)?,
-            plane1: (layout.plane1 > 0)
-                .then(|| image.view(plane1_at, layout.plane1))
-                .transpose()?,
-            meta: image.view(meta_at, layout.meta)?,
-        })
+        Planes::repacked(self.device, format, rows, columns, &native)
     }
 
     fn float_rows(&self, range: RowRange<'_>, columns: u32, load: FloatAs) -> Result<Floats> {

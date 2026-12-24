@@ -2,6 +2,7 @@
 //! formulas and not from the kernels, which the tests check against them.
 
 mod attention;
+mod draft;
 mod gdn;
 mod moe;
 mod ple;
@@ -9,6 +10,7 @@ mod sampling;
 mod selection;
 
 pub use attention::{Attention, AttentionHistory};
+pub use draft::{Draft, DraftConv, DraftLayer};
 pub use gdn::{Gdn, GdnState};
 pub use moe::{Expert, moe_routes};
 pub use ple::Ple;

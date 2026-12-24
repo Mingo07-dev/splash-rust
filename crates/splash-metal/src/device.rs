@@ -21,6 +21,10 @@ use crate::graph::PipelineKey;
 
 /// The metallib `build.rs` compiled from `kernels/src`.
 pub const BUILT_METALLIB: &str = env!("SPLASH_METALLIB");
+/// The experts' MMA passes built to run every tile staged ([`PipelineKey::staged`]).
+const STAGED_EXPERTS_METALLIB: &str = env!("SPLASH_STAGED_EXPERTS_METALLIB");
+/// `kMoeStagedOnly`, of that build.
+const STAGED_CONSTANT: usize = 6;
 
 pub(crate) type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
 
@@ -47,6 +51,7 @@ pub struct Device {
     raw: Retained<ProtocolObject<dyn MTLDevice>>,
     pub(crate) queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     library: Retained<ProtocolObject<dyn MTLLibrary>>,
+    staged_experts: Retained<ProtocolObject<dyn MTLLibrary>>,
     library_path: PathBuf,
     pipelines: Mutex<HashMap<PipelineKey, Pipeline>>,
     capabilities: Capabilities,
@@ -63,11 +68,13 @@ impl Device {
         let raw = MTLCreateSystemDefaultDevice().ok_or(MetalError::NoDevice)?;
         let queue = raw.newCommandQueue().ok_or(MetalError::NoCommandQueue)?;
         let library = load_library(&raw, path)?;
+        let staged_experts = load_library(&raw, Path::new(STAGED_EXPERTS_METALLIB))?;
         let capabilities = capabilities_of(&raw);
         Ok(Self {
             raw,
             queue,
             library,
+            staged_experts,
             library_path: path.to_path_buf(),
             pipelines: Mutex::new(HashMap::new()),
             capabilities,
@@ -154,9 +161,13 @@ impl Device {
 
     fn function(&self, key: &PipelineKey) -> Result<Retained<ProtocolObject<dyn MTLFunction>>> {
         let name = NSString::from_str(&key.name);
+        let library = if key.staged {
+            &self.staged_experts
+        } else {
+            &self.library
+        };
         if key.constants.is_empty() {
-            return self
-                .library
+            return library
                 .newFunctionWithName(&name)
                 .ok_or_else(|| MetalError::Function {
                     name: key.name.clone(),
@@ -174,7 +185,18 @@ impl Device {
                 );
             }
         }
-        self.library
+        if key.staged {
+            let on = true;
+            // SAFETY: `on` is a live bool, matching MTLDataType::Bool.
+            unsafe {
+                values.setConstantValue_type_atIndex(
+                    NonNull::from(&on).cast(),
+                    MTLDataType::Bool,
+                    STAGED_CONSTANT,
+                );
+            }
+        }
+        library
             .newFunctionWithName_constantValues_error(&name, &values)
             .map_err(|error| MetalError::Function {
                 name: key.name.clone(),

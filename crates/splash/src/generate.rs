@@ -5,16 +5,19 @@ use std::error::Error;
 use std::fs;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{self, Write};
+use std::path::Path;
 use std::str::FromStr;
 use std::time::Instant;
 
 use splash_engine::decode::{Finish, Sequence, generate};
 use splash_gguf::GgufFile;
 use splash_metal::Device;
+use splash_model::draft::Draft;
 use splash_model::qwen4::dimensions::{DEFAULT_SAMPLING, STOP_TOKENS};
 use splash_model::qwen4::graph::Model;
 use splash_model::qwen4::kv::MOST_TOKENS;
 use splash_model::sampling::Sampling;
+use splash_model::selection::RowMode;
 use splash_tokenizer::Tokenizer;
 
 /// Where the text to go on from is.
@@ -41,6 +44,8 @@ impl Prompt {
 #[derive(Debug, PartialEq)]
 pub struct Options {
     model: String,
+    /// The folder of the draft that guesses its tokens.
+    draft: Option<String>,
     prompt: Prompt,
     max_tokens: usize,
     /// Tokens to make room for; what the request needs if not given.
@@ -54,12 +59,14 @@ impl Options {
     /// Reads the flags, each with its value. The last prompt given counts, and
     /// what is not said of the sampling is the model's default.
     pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Self, String> {
-        let (mut model, mut prompt, mut max_tokens, mut context) = (None, None, 256, None);
+        let (mut model, mut draft, mut prompt) = (None, None, None);
+        let (mut max_tokens, mut context) = (256, None);
         let (mut sampling, mut seed) = (DEFAULT_SAMPLING, None);
         while let Some(flag) = args.next() {
             let mut value = || args.next().ok_or(format!("{flag} needs a value"));
             match flag.as_str() {
                 "--model" => model = Some(value()?),
+                "--draft" => draft = Some(value()?),
                 "--prompt" => prompt = Some(Prompt::Text(value()?)),
                 "--prompt-file" => prompt = Some(Prompt::File(value()?)),
                 "--max-tokens" => max_tokens = number(&flag, &value()?)?,
@@ -77,6 +84,7 @@ impl Options {
         }
         Ok(Self {
             model: model.ok_or("--model is missing")?,
+            draft,
             prompt: prompt.ok_or("--prompt or --prompt-file is missing")?,
             max_tokens,
             context,
@@ -145,12 +153,21 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     )?;
 
     let device = Device::new()?;
-    let model = Model::load(&device, &file)?;
+    let mut model = Model::load(&device, &file)?;
+    // The same tokens with a draft as without.
+    model.mode = RowMode::Independent;
+    let draft = match &options.draft {
+        Some(folder) => Some(Draft::load(&device, Path::new(folder), &model)?),
+        None => None,
+    };
     let seed = options
         .seed
         .unwrap_or_else(|| RandomState::new().hash_one(0));
     let mut sequence =
         Sequence::new(&device, &model, room)?.with_sampling(options.sampling, seed)?;
+    if let Some(draft) = &draft {
+        sequence = sequence.with_draft(draft)?;
+    }
 
     let decode = |tokens: &[u32]| tokenizer.decode(tokens, true);
     let mut pending = Pending::default();
@@ -160,7 +177,11 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     let mut count = 0;
     let start = Instant::now();
     let mut first = start;
-    let feed = |tokens: &[u32]| -> Result<u32, Box<dyn Error>> { Ok(sequence.feed(tokens)?) };
+    let mut steps = 0;
+    let feed = |tokens: &[u32]| {
+        steps += 1;
+        sequence.feed(tokens)
+    };
     let finish = generate(&prompt, options.max_tokens, &STOP_TOKENS, feed, |token| {
         if count == 0 {
             first = Instant::now();
@@ -184,7 +205,7 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         false => "greedy".to_owned(),
     };
     eprintln!(
-        "prompt: {} tokens in {:.2} s; output: {count} tokens, {:.1} tokens/s after the first, {choice}; ended by {reason}",
+        "prompt: {} tokens in {:.2} s; output: {count} tokens in {steps} steps, {:.1} tokens/s after the first, {choice}; ended by {reason}",
         prompt.len(),
         (first - start).as_secs_f64(),
         f64::from(count - 1).max(0.0) / (end - first).as_secs_f64(),
@@ -204,13 +225,15 @@ mod tests {
     fn options_come_in_any_order() {
         let want = Options {
             model: "m.gguf".into(),
+            draft: Some("d".into()),
             prompt: Prompt::Text("Hi".into()),
             max_tokens: 5,
             context: None,
             sampling: DEFAULT_SAMPLING,
             seed: None,
         };
-        let args = ["--max-tokens", "5", "--prompt", "Hi", "--model", "m.gguf"];
+        let mut args = vec!["--max-tokens", "5", "--prompt", "Hi", "--draft", "d"];
+        args.extend(["--model", "m.gguf"]);
         assert_eq!(parse(&args), Ok(want));
     }
 

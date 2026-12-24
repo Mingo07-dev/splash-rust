@@ -13,7 +13,7 @@ use splash_metal::{Buffer, CommandGraph, Device, Dispatch, PipelineKey, Size3, S
 use super::{GROUP_THREADS, dispatch};
 use crate::quant::TILE_ROWS;
 use crate::qwen4::weights::{Floats, Planes};
-use crate::selection::{LANE_ROWS, LinearTile, PREFILL_ROWS, linear_tile};
+use crate::selection::{LANE_ROWS, LinearTile, PREFILL_ROWS, RowMode, linear_tile};
 use crate::{ModelError, Result};
 
 /// Outputs a column tile's threadgroup computes.
@@ -181,6 +181,7 @@ impl LinearScratch {
 pub struct LinearOps {
     /// GPU cores.
     pub cores: u32,
+    pub mode: RowMode,
 }
 
 impl LinearOps {
@@ -233,15 +234,31 @@ impl LinearOps {
     }
 
     /// `target = input * weights` for `rows` rows, where each target row holds
-    /// the outputs of every segment in turn. From three rows to the most the
-    /// decode tiles take, the input and target must hold whole lanes of
-    /// [`LANE_ROWS`] rows; what the rows past `rows` hold is computed and left
+    /// the outputs of every segment in turn. On the register and MMA tiles
+    /// the input and target must hold whole lanes of [`LANE_ROWS`] rows; what the rows past `rows` hold is computed and left
     /// there.
     pub fn project(
         &self,
         graph: &mut CommandGraph,
         segments: &[&Planes],
         input: Input<'_>,
+        target: Target<'_>,
+        rows: u32,
+        scratch: &LinearScratch,
+    ) -> Result<()> {
+        self.project_gated(graph, segments, input, None, target, rows, scratch)
+    }
+
+    /// `target = silu(gates) * (input * weights)`: [`Self::project`] whose
+    /// bf16 outputs go by the activated rows of `gates`, laid out as the
+    /// target. Only on the register tile, where there are gates.
+    #[allow(clippy::too_many_arguments)]
+    pub fn project_gated(
+        &self,
+        graph: &mut CommandGraph,
+        segments: &[&Planes],
+        input: Input<'_>,
+        gates: Option<&Buffer>,
         target: Target<'_>,
         rows: u32,
         scratch: &LinearScratch,
@@ -258,7 +275,19 @@ impl LinearOps {
             LinearTile::Column | LinearTile::Prefill { .. } => rows,
             LinearTile::Register { lanes, .. } | LinearTile::Mma { lanes, .. } => lanes * LANE_ROWS,
         };
-        let suffix = if target.is_f32()? { "_f32" } else { "" };
+        let ending = match (gates, target.is_f32()?) {
+            (None, false) => "a",
+            (None, true) => "a_f32",
+            (Some(gates), false)
+                if matches!(tile, LinearTile::Register { .. })
+                    && gates.len() >= target.buffer.len() =>
+            {
+                "g"
+            }
+            (Some(_), _) => {
+                return Err(ModelError::Unsupported("gates for this projection".into()));
+            }
+        };
         let value = if target.is_f32()? { 4 } else { 2 };
         let holds = |buffer: &Buffer, columns: u32, value: usize| {
             buffer.len() >= held_rows as usize * columns as usize * value
@@ -288,7 +317,9 @@ impl LinearOps {
                 out_stride: target.columns,
                 out_offset,
                 target: target.buffer,
-                suffix,
+                // A plain epilogue has no operand: the binding must hold one.
+                operand: gates.unwrap_or(target.buffer),
+                ending,
                 scratch,
             };
             graph.push(match (tile, input) {
@@ -309,7 +340,8 @@ impl LinearOps {
 
     fn tile(&self, segments: &[&Planes], shape: Shape, rows: u32) -> Result<LinearTile> {
         let formats: Vec<_> = segments.iter().map(|s| s.format).collect();
-        linear_tile(&formats, rows, shape.outputs, shape.inputs, self.cores).ok_or_else(|| {
+        let Shape { outputs, inputs } = shape;
+        linear_tile(self.mode, &formats, rows, outputs, inputs, self.cores).ok_or_else(|| {
             let names: Vec<_> = formats.iter().map(|f| f.name).collect();
             ModelError::Unsupported(format!(
                 "{rows} rows by {} {} x {} weights",
@@ -360,8 +392,10 @@ struct Segment<'a> {
     out_stride: u32,
     out_offset: u32,
     target: &'a Buffer,
-    /// Of the kernel's name, for the target's type.
-    suffix: &'static str,
+    /// What the epilogue reads beside the sums.
+    operand: &'a Buffer,
+    /// Of the kernel's name: its epilogue and the target's type.
+    ending: &'static str,
     scratch: &'a LinearScratch,
 }
 
@@ -371,7 +405,7 @@ impl Segment<'_> {
         let mut buffers = vec![input.clone()];
         buffers.extend(self.weights_to_counters());
         dispatch(
-            PipelineKey::with_constants(format!("gguf_column_a{}", self.suffix), vec![format; 3]),
+            PipelineKey::with_constants(format!("gguf_column_{}", self.ending), vec![format; 3]),
             buffers,
             &ColumnParams {
                 rows,
@@ -408,15 +442,14 @@ impl Segment<'_> {
         };
         let groups = Size3::new(tiles, self.weights.rows / TILE_ROWS, splits);
         let kernel = |split: &str| {
-            PipelineKey::new(format!("gguf_prefill_mma_{split}{format}_a{}", self.suffix))
+            PipelineKey::new(format!("gguf_prefill_mma_{split}{format}_{}", self.ending))
         };
         if splits == 1 {
             // Without splits there are no partials and counters.
             buffers.truncate(5);
             return dispatch(kernel(""), buffers, &params, groups, PREFILL_THREADS);
         }
-        // The epilogue's operand, which a plain one lacks.
-        buffers.push(self.target.clone());
+        buffers.push(self.operand.clone());
         let prefill = params;
         let params = PrefillSplitParams { prefill, splits };
         dispatch(kernel("split_"), buffers, &params, groups, PREFILL_THREADS)
@@ -425,10 +458,9 @@ impl Segment<'_> {
     fn decode(&self, kernel: &str, inputs: &[&Buffer], splits: u32, threads: u32) -> Dispatch {
         let mut buffers: Vec<Buffer> = inputs.iter().map(|&b| b.clone()).collect();
         buffers.extend(self.weights_to_counters());
-        // The epilogue's operand, which a plain one lacks.
-        buffers.push(self.target.clone());
+        buffers.push(self.operand.clone());
         dispatch(
-            PipelineKey::new(format!("gguf_decode_{kernel}_a{}", self.suffix)),
+            PipelineKey::new(format!("gguf_decode_{kernel}_{}", self.ending)),
             buffers,
             &DecodeParams {
                 input_size: self.weights.columns,

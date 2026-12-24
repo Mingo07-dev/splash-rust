@@ -17,6 +17,7 @@ use splash_model::qwen4::kv::{KvStates, KvStep, PAGE_TOKENS};
 use splash_model::qwen4::layers::AttentionLayer;
 use splash_model::qwen4::weights::{AttentionWeights, MixerWeights};
 use splash_model::reference::{Attention, AttentionHistory, block_scores, select_blocks};
+use splash_model::selection::RowMode;
 
 const PACKED: usize = ATTENTION_PACKED as usize;
 const WIDTH: usize = 4096;
@@ -154,6 +155,7 @@ fn run(m6: &M6, weights: &AttentionWeights, layer: u32, steps: &[Step]) -> Vec<O
         index,
         linear: LinearOps {
             cores: m6.device.capabilities().gpu_cores,
+            mode: RowMode::Shared,
         },
     };
     let total: u32 = steps.iter().map(Step::rows).sum();
@@ -256,6 +258,7 @@ fn check(m6: &M6, layer: u32, tables: bool, steps: &[Step]) {
     let weights = attention_weights(m6, layer);
     let linear = LinearOps {
         cores: m6.device.capabilities().gpu_cores,
+        mode: RowMode::Shared,
     };
     let tabulated = [1, 3].map(|rows| linear.takes_table(&[&weights.output], rows).unwrap());
     println!("layer {layer}: output tables from one and three rows on: {tabulated:?}");

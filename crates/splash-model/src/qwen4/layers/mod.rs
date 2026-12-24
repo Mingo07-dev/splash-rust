@@ -22,7 +22,7 @@ use crate::{ModelError, Result};
 
 /// Buffers of whole lanes for `rows` rows, shared so that tests can read them.
 #[derive(Clone, Copy)]
-pub(super) struct Rows<'a> {
+pub(crate) struct Rows<'a> {
     pub device: &'a Device,
     pub rows: u32,
 }
@@ -45,7 +45,7 @@ impl Rows<'_> {
 
 /// What any of the projections needs for up to `rows` rows: each its segments
 /// and the columns from one target row to the next.
-pub(super) fn linear_scratch<'a>(
+pub(crate) fn linear_scratch<'a>(
     device: &Device,
     projections: impl Iterator<Item = (LinearOps, Vec<&'a Planes>, u32)>,
     rows: u32,

@@ -1,0 +1,11 @@
+//! The DFlash2 draft: a small model that proposes the tokens after the last one
+//! from the target's hidden states.
+
+mod chain;
+pub mod dimensions;
+mod model;
+pub mod weights;
+
+pub use chain::greedy_chain;
+pub use dimensions::DraftDimensions;
+pub use model::{Draft, DraftContext, DraftScratch};

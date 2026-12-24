@@ -12,10 +12,17 @@ With ``--long`` it instead reads ``testdata/oracle/long/ids.u32`` (``dump_long.p
 runs one cold window per END in ``--ends``: ids[0 : END+1], the last ``--rows`` rows
 (a multiple of 16) teacher-forced, into ``testdata/oracle/long/teacher/end_<END>.json``.
 
+With ``--draft`` it reads the same ids and keeps what the draft of splash-m1's model root
+sees and says after ids[0 : START], for each START in ``--starts`` (at most 2048): the
+target's rows it takes in, ``testdata/oracle/draft/start_<START>.captures.bf16``, and the
+lattice it proposes from the anchor ids[START], ``start_<START>.json``.
+
 Usage: .venv-oracle/bin/python -I scripts/oracle/dump_teacher_logits.py [--only NAME]
        [--rows 256] [--top 32]
        .venv-oracle/bin/python -I scripts/oracle/dump_teacher_logits.py --long
        [--ends 4096,8192,32768,131072,262144,524288] [--rows 256] [--top 32]
+       .venv-oracle/bin/python -I scripts/oracle/dump_teacher_logits.py --draft
+       [--starts 100,700,2040]
 """
 
 from __future__ import annotations
@@ -26,6 +33,7 @@ import os
 import re
 import subprocess
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
@@ -47,9 +55,13 @@ FLAGS = [
     "--activations", "bf16",
     "--weights", "original",
 ]
+DRAFT_FLAGS = ["--captures", "yes", "--draft", "yes"]
 TIMEOUT_S = 3600
 LONG_DIR = ROOT / "testdata" / "oracle" / "long"
 LONG_TIMEOUT_S = 4 * 3600
+DRAFT_DIR = ROOT / "testdata" / "oracle" / "draft"
+# Rows of a verify step, the fewest a window forces.
+CYCLE_ROWS = 8
 
 
 def _model_root(gguf: Path) -> Path:
@@ -90,6 +102,7 @@ def _run_tool(
     rows: int,
     work: Path,
     timeout_s: int = TIMEOUT_S,
+    extra: Sequence[str] = (),
 ) -> dict[str, str]:
     np.asarray(ids, dtype="<u4").tofile(work / "ids.u32")
     command = [
@@ -101,6 +114,7 @@ def _run_tool(
         "--window",
         f"{end}:{rows}",
         *FLAGS,
+        *extra,
     ]
     result = subprocess.run(
         command, capture_output=True, text=True, timeout=timeout_s, check=False
@@ -239,6 +253,24 @@ def _long_windows(args: argparse.Namespace, root: Path) -> None:
     print(f"{ok} of {len(summary)} windows written -> {output.relative_to(ROOT)}")
 
 
+def _drafts(args: argparse.Namespace, root: Path) -> None:
+    ids = np.fromfile(LONG_DIR / "ids.u32", dtype="<u4").astype(np.int64).tolist()
+    DRAFT_DIR.mkdir(parents=True, exist_ok=True)
+    for start in args.starts:
+        end = start + CYCLE_ROWS
+        with tempfile.TemporaryDirectory(prefix="teacher-") as directory:
+            work = Path(directory)
+            _run_tool(args, root, ids[: end + 1], end, CYCLE_ROWS, work, extra=DRAFT_FLAGS)
+            lattice = json.loads((work / f"logits-{end}.draft.json").read_text())
+            captures = np.fromfile(work / f"logits-{end}.captures.f32", dtype="<u4")
+        # Each value is a widened bf16.
+        if (captures & 0xFFFF).any():
+            raise RuntimeError(f"start {start}: captures that are not bf16")
+        (captures >> 16).astype("<u2").tofile(DRAFT_DIR / f"start_{start}.captures.bf16")
+        (DRAFT_DIR / f"start_{start}.json").write_text(json.dumps(lattice))
+        print(f"start {start}: {captures.size // start} values a row, anchor {lattice['anchor']}")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--tool", type=Path, default=TOOL)
@@ -251,6 +283,8 @@ def main() -> None:
     parser.add_argument("--top", type=int, default=32)
     parser.add_argument("--only", type=str, action="append")
     parser.add_argument("--long", action="store_true", help="windows of the long text")
+    parser.add_argument("--draft", action="store_true", help="the draft's context and lattice")
+    parser.add_argument("--starts", type=str, default="100,700,2040")
     parser.add_argument("--ends", type=str, default="4096,8192,32768,131072,262144,524288")
     args = parser.parse_args()
     if args.gguf is None:
@@ -263,6 +297,12 @@ def main() -> None:
     for label, path in (("--tool", args.tool), ("--metallib", args.metallib)):
         if not path.exists():
             parser.error(f"{label} does not exist: {path}")
+    if args.draft:
+        args.starts = [int(part) for part in args.starts.split(",") if part]
+        if not args.starts or min(args.starts) < 1 or max(args.starts) > 2048:
+            parser.error("--starts must be a list of integers from 1 to 2048")
+        _drafts(args, args.model_root or _model_root(args.gguf))
+        return
     if args.long:
         args.ends = [int(part) for part in args.ends.split(",") if part]
         if not args.ends or min(args.ends) <= args.rows:

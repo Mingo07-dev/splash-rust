@@ -29,6 +29,11 @@ impl Sampler {
         })
     }
 
+    /// Whether the choices are the likeliest tokens, whatever came before.
+    pub(crate) fn takes_the_likeliest(&self) -> bool {
+        !self.sampling.samples() && !self.sampling.penalizes()
+    }
+
     /// Takes in the tokens the next choice follows, the prompt first, and the
     /// random numbers it is made with. No selection may be running.
     pub(crate) fn follow(&mut self, tokens: &[u32]) -> Result<()> {
@@ -53,25 +58,16 @@ impl Sampler {
         Ok(())
     }
 
-    /// Adds the choice from row `row` of `logits` to `graph`.
+    /// Adds the choices from `rows` of `logits` to `graph`.
     pub(crate) fn select(
         &self,
         graph: &mut CommandGraph,
         device: &Device,
         logits: &Buffer,
-        row: u32,
+        rows: LaneRows,
     ) -> Result<()> {
-        let lane = LaneRows {
-            first: row,
-            rows: 1,
-        };
-        select(
-            graph,
-            device,
-            logits,
-            &[(lane, self.sampling)],
-            &self.scratch,
-        )
+        let lanes = [(rows, self.sampling)];
+        select(graph, device, logits, &lanes, &self.scratch)
     }
 
     /// The token chosen from row `row`, once its graph has run.
@@ -95,7 +91,8 @@ mod tests {
             let buffer = device.buffer_with(logits).unwrap();
             let mut graph = CommandGraph::new();
             sampler.follow(tokens).unwrap();
-            sampler.select(&mut graph, &device, &buffer, 0).unwrap();
+            let row = LaneRows { first: 0, rows: 1 };
+            sampler.select(&mut graph, &device, &buffer, row).unwrap();
             device.run(&graph).unwrap();
             sampler.token(0).unwrap()
         };

@@ -7,11 +7,13 @@ use crate::Result;
 use crate::ops::{MoePlan, MoeScratch, moe_combine, moe_experts, moe_route};
 use crate::qwen4::Dimensions;
 use crate::qwen4::weights::MoeWeights;
+use crate::selection::RowMode;
 
 #[derive(Clone, Copy, Debug)]
 pub struct MoeLayer<'a> {
     pub dims: &'a Dimensions,
     pub weights: &'a MoeWeights,
+    pub mode: RowMode,
 }
 
 impl MoeLayer<'_> {
@@ -24,7 +26,7 @@ impl MoeLayer<'_> {
         output: &Buffer,
         scratch: &MoeScratch,
     ) -> Result<()> {
-        let plan = MoePlan::new(self.dims, rows);
+        let plan = MoePlan::new(self.dims, rows, self.mode);
         moe_route(graph, &plan, self.weights, input, scratch)?;
         moe_experts(graph, &plan, self.weights, input, scratch)?;
         moe_combine(graph, &plan, output, scratch)

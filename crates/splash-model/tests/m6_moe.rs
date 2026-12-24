@@ -14,6 +14,7 @@ use splash_model::qwen4::dimensions::QWEN4_35B;
 use splash_model::qwen4::layers::MoeLayer;
 use splash_model::qwen4::weights::MoeWeights;
 use splash_model::reference::{moe_routes, project};
+use splash_model::selection::RowMode;
 
 const EXPERTS: usize = 256;
 const TOP: usize = 8;
@@ -65,6 +66,7 @@ fn run(m6: &M6, weights: &MoeWeights, input: &[f32], scratch: &MoeScratch) -> Ou
     let layer = MoeLayer {
         dims: &QWEN4_35B,
         weights,
+        mode: RowMode::Shared,
     };
     m6.run(|g| {
         layer

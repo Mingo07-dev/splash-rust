@@ -21,6 +21,7 @@ fn usage() -> &'static str {
      generate          Continue a text, on the GPU\n\n\
      Options of generate:\n  \
      --model <path>    GGUF file of the model\n  \
+     --draft <folder>  Its DFlash2 draft: the same tokens, sooner (temperature 0)\n  \
      --prompt <text>   Text to continue, as it is (no chat template)\n  \
      --prompt-file <path>  File of the text instead\n  \
      --max-tokens <n>  Most tokens to write (default 256)\n  \

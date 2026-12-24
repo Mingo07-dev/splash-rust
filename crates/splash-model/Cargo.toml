@@ -7,12 +7,11 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+memmap2 = "0.9"
+serde_json = "1"
 splash-gguf = { version = "0.0.1", path = "../splash-gguf" }
 splash-metal = { version = "0.0.1", path = "../splash-metal" }
 thiserror = "2.0.21"
-
-[dev-dependencies]
-serde_json = "1"
 
 [lints]
 workspace = true

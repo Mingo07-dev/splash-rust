@@ -9,7 +9,7 @@ use splash_gguf::TensorType;
 use splash_metal::{Buffer, CommandGraph, Device, PipelineKey, Size3, Storage};
 
 use super::{
-    GROUP_THREADS, LinearScratch, MAX_BLOCK_ROWS, MAX_LANES, SelectionScratch, dispatch,
+    GROUP_THREADS, LinearScratch, MAX_BLOCK_ROWS, MAX_LANES, SelectionScratch, block, dispatch,
     lane_bindings,
 };
 use crate::qwen4::kv::{KvStep, PAGE_TOKENS};
@@ -81,9 +81,9 @@ struct Params {
 
 const _: () = assert!(size_of::<Params>() == 32 + 44 * MAX_LANES);
 
-/// Splits of each tile of a lane's `rows` rows after `committed` tokens, of
+/// Splits of each tile of a sequence of `rows` rows after `committed` tokens, of
 /// which a row reads `selected` blocks at most.
-fn lane_splits(committed: u32, rows: u32, selected: u32) -> u32 {
+fn sequence_splits(committed: u32, rows: u32, selected: u32) -> u32 {
     let tiles = rows.div_ceil(TILE_ROWS);
     if tiles > 1 {
         return (SHARED_SPLITS / tiles).max(1);
@@ -102,7 +102,12 @@ fn lane_splits(committed: u32, rows: u32, selected: u32) -> u32 {
 /// The most splits the tiles of a lane of up to `tokens` tokens have, unless
 /// they are more tiles than that, with one each.
 fn most_splits(tokens: u32, selected: u32) -> u32 {
-    lane_splits(tokens.saturating_sub(TILE_ROWS), TILE_ROWS, selected).max(SHARED_SPLITS)
+    sequence_splits(tokens.saturating_sub(TILE_ROWS), TILE_ROWS, selected).max(SHARED_SPLITS)
+}
+
+/// The same of a row apart.
+fn most_row_splits(tokens: u32, selected: u32) -> u32 {
+    sequence_splits(tokens.saturating_sub(1), 1, selected)
 }
 
 /// Rows from one KV head's staged queries of a lane of `rows` rows to the next
@@ -126,13 +131,13 @@ impl Plan {
     fn new(step: &KvStep, layer: u32, selected: u32, lists: Option<&BlockLists>) -> Self {
         let mut sequence = [Sequence::default(); MAX_LANES];
         let (mut tiles, mut slots, mut splits, mut staged) = (0, 0, 0, 0);
-        let lanes = step.lanes.iter().zip(step.block.lanes());
-        for (i, (lane, rows)) in lanes.enumerate() {
-            let of_tile = lane_splits(lane.committed, rows.rows, selected);
-            let stride = chunk_stride(rows.rows);
-            sequence[i] = Sequence {
-                committed_tokens: lane.committed,
-                row_bound: rows.rows,
+        for (entry, of_rows) in sequence.iter_mut().zip(&step.block.sequences) {
+            let committed = step.lanes[of_rows.lane].committed + of_rows.skipped;
+            let of_tile = sequence_splits(committed, of_rows.rows, selected);
+            let stride = chunk_stride(of_rows.rows);
+            *entry = Sequence {
+                committed_tokens: committed,
+                row_bound: of_rows.rows,
                 stage_row: staged,
                 chunk_stride: stride,
                 page_table_entries: step.lane_pages,
@@ -143,19 +148,19 @@ impl Plan {
                 block_list: tiles,
                 ..Sequence::default()
             };
-            let of_lane = rows.rows.div_ceil(TILE_ROWS);
+            let of_sequence = of_rows.rows.div_ceil(TILE_ROWS);
             staged += KV_HEADS * stride;
-            tiles += of_lane;
-            slots += of_lane * KV_HEADS * of_tile;
+            tiles += of_sequence;
+            slots += of_sequence * KV_HEADS * of_tile;
             splits = splits.max(of_tile);
         }
         Self {
             params: Params {
-                sequences: step.lanes.len() as u32,
+                sequences: step.block.sequences.len() as u32,
                 first_sequence: 0,
                 rows: step.block.rows(),
                 tiles,
-                trees: u32::from(!step.block.is_prompt()),
+                trees: u32::from(step.block.by_tree),
                 last_rows: 0,
                 kv: step.layout.kv_layer(layer),
                 sequence,
@@ -180,9 +185,9 @@ pub struct AttentionScratch {
 }
 
 impl AttentionScratch {
-    /// For steps of up to `lanes` lanes of up to `tokens` tokens, and prompts
-    /// of up to `rows` rows, of which a row reads `selected` whole blocks at
-    /// most.
+    /// For steps of up to `lanes` lanes of up to `tokens` tokens, or of as many
+    /// rows apart as they take, and prompts of up to `rows` rows, of which a row
+    /// reads `selected` whole blocks at most.
     pub fn new(
         device: &Device,
         lanes: usize,
@@ -191,9 +196,15 @@ impl AttentionScratch {
         selected: u32,
     ) -> Result<Self> {
         let lanes = lanes as u32;
-        let slots =
-            KV_HEADS * (lanes * most_splits(tokens, selected)).max(rows.div_ceil(TILE_ROWS));
-        let staged = KV_HEADS * (lanes * chunk_stride(MAX_BLOCK_ROWS)).max(chunk_stride(rows));
+        let apart = MAX_LANES as u32;
+        let splits = (lanes * most_splits(tokens, selected))
+            .max(apart * most_row_splits(tokens, selected))
+            .max(rows.div_ceil(TILE_ROWS));
+        let slots = KV_HEADS * splits;
+        let staged = (lanes * chunk_stride(MAX_BLOCK_ROWS))
+            .max(apart * chunk_stride(1))
+            .max(chunk_stride(rows));
+        let staged = KV_HEADS * staged;
         let slot_rows = (slots * TILE_ROWS * GROUP) as usize;
         let queries = (staged * GROUP * HEAD) as usize;
         let private = |bytes: usize| device.buffer(bytes, Storage::Private);
@@ -231,7 +242,7 @@ struct ListParams {
 
 const _: () = assert!(size_of::<ListParams>() == 20 + 16 * MAX_LANES);
 
-/// The blocks each tile attends, the lanes' tiles one after another.
+/// The blocks each tile attends, the sequences' tiles one after another.
 #[derive(Clone, Debug)]
 pub struct BlockLists {
     /// `[tile][stride]`: a block above eight bits, the tile's rows that
@@ -273,29 +284,28 @@ pub fn attention_block_lists(
     selection.holds(step)?;
     let mut sequence = [ListSequence::default(); MAX_LANES];
     let mut tiles = 0;
-    let lanes = step.lanes.iter().zip(step.block.lanes());
-    for (index, (entry, (lane, of_lane))) in sequence.iter_mut().zip(lanes).enumerate() {
+    for ((index, entry), of_rows) in (0..).zip(&mut sequence).zip(&step.block.sequences) {
         *entry = ListSequence {
-            sequence: index as u32,
-            row_bound: of_lane.rows,
-            first_position: lane.committed,
+            sequence: index,
+            row_bound: of_rows.rows,
+            first_position: step.lanes[of_rows.lane].committed + of_rows.skipped,
             list: tiles,
         };
-        tiles += of_lane.rows.div_ceil(TILE_ROWS);
+        tiles += of_rows.rows.div_ceil(TILE_ROWS);
     }
     if tiles > lists.tiles {
         return Err(ModelError::Unsupported(format!(
             "block lists of {tiles} tiles"
         )));
     }
-    let sequences = step.lanes.len() as u32;
+    let sequences = step.block.sequences.len() as u32;
     graph.push(dispatch(
         PipelineKey::new("attention_block_lists"),
         vec![
             selection.masks.clone(),
             lists.entries.clone(),
             lists.counts.clone(),
-            step.block.lane_rows.clone(),
+            step.block.sequence_rows.clone(),
         ],
         &ListParams {
             tile_rows: TILE_ROWS,
@@ -305,14 +315,20 @@ pub fn attention_block_lists(
             rows: step.block.rows(),
             sequence,
         },
-        Size3::new(step.block.most_rows().div_ceil(TILE_ROWS), sequences, 1),
+        Size3::new(
+            step.block.sequence_most_rows().div_ceil(TILE_ROWS),
+            sequences,
+            1,
+        ),
         GROUP_THREADS,
     ));
     Ok(())
 }
 
+/// The pages of each sequence's lane.
 fn page_tables(step: &KvStep) -> [Buffer; MAX_LANES] {
-    let tables: Vec<Buffer> = step.lanes.iter().map(|l| l.pages.clone()).collect();
+    let of_lane = |s: &block::Sequence| step.lanes[s.lane].pages.clone();
+    let tables: Vec<Buffer> = step.block.sequences.iter().map(of_lane).collect();
     lane_bindings(&tables)
 }
 
@@ -359,7 +375,7 @@ pub fn attention_rows(
     }
     step.reach_pages(graph);
     let tables = page_tables(step);
-    let lane_rows = &step.block.lane_rows;
+    let sequence_rows = &step.block.sequence_rows;
     let AttentionScratch {
         queries,
         partials,
@@ -376,14 +392,14 @@ pub fn attention_rows(
         queries.clone(),
     ];
     buffers.extend(tables.clone());
-    buffers.push(lane_rows.clone());
+    buffers.push(sequence_rows.clone());
     graph.push(dispatch(
         PipelineKey::new("attention_bf16_qkv_kv2_g8_vt_f32"),
         buffers,
         &plan.params,
         Size3::new(
             QUERY_HEADS + KV_HEADS,
-            step.block.most_rows(),
+            step.block.sequence_most_rows(),
             plan.params.sequences,
         ),
         GROUP_THREADS,
@@ -397,7 +413,7 @@ pub fn attention_rows(
     };
     let mut buffers = vec![queries.clone(), partials.clone(), statistics.clone()];
     buffers.extend(tables);
-    buffers.extend([step.block.tree.clone(), lane_rows.clone()]);
+    buffers.extend([step.block.tree.clone(), sequence_rows.clone()]);
     buffers.extend([entries, counts, row_masks].map(Buffer::clone));
     graph.push(dispatch(
         PipelineKey::new("attention_bf16_sparse_sgf_kv2_g8_vt"),
@@ -412,7 +428,14 @@ pub fn attention_rows(
         None => ("", [hidden, hidden]),
     };
     let buffers = [
-        partials, statistics, packed, hidden, table, sums, lane_rows, counts,
+        partials,
+        statistics,
+        packed,
+        hidden,
+        table,
+        sums,
+        sequence_rows,
+        counts,
     ];
     graph.push(dispatch(
         PipelineKey::new(format!("attention_sparse_reduce_kv2_g8_vt{to_table}")),
@@ -431,24 +454,24 @@ mod tests {
 
     #[test]
     fn a_tile_splits_by_the_blocks_it_reads() {
-        assert_eq!(lane_splits(0, 1, 512), 1);
-        assert_eq!(lane_splits(31, 1, 512), 1);
-        assert_eq!(lane_splits(32, 1, 512), 2);
-        assert_eq!(lane_splits(75, 5, 512), 3);
-        assert_eq!(lane_splits(1100, 8, 512), 32);
+        assert_eq!(sequence_splits(0, 1, 512), 1);
+        assert_eq!(sequence_splits(31, 1, 512), 1);
+        assert_eq!(sequence_splits(32, 1, 512), 2);
+        assert_eq!(sequence_splits(75, 5, 512), 3);
+        assert_eq!(sequence_splits(1100, 8, 512), 32);
     }
 
     #[test]
     fn a_lanes_tiles_share_its_splits() {
-        assert_eq!(lane_splits(0, 9, 512), 16);
-        assert_eq!(lane_splits(2000, 16, 512), 16);
+        assert_eq!(sequence_splits(0, 9, 512), 16);
+        assert_eq!(sequence_splits(2000, 16, 512), 16);
     }
 
     #[test]
     fn a_sparse_tile_splits_by_the_blocks_it_may_select() {
-        assert_eq!(lane_splits(4000, 1, 512), 32);
-        assert_eq!(lane_splits(100_000, 8, 512), 86);
-        assert_eq!(lane_splits(1_048_568, 8, 512), 86);
+        assert_eq!(sequence_splits(4000, 1, 512), 32);
+        assert_eq!(sequence_splits(100_000, 8, 512), 86);
+        assert_eq!(sequence_splits(1_048_568, 8, 512), 86);
     }
 
     #[test]
@@ -458,7 +481,7 @@ mod tests {
             for rows in 1..=TILE_ROWS.min(tokens) {
                 for committed in (0..=tokens - rows).step_by(61).chain([tokens - rows]) {
                     assert!(
-                        lane_splits(committed, rows, 512) <= most,
+                        sequence_splits(committed, rows, 512) <= most,
                         "{rows} after {committed}"
                     );
                 }
@@ -472,12 +495,12 @@ mod tests {
         assert_eq!(most, 2051, "the tail block is always read");
         for committed in 0..most {
             for rows in 1..=MAX_BLOCK_ROWS.min(most - committed) {
-                let slots = rows.div_ceil(TILE_ROWS) * lane_splits(committed, rows, 512);
+                let slots = rows.div_ceil(TILE_ROWS) * sequence_splits(committed, rows, 512);
                 assert!(slots <= SHARED_SPLITS, "{rows} rows after {committed}");
             }
             let rows = most - committed;
             let tiles = rows.div_ceil(TILE_ROWS);
-            let slots = tiles * lane_splits(committed, rows, 512);
+            let slots = tiles * sequence_splits(committed, rows, 512);
             assert!(slots <= tiles.max(SHARED_SPLITS), "a prompt of {rows} rows");
         }
     }

@@ -15,6 +15,7 @@ use splash_model::qwen4::layers::GdnLayer;
 use splash_model::qwen4::state::{GdnLayout, GdnStates};
 use splash_model::qwen4::weights::{GdnWeights, MixerWeights};
 use splash_model::reference::GdnState;
+use splash_model::selection::RowMode;
 
 const QKV: usize = 8192;
 const VALUES: usize = 4096;
@@ -64,6 +65,7 @@ fn run(m6: &M6, weights: &GdnWeights, layer: u32, steps: &[Vec<LaneStep>]) -> Ve
         index,
         linear: LinearOps {
             cores: m6.device.capabilities().gpu_cores,
+            mode: RowMode::Shared,
         },
     };
     let count = |lanes: &[LaneStep]| lanes.iter().map(|l| l.0).sum::<u32>();
@@ -114,6 +116,7 @@ fn check(m6: &M6, layer: u32, tables: bool, steps: &[Vec<LaneStep>]) {
     let weights = gdn_weights(m6, layer);
     let linear = LinearOps {
         cores: m6.device.capabilities().gpu_cores,
+        mode: RowMode::Shared,
     };
     let tabulated = [1, 3].map(|rows| linear.takes_table(&[&weights.output], rows).unwrap());
     assert_eq!(tabulated, [false, tables], "layer {layer}: tables");
@@ -215,6 +218,7 @@ fn a_prompt_goes_into_the_state_at_once() {
             index: QWEN4_35B.gdn_index(number),
             linear: LinearOps {
                 cores: m6.device.capabilities().gpu_cores,
+                mode: RowMode::Shared,
             },
         };
         let most = *chunks.iter().max().unwrap();

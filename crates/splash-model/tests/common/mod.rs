@@ -10,6 +10,7 @@ use splash_model::ops::{Input, LinearOps, LinearScratch, Target};
 use splash_model::qwen4::dimensions::QWEN4_35B;
 use splash_model::qwen4::weights::{Planes, WeightLoader};
 use splash_model::reference::{self, Attention, Expert, Gdn};
+use splash_model::selection::RowMode;
 
 pub const HIDDEN: usize = 2048;
 /// Rounding of a long fp32 sum, relative to the magnitude of its terms.
@@ -90,6 +91,7 @@ impl M6 {
     ) -> Vec<f32> {
         let ops = LinearOps {
             cores: self.device.capabilities().gpu_cores,
+            mode: RowMode::Shared,
         };
         let outputs: usize = segments.iter().map(|s| s.rows as usize).sum();
         let lanes = rows.next_multiple_of(8) as usize;
@@ -128,6 +130,17 @@ impl M6 {
             .copied()
             .collect()
     }
+}
+
+/// The first `count` ids of `scripts/oracle/dump_long.py`.
+pub fn oracle_ids(count: usize) -> Vec<u32> {
+    let path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../testdata/oracle/long/ids.u32"
+    );
+    let bytes = std::fs::read(path).expect("the ids of dump_long.py");
+    let ids = bytes.as_chunks().0.iter().take(count);
+    ids.map(|&id| u32::from_le_bytes(id)).collect()
 }
 
 /// `rows` deterministic rows of bf16 values in about [-scale, scale].

@@ -12,13 +12,14 @@ pub const TILE_ROWS: u32 = 64;
 /// Weights of a row that share one slot of a plane.
 pub const GROUP: u32 = 32;
 
-/// How the kernels store one GGUF type. Plane bytes are per row and group of
+/// How the kernels store one type of weights. Plane bytes are per row and group of
 /// 32 weights, metadata bytes per row and metadata unit.
 #[derive(Debug, PartialEq, Eq)]
 pub struct QuantFormat {
     /// `GGUF_FMT_*`.
     pub id: u32,
-    pub dtype: TensorType,
+    /// The GGUF type stored so; affine groups have none.
+    pub dtype: Option<TensorType>,
     /// The name in `gguf_*_<name>` kernels.
     pub name: &'static str,
     pub plane0: u32,
@@ -32,14 +33,27 @@ pub struct QuantFormat {
 
 #[rustfmt::skip]
 const FORMATS: [QuantFormat; 7] = [
-    QuantFormat { id: 0,  dtype: TensorType::Q4_K,   name: "q4k",   plane0: 16, plane1: 0, meta: 16, meta_groups: 8, register: true },
-    QuantFormat { id: 2,  dtype: TensorType::IQ4_NL, name: "iq4nl", plane0: 16, plane1: 0, meta: 2,  meta_groups: 1, register: true },
-    QuantFormat { id: 3,  dtype: TensorType::Q5_K,   name: "q5k",   plane0: 16, plane1: 4, meta: 16, meta_groups: 8, register: true },
-    QuantFormat { id: 4,  dtype: TensorType::Q6_K,   name: "q6k",   plane0: 16, plane1: 8, meta: 20, meta_groups: 8, register: true },
-    QuantFormat { id: 6,  dtype: TensorType::Q8_0,   name: "q80",   plane0: 32, plane1: 0, meta: 2,  meta_groups: 1, register: true },
-    QuantFormat { id: 41, dtype: TensorType::BF16,   name: "bf16",  plane0: 64, plane1: 0, meta: 4,  meta_groups: 8, register: true },
-    QuantFormat { id: 42, dtype: TensorType::F16,    name: "f16",   plane0: 64, plane1: 0, meta: 4,  meta_groups: 8, register: false },
+    QuantFormat { id: 0,  dtype: Some(TensorType::Q4_K),   name: "q4k",   plane0: 16, plane1: 0, meta: 16, meta_groups: 8, register: true },
+    QuantFormat { id: 2,  dtype: Some(TensorType::IQ4_NL), name: "iq4nl", plane0: 16, plane1: 0, meta: 2,  meta_groups: 1, register: true },
+    QuantFormat { id: 3,  dtype: Some(TensorType::Q5_K),   name: "q5k",   plane0: 16, plane1: 4, meta: 16, meta_groups: 8, register: true },
+    QuantFormat { id: 4,  dtype: Some(TensorType::Q6_K),   name: "q6k",   plane0: 16, plane1: 8, meta: 20, meta_groups: 8, register: true },
+    QuantFormat { id: 6,  dtype: Some(TensorType::Q8_0),   name: "q80",   plane0: 32, plane1: 0, meta: 2,  meta_groups: 1, register: true },
+    QuantFormat { id: 41, dtype: Some(TensorType::BF16),   name: "bf16",  plane0: 64, plane1: 0, meta: 4,  meta_groups: 8, register: true },
+    QuantFormat { id: 42, dtype: Some(TensorType::F16),    name: "f16",   plane0: 64, plane1: 0, meta: 4,  meta_groups: 8, register: false },
 ];
+
+/// Groups of 64 weights in 4-bit steps of a scale over a bias, both bf16
+/// ([`crate::affine`]).
+pub static AFFINE4: QuantFormat = QuantFormat {
+    id: 26,
+    dtype: None,
+    name: "af4g64",
+    plane0: 16,
+    plane1: 0,
+    meta: 4,
+    meta_groups: 2,
+    register: true,
+};
 
 /// Byte lengths of an image's sections.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,7 +65,7 @@ pub struct PlaneLayout {
 
 impl QuantFormat {
     pub fn of(dtype: TensorType) -> Option<&'static Self> {
-        FORMATS.iter().find(|f| f.dtype == dtype)
+        FORMATS.iter().find(|f| f.dtype == Some(dtype))
     }
 
     /// The sections of `rows` x `columns` weights. `columns` is a multiple of
@@ -70,13 +84,26 @@ impl QuantFormat {
         self.register && columns.is_multiple_of(self.register_unit())
     }
 
+    /// Whether the weights are affine groups, whose tiles split K by a law of
+    /// their own.
+    pub fn is_affine(&self) -> bool {
+        self.dtype.is_none()
+    }
+
+    /// Bits a stored weight takes, in sixteenths.
+    pub fn bits16(&self) -> u32 {
+        let group = self.plane0 + self.plane1;
+        // A group of 32 weights: 8 bits a byte, over 32, times 16.
+        4 * group + 4 * self.meta / self.meta_groups
+    }
+
     /// Whether an expert gate/up pass of `tile_rows`-row tiles splits K when all
     /// its formats do (`moe_mma_split_format`).
     pub fn splits_expert_columns(&self, tile_rows: u32) -> bool {
         tile_rows == 8
             && matches!(
                 self.dtype,
-                TensorType::IQ4_NL | TensorType::Q5_K | TensorType::Q8_0
+                Some(TensorType::IQ4_NL | TensorType::Q5_K | TensorType::Q8_0)
             )
     }
 
@@ -119,6 +146,18 @@ mod tests {
         assert!(splits(TensorType::Q8_0, 8) && splits(TensorType::Q5_K, 8));
         assert!(!splits(TensorType::Q8_0, 32));
         assert!(!splits(TensorType::Q4_K, 8) && !splits(TensorType::Q6_K, 8));
+    }
+
+    #[test]
+    fn stored_bits_count_the_metadata() {
+        let bits = |f: &QuantFormat| f64::from(f.bits16()) / 16.0;
+        assert_eq!(bits(&AFFINE4), 4.5);
+        assert_eq!(bits(QuantFormat::of(TensorType::Q8_0).unwrap()), 8.5);
+    }
+
+    #[test]
+    fn affine_groups_fill_register_units_of_256_inputs() {
+        assert!(AFFINE4.register_takes(2048) && !AFFINE4.register_takes(128));
     }
 
     #[test]

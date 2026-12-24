@@ -15,7 +15,7 @@ use super::{GROUP_THREADS, Target, dispatch, float_projection};
 use crate::quant::{QuantFormat, TILE_ROWS};
 use crate::qwen4::Dimensions;
 use crate::qwen4::weights::{MlpWeights, MoeWeights, Planes};
-use crate::selection::expert_tile_rows;
+use crate::selection::{RowMode, expert_tile_rows};
 use crate::{ModelError, Result};
 
 /// The shared expert, the last route of a row.
@@ -121,10 +121,11 @@ pub struct MoePlan {
     expert_width: u32,
     experts: u32,
     top_k: u32,
+    mode: RowMode,
 }
 
 impl MoePlan {
-    pub fn new(dims: &Dimensions, rows: u32) -> Self {
+    pub fn new(dims: &Dimensions, rows: u32, mode: RowMode) -> Self {
         Self {
             rows,
             tile_rows: expert_tile_rows(rows * dims.experts_used, dims.experts),
@@ -132,6 +133,7 @@ impl MoePlan {
             expert_width: dims.expert_width,
             experts: dims.experts,
             top_k: dims.experts_used,
+            mode,
         }
     }
 
@@ -189,7 +191,7 @@ impl MoeScratch {
     pub fn new(device: &Device, dims: &Dimensions, rows: u32) -> Result<Self> {
         // Tiles grow at some row count, so that fewer rows may need more.
         let most = |size: fn(&MoePlan) -> u32| {
-            let sizes = (1..=rows).map(|rows| size(&MoePlan::new(dims, rows)));
+            let sizes = (1..=rows).map(|rows| size(&MoePlan::new(dims, rows, RowMode::Shared)));
             sizes.max().unwrap_or(0) as usize
         };
         let (routes, tiled) = (most(MoePlan::routes), most(MoePlan::tiled_rows));
@@ -373,6 +375,7 @@ fn gate_up(graph: &mut CommandGraph, plan: &MoePlan, weights: &MoeWeights, scrat
             routes_per_row: plan.routes_per_row(),
         },
         &weights.experts,
+        plan,
         scratch,
         GATE_UP_GRID,
     ));
@@ -407,6 +410,7 @@ fn down(graph: &mut CommandGraph, plan: &MoePlan, weights: &MoeWeights, scratch:
             tiles: 0,
         },
         &weights.experts,
+        plan,
         scratch,
         DOWN_GRID,
     ));
@@ -446,19 +450,23 @@ pub fn moe_combine(
 }
 
 /// A pass over the tiles of `experts` that the grouping counted: its grid lies
-/// at `grid` in the tile count.
+/// at `grid` in the tile count. Its kernels run an expert's last tile of one or
+/// two rows on a tile of its own, unless they were built to stage all.
+#[allow(clippy::too_many_arguments)]
 fn expert_pass<P: Copy>(
     name: String,
     formats: &[&QuantFormat],
     buffers: Vec<Buffer>,
     params: &P,
     experts: &MlpWeights,
+    plan: &MoePlan,
     scratch: &MoeScratch,
     grid: usize,
 ) -> Dispatch {
     let parts = [&experts.gate, &experts.up, &experts.down];
     Dispatch {
-        pipeline: PipelineKey::with_constants(name, pass_formats(formats)),
+        pipeline: PipelineKey::with_constants(name, pass_formats(formats))
+            .staged(plan.mode == RowMode::Independent),
         buffers,
         params: Some(Dispatch::params_bytes(params)),
         addressed: parts.into_iter().flat_map(addressed).collect(),
@@ -522,10 +530,10 @@ mod tests {
     #[test]
     fn a_plan_bounds_the_tiles_of_its_routes() {
         // One row: eight experts of one row each and the shared one.
-        let one = MoePlan::new(&QWEN4_35B, 1);
+        let one = MoePlan::new(&QWEN4_35B, 1, RowMode::Shared);
         assert_eq!((one.tile_rows, one.routes(), one.most_tiles()), (8, 9, 9));
         // 64 rows: 16 full tiles, a partial one an expert, two shared ones.
-        let many = MoePlan::new(&QWEN4_35B, 64);
+        let many = MoePlan::new(&QWEN4_35B, 64, RowMode::Shared);
         assert_eq!((many.tile_rows, many.most_tiles()), (32, 16 + 256 + 2));
         assert_eq!(many.tiled_rows(), 64 * 9 + 31);
     }
