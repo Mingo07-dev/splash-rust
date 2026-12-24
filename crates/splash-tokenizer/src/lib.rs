@@ -119,22 +119,47 @@ impl Tokenizer {
     /// through the normal pipeline.
     pub fn encode(&self, text: &str, parse_special: bool) -> Vec<u32> {
         let mut out = Vec::new();
-        if !parse_special || self.added_ids.is_empty() {
+        if parse_special {
+            self.encode_split(text, |part, out| self.encode_segment(part, out), &mut out);
+        } else {
             self.encode_segment(text, &mut out);
-            return out;
         }
+        out
+    }
+
+    /// As `encode(text, true)`, for a text that holds `mark` inside the added
+    /// tokens it only spells: those are not found, and `mark` is taken out of
+    /// the text between the others before it is encoded.
+    pub fn encode_marked(&self, text: &str, mark: &str) -> Vec<u32> {
+        let mut out = Vec::new();
+        let plain = |part: &str, out: &mut Vec<u32>| {
+            self.encode_segment(&part.replace(mark, ""), out);
+        };
+        self.encode_split(text, plain, &mut out);
+        out
+    }
+
+    /// The added tokens and their ids, in id order.
+    pub fn added_tokens(&self) -> impl Iterator<Item = (&str, u32)> {
+        self.added_ids
+            .iter()
+            .filter_map(|&id| Some((self.id_to_token(id)?, id)))
+    }
+
+    /// Splits `text` at the added tokens, which become their ids, and gives
+    /// the text between them to `plain`.
+    fn encode_split(&self, text: &str, plain: impl Fn(&str, &mut Vec<u32>), out: &mut Vec<u32>) {
         let mut cursor = 0usize;
         for found in self.added.find_iter(text) {
             if found.start() > cursor {
-                self.encode_segment(&text[cursor..found.start()], &mut out);
+                plain(&text[cursor..found.start()], out);
             }
             out.push(self.added_ids[found.pattern().as_usize()]);
             cursor = found.end();
         }
         if cursor < text.len() {
-            self.encode_segment(&text[cursor..], &mut out);
+            plain(&text[cursor..], out);
         }
-        out
     }
 
     /// Decodes token ids back to text.
@@ -469,6 +494,30 @@ mod tests {
     fn tiny() -> Tokenizer {
         Tokenizer::new(tiny_tokens(), tiny_types(), &TINY_MERGES, 261, None, None)
             .expect("the tiny tokenizer must be valid")
+    }
+
+    #[test]
+    fn added_tokens_are_listed_with_their_ids() {
+        let added: Vec<_> = tiny()
+            .added_tokens()
+            .map(|(t, id)| (t.to_owned(), id))
+            .collect();
+        assert_eq!(
+            added,
+            [
+                ("<|im_start|>".to_owned(), 261),
+                ("<think>".to_owned(), 262)
+            ]
+        );
+    }
+
+    #[test]
+    fn a_marked_token_is_read_as_its_characters() {
+        let tok = tiny();
+        let marked = tok.encode_marked("<__Q__think><think>", "__Q__");
+        let mut want = tok.encode("<think>", false);
+        want.push(262);
+        assert_eq!(marked, want);
     }
 
     #[test]
