@@ -6,5 +6,16 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[dependencies]
+serde = "1"
+# `unbounded_depth` lifts the parser's own nesting limit where `http` has
+# already applied the server's.
+serde_json = { version = "1", features = ["preserve_order", "unbounded_depth"] }
+splash-tokenizer = { version = "0.0.1", path = "../splash-tokenizer" }
+thiserror = "2"
+
+[dev-dependencies]
+splash-gguf = { version = "0.0.1", path = "../splash-gguf" }
+
 [lints]
 workspace = true

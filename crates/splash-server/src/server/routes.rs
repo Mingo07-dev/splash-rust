@@ -1,0 +1,167 @@
+//! What each path answers.
+//!
+//! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
+//! server/server.py and server/frontend.py (Apache-2.0; see NOTICE). Changes:
+//! `/health` is 200 only when the model is ready.
+
+use std::net::IpAddr;
+
+use serde_json::{Map, Value, json};
+
+use super::State;
+use crate::error::ApiError;
+use crate::http::{self, Head, RequestReader, Response, Source};
+
+enum Route<'a> {
+    Health,
+    Ready,
+    Models,
+    Model(&'a str),
+    Tokenize,
+    ApplyTemplate,
+}
+
+impl<'a> Route<'a> {
+    fn of(path: &'a str) -> Option<Self> {
+        Some(match path {
+            "/health" => Self::Health,
+            "/ready" => Self::Ready,
+            "/v1/models" => Self::Models,
+            "/tokenize" => Self::Tokenize,
+            "/apply-template" => Self::ApplyTemplate,
+            _ => Self::Model(path.strip_prefix("/v1/models/")?),
+        })
+    }
+
+    fn method(&self) -> &'static str {
+        match self {
+            Self::Tokenize | Self::ApplyTemplate => "POST",
+            _ => "GET",
+        }
+    }
+}
+
+/// The answer to the request `head` opens; its body is read from `reader`.
+pub(super) fn answer(
+    state: &State,
+    head: &Head,
+    local: IpAddr,
+    reader: &mut RequestReader<impl Source>,
+    writer: &mut impl std::io::Write,
+) -> Result<Response, ApiError> {
+    let keyed = !matches!(head.path.as_str(), "/health" | "/ready");
+    state.access.check(head, local, keyed)?;
+    let route =
+        Route::of(&head.path).ok_or_else(|| ApiError::new(404, "not_found", "not found"))?;
+    let method = route.method();
+    if head.method != method && !(head.method == "HEAD" && method == "GET") {
+        let refusal = ApiError::new(405, "method_not_allowed", "method not allowed");
+        return Ok(Response {
+            allow: Some(method),
+            ..refusal.into()
+        });
+    }
+    let mut body = || read_body(head, reader, writer);
+    Ok(match route {
+        Route::Health => readiness(state, "ok"),
+        Route::Ready => readiness(state, "ready"),
+        Route::Models => Response::ok(json!({"object": "list", "data": [model(state)]})),
+        Route::Model(name) => one_model(state, name)?,
+        Route::Tokenize => tokenize(state, &body()?)?,
+        Route::ApplyTemplate => apply_template(state, &body()?)?,
+    })
+}
+
+/// The JSON object of a request that names the model served, or none.
+fn read_body(
+    head: &Head,
+    reader: &mut RequestReader<impl Source>,
+    writer: &mut impl std::io::Write,
+) -> Result<Map<String, Value>, ApiError> {
+    // A body that will be refused is not asked for.
+    http::body_length(head)?;
+    // Where the invitation cannot be sent, the read says what went wrong.
+    let _ = http::invite_body(head, writer);
+    match reader.json_body(head)? {
+        Value::Object(body) => Ok(body),
+        _ => Err(ApiError::invalid("request body must be an object")),
+    }
+}
+
+fn readiness(state: &State, ready: &str) -> Response {
+    if state.engine.is_ready() {
+        Response::ok(json!({"status": ready}))
+    } else {
+        Response::new(503, json!({"status": "unavailable"}))
+    }
+}
+
+fn model(state: &State) -> Value {
+    let context = state.engine.context_length();
+    json!({
+        "id": state.served_name,
+        "object": "model",
+        "created": 0,
+        "owned_by": "splash",
+        "max_model_len": context,
+        "context_length": context,
+    })
+}
+
+/// Whether `name` is what the served model is called.
+fn is_served(state: &State, name: &str) -> bool {
+    name.strip_prefix("local/").unwrap_or(name) == state.served_name || name == state.served_name
+}
+
+fn one_model(state: &State, name: &str) -> Result<Response, ApiError> {
+    if !is_served(state, name) {
+        return Err(model_not_found("model not found".to_owned()));
+    }
+    Ok(Response::ok(model(state)))
+}
+
+fn model_not_found(message: String) -> ApiError {
+    ApiError::new(404, "model_not_found", message)
+}
+
+/// A body may leave the model out, or leave it empty.
+fn check_model(state: &State, body: &Map<String, Value>) -> Result<(), ApiError> {
+    let other = match body.get("model") {
+        None | Some(Value::Null) => return Ok(()),
+        Some(Value::String(name)) if name.is_empty() || is_served(state, name) => return Ok(()),
+        Some(Value::String(name)) => name.clone(),
+        Some(other) => other.to_string(),
+    };
+    Err(model_not_found(format!("model {other} not found")))
+}
+
+fn tokenize(state: &State, body: &Map<String, Value>) -> Result<Response, ApiError> {
+    check_model(state, body)?;
+    let content = body
+        .get("content")
+        .and_then(Value::as_str)
+        .ok_or_else(|| ApiError::invalid("content must be a string"))?;
+    // Accepted for llama.cpp's clients: this tokenizer has nothing to add.
+    if body
+        .get("add_special")
+        .is_some_and(|flag| !flag.is_boolean())
+    {
+        return Err(ApiError::invalid("add_special must be a boolean"));
+    }
+    for (name, only) in [("parse_special", true), ("with_pieces", false)] {
+        if body.get(name).is_some_and(|flag| flag != only) {
+            return Err(ApiError::invalid(format!(
+                "only {name}={only} is supported"
+            )));
+        }
+    }
+    Ok(Response::ok(
+        json!({"tokens": state.chat.tokenize(content)}),
+    ))
+}
+
+fn apply_template(state: &State, body: &Map<String, Value>) -> Result<Response, ApiError> {
+    check_model(state, body)?;
+    let rendered = state.chat.render(body)?;
+    Ok(Response::ok(json!({"prompt": rendered.text()})))
+}
