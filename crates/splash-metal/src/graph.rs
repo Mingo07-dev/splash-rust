@@ -10,9 +10,6 @@ use crate::buffer::{Buffer, Plain};
 pub struct PipelineKey {
     pub name: String,
     pub constants: Vec<u32>,
-    /// Of the experts' MMA passes, the build that rounds a row the same
-    /// whatever rows share its tile.
-    pub staged: bool,
 }
 
 impl PipelineKey {
@@ -26,13 +23,7 @@ impl PipelineKey {
         Self {
             name: name.into(),
             constants,
-            staged: false,
         }
-    }
-
-    /// The function's staged build, if `staged`.
-    pub fn staged(self, staged: bool) -> Self {
-        Self { staged, ..self }
     }
 }
 

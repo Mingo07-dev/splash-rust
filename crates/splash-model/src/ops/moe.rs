@@ -15,7 +15,7 @@ use super::{GROUP_THREADS, Target, dispatch, float_projection};
 use crate::quant::{QuantFormat, TILE_ROWS};
 use crate::qwen4::Dimensions;
 use crate::qwen4::weights::{MlpWeights, MoeWeights, Planes};
-use crate::selection::{RowMode, expert_tile_rows};
+use crate::selection::{LANE_ROWS, RowMode, expert_tile_rows};
 use crate::{ModelError, Result};
 
 /// The shared expert, the last route of a row.
@@ -287,9 +287,11 @@ pub fn moe_experts(
 
 /// Sorts the routes by expert into tiles and sizes the experts' passes.
 fn group(graph: &mut CommandGraph, plan: &MoePlan, weights: &MoeWeights, scratch: &MoeScratch) {
-    let split = gate_up_formats(weights)
-        .iter()
-        .all(|f| f.splits_expert_columns(plan.tile_rows));
+    // The exact kernels take whole columns.
+    let split = plan.mode == RowMode::Shared
+        && gate_up_formats(weights)
+            .iter()
+            .all(|f| f.splits_expert_columns(plan.tile_rows));
     let splits = if split { COLUMN_SPLITS } else { 1 };
     graph.push(dispatch(
         PipelineKey::new("moe_group_routes"),
@@ -357,7 +359,7 @@ fn gate_up(graph: &mut CommandGraph, plan: &MoePlan, weights: &MoeWeights, scrat
         scratch.scales.clone(),
     ]);
     graph.push(expert_pass(
-        format!("moe_expert_gguf_mma_m{}_gate_up{suffix}", plan.tile_rows),
+        format!("{}_gate_up{suffix}", kernels(plan)),
         &formats,
         buffers,
         &GateUpParams {
@@ -375,7 +377,6 @@ fn gate_up(graph: &mut CommandGraph, plan: &MoePlan, weights: &MoeWeights, scrat
             routes_per_row: plan.routes_per_row(),
         },
         &weights.experts,
-        plan,
         scratch,
         GATE_UP_GRID,
     ));
@@ -396,7 +397,7 @@ fn down(graph: &mut CommandGraph, plan: &MoePlan, weights: &MoeWeights, scratch:
         scratch.scales.clone(),
     ]);
     graph.push(expert_pass(
-        format!("moe_expert_gguf_mma_m{}_down", plan.tile_rows),
+        format!("{}_down", kernels(plan)),
         &formats,
         buffers,
         &DownParams {
@@ -410,7 +411,6 @@ fn down(graph: &mut CommandGraph, plan: &MoePlan, weights: &MoeWeights, scratch:
             tiles: 0,
         },
         &weights.experts,
-        plan,
         scratch,
         DOWN_GRID,
     ));
@@ -450,23 +450,19 @@ pub fn moe_combine(
 }
 
 /// A pass over the tiles of `experts` that the grouping counted: its grid lies
-/// at `grid` in the tile count. Its kernels run an expert's last tile of one or
-/// two rows on a tile of its own, unless they were built to stage all.
-#[allow(clippy::too_many_arguments)]
+/// at `grid` in the tile count.
 fn expert_pass<P: Copy>(
     name: String,
     formats: &[&QuantFormat],
     buffers: Vec<Buffer>,
     params: &P,
     experts: &MlpWeights,
-    plan: &MoePlan,
     scratch: &MoeScratch,
     grid: usize,
 ) -> Dispatch {
     let parts = [&experts.gate, &experts.up, &experts.down];
     Dispatch {
-        pipeline: PipelineKey::with_constants(name, pass_formats(formats))
-            .staged(plan.mode == RowMode::Independent),
+        pipeline: PipelineKey::with_constants(name, pass_formats(formats)),
         buffers,
         params: Some(Dispatch::params_bytes(params)),
         addressed: parts.into_iter().flat_map(addressed).collect(),
@@ -475,6 +471,16 @@ fn expert_pass<P: Copy>(
             offset: grid,
         },
         threads_per_group: Size3::linear(EXPERT_THREADS),
+    }
+}
+
+/// The kernels of a plan's passes, by the start of their names. All run an
+/// expert's last tile of one or two rows on a tile of its own; only the exact
+/// ones, whose tiles have eight rows, give it the bits of a full one.
+fn kernels(plan: &MoePlan) -> String {
+    match (plan.mode, plan.tile_rows) {
+        (RowMode::Independent, LANE_ROWS) => "moe_expert_gguf_exact".into(),
+        (_, rows) => format!("moe_expert_gguf_mma_m{rows}"),
     }
 }
 

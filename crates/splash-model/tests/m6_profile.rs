@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use common::*;
-use splash_metal::{CommandGraph, Device};
+use splash_metal::{CommandGraph, Device, Grid, Size3};
 use splash_model::draft::Draft;
 use splash_model::ops::MAX_PROMPT_ROWS;
 use splash_model::qwen4::graph::{Model, States};
@@ -24,19 +24,20 @@ use splash_model::selection::RowMode;
 
 /// Tokens before the cycle.
 const STARTS: [usize; 2] = [200, 6000];
-/// Rows of the verify step, and of it those a cycle keeps on average.
-const ROWS: usize = 8;
+/// Rows of the verify steps, up to a whole chain's, and those a cycle keeps on
+/// average.
+const ROWS: [usize; 3] = [1, 3, 8];
 const KEPT: u32 = 4;
 /// Runs of a graph, of which the fastest counts.
 const RUNS: usize = 5;
 /// Kernels a table lists.
-const LISTED: usize = 24;
+const LISTED: usize = 40;
 
 fn milliseconds(time: Duration) -> f64 {
     time.as_secs_f64() * 1e3
 }
 
-/// Prints what the graph `build` makes takes, whole and by kernel.
+/// Prints what the graph `build` makes takes, whole and by kernel and grid.
 fn profile(device: &Device, name: &str, build: impl Fn(&mut CommandGraph)) {
     let started = Instant::now();
     let mut graph = CommandGraph::new();
@@ -47,9 +48,12 @@ fn profile(device: &Device, name: &str, build: impl Fn(&mut CommandGraph)) {
     let times = device.profile(&graph).unwrap();
     let mut kernels: HashMap<String, (usize, Duration)> = HashMap::new();
     for (dispatch, &time) in graph.dispatches().iter().zip(&times) {
-        let key = &dispatch.pipeline;
-        let staged = if key.staged { " staged" } else { "" };
-        let of_kernel = kernels.entry(format!("{}{staged}", key.name)).or_default();
+        let grid = match dispatch.grid {
+            Grid::Threadgroups(Size3 { x, y, z }) => format!("{x}x{y}x{z}"),
+            Grid::Indirect { .. } => "indirect".into(),
+        };
+        let kernel = format!("{} {grid}", dispatch.pipeline.name);
+        let of_kernel = kernels.entry(kernel).or_default();
         *of_kernel = (of_kernel.0 + 1, of_kernel.1 + time);
     }
     println!(
@@ -76,11 +80,12 @@ fn a_cycles_time_by_kernel() {
     let folder = PathBuf::from(std::env::var("SPLASH_RUST_DRAFT").expect("set SPLASH_RUST_DRAFT"));
     let mut model = Model::load(device, &m6.file).unwrap();
     let draft = Draft::load(device, &folder, &model).unwrap();
-    let ids = oracle_ids(STARTS[1] + ROWS);
+    let most = ROWS[ROWS.len() - 1];
+    let ids = oracle_ids(STARTS[1] + most);
     for start in STARTS {
         for mode in [RowMode::Shared, RowMode::Independent] {
             model.mode = mode;
-            let tokens = (start + ROWS) as u32;
+            let tokens = (start + most) as u32;
             let scratch = model.scratch(device, 1, MAX_PROMPT_ROWS, tokens).unwrap();
             let layers = &draft.dims.captured_layers;
             let scratch = model
@@ -92,11 +97,12 @@ fn a_cycles_time_by_kernel() {
                 m6.run(|g| model.decode(g, &step, &scratch).unwrap());
                 states.keep_prompt(&step);
             }
-            let next = &ids[start..][..ROWS];
-            let step = model.step(device, &mut states, &[0], &[next]).unwrap();
-            profile(device, &format!("verify after {start}, {mode:?}"), |g| {
-                model.decode(g, &step, &scratch).unwrap()
-            });
+            for rows in ROWS {
+                let next = &ids[start..][..rows];
+                let step = model.step(device, &mut states, &[0], &[next]).unwrap();
+                let name = format!("verify of {rows} rows after {start}, {mode:?}");
+                profile(device, &name, |g| model.decode(g, &step, &scratch).unwrap());
+            }
             if mode == RowMode::Shared {
                 let passes = draft.scratch(device, &model, MAX_PROMPT_ROWS).unwrap();
                 let rows = &scratch.captures().unwrap().rows;
@@ -107,7 +113,7 @@ fn a_cycles_time_by_kernel() {
                         .follow(g, device, context, rows, at, KEPT, &passes)
                         .unwrap();
                     draft
-                        .propose(g, device, &model, context, next[0], &passes)
+                        .propose(g, device, &model, context, ids[start], &passes)
                         .unwrap();
                 });
             }

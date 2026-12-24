@@ -59,14 +59,20 @@ struct Outcome {
     output: Vec<f32>,
 }
 
-fn run(m6: &M6, weights: &MoeWeights, input: &[f32], scratch: &MoeScratch) -> Outcome {
+fn run(
+    m6: &M6,
+    weights: &MoeWeights,
+    mode: RowMode,
+    input: &[f32],
+    scratch: &MoeScratch,
+) -> Outcome {
     let rows = input.len() / HIDDEN;
     let input = m6.device.buffer_with(&to_bf16(input)).unwrap();
     let output = m6.bf16(rows * HIDDEN);
     let layer = MoeLayer {
         dims: &QWEN4_35B,
         weights,
-        mode: RowMode::Shared,
+        mode,
     };
     m6.run(|g| {
         layer
@@ -84,20 +90,24 @@ fn run(m6: &M6, weights: &MoeWeights, input: &[f32], scratch: &MoeScratch) -> Ou
     }
 }
 
-/// Whether two runs agree. Where a route's output lies may differ: threads race
-/// for the places within an expert's tiles.
-fn same(a: &Outcome, b: &Outcome) -> bool {
-    let placed = |o: &Outcome| -> Vec<f32> {
-        let places = o.route_rows.iter().map(|&place| place as usize * HIDDEN);
+impl Outcome {
+    /// The routes' expert outputs in the routes' order: threads race for the
+    /// places within an expert's tiles.
+    fn placed(&self) -> Vec<f32> {
+        let places = self.route_rows.iter().map(|&place| place as usize * HIDDEN);
         places
-            .flat_map(|at| &o.expert_output[at..at + HIDDEN])
+            .flat_map(|at| &self.expert_output[at..at + HIDDEN])
             .copied()
             .collect()
-    };
+    }
+}
+
+/// Whether two runs agree.
+fn same(a: &Outcome, b: &Outcome) -> bool {
     a.selected == b.selected
         && a.weights == b.weights
         && a.output == b.output
-        && placed(a) == placed(b)
+        && a.placed() == b.placed()
 }
 
 /// Every row's routes: the experts exactly, their weights closely.
@@ -186,11 +196,15 @@ fn check(source: Source, steps: &[usize]) {
     let most = *steps.iter().max().unwrap();
     let scratch = MoeScratch::new(&m6.device, &QWEN4_35B, most as u32).unwrap();
     let inputs = sample(most, HIDDEN, 1.0);
-    for &rows in steps {
-        let label = format!("{source:?}, {rows} rows");
+    let modes = [RowMode::Shared, RowMode::Independent];
+    for (rows, mode) in steps
+        .iter()
+        .flat_map(|&rows| modes.map(|mode| (rows, mode)))
+    {
+        let label = format!("{source:?}, {rows} rows, {mode:?}");
         let input = &inputs[..rows * HIDDEN];
-        let outcome = run(&m6, &weights, input, &scratch);
-        let again = run(&m6, &weights, input, &scratch);
+        let outcome = run(&m6, &weights, mode, input, &scratch);
+        let again = run(&m6, &weights, mode, input, &scratch);
         assert!(same(&outcome, &again), "{label}: a second run differs");
         check_routes(&m6, &label, source.layer, input, &outcome);
         let worst = check_experts(&m6, &label, source, input, &outcome);
@@ -228,4 +242,31 @@ fn split_columns_take_the_rows() {
 #[ignore = "needs the M6 GGUF (SPLASH_RUST_M6_GGUF)"]
 fn gate_and_up_may_differ_in_format() {
     check(Source { layer: 8, up: 24 }, &[1, 3, 40]);
+}
+
+/// Copies of one row fill their experts' tiles alike: the chain tile and the
+/// MMA one, which takes over from three rows on, must give it the same bits.
+#[test]
+#[ignore = "needs the M6 GGUF (SPLASH_RUST_M6_GGUF)"]
+fn independent_rows_have_the_bits_of_a_row_alone() {
+    let m6 = M6::open();
+    let scratch = MoeScratch::new(&m6.device, &QWEN4_35B, 8).unwrap();
+    let inputs = sample(4, HIDDEN, 1.0);
+    let mixed = Source { layer: 8, up: 24 };
+    for source in [0, 8, 24, 36].map(Source::of).into_iter().chain([mixed]) {
+        let weights = source.weights(&m6);
+        for (row, input) in inputs.as_chunks::<HIDDEN>().0.iter().enumerate() {
+            let run = |copies: usize| {
+                let input = input.repeat(copies);
+                run(&m6, &weights, RowMode::Independent, &input, &scratch)
+            };
+            let alone = run(1);
+            for copies in [2, 3, 8] {
+                let got = run(copies);
+                let label = format!("{source:?}, row {row}, {copies} copies");
+                assert_eq!(got.output, alone.output.repeat(copies), "{label}");
+                assert_eq!(got.placed(), alone.placed().repeat(copies), "{label}");
+            }
+        }
+    }
 }

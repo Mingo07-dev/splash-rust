@@ -1,9 +1,7 @@
 //! Compiles the production Metal kernels in `kernels/src/metal/kernels/{prefill,decode,shared}`
 //! into `splash.metallib` in `OUT_DIR`, with splash-m1's production flags (paperniuk/splash
 //! 1.8.2-m1 Makefile, `PROD_METALFLAGS`), and exports its path as `SPLASH_METALLIB`.
-//! The experts' MMA passes are compiled once more into `staged_experts.metallib`
-//! (`SPLASH_STAGED_EXPERTS_METALLIB`), as upstream's tests build them: there a
-//! row's bits do not depend on the rows that share its tile.
+//! A kernel is compiled again only once a file it includes, or this one, is newer.
 
 use std::env;
 use std::fs;
@@ -14,9 +12,6 @@ use std::thread;
 
 const PHASE_DIRS: [&str; 3] = ["prefill", "decode", "shared"];
 const MACOS_MIN_VERSION: &str = "26.4";
-/// The experts' MMA passes, and what makes them declare function constant 6.
-const EXPERTS: &str = "shared/moe_gguf_mma.metal";
-const STAGED_TILES: &str = "-DSPLASH_MMA_STAGED_TILES";
 
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
@@ -25,14 +20,9 @@ fn main() {
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR"));
     let air_dir = out_dir.join("air");
     let metallib = out_dir.join("splash.metallib");
-    let staged = out_dir.join("staged_experts.metallib");
 
     println!("cargo:rerun-if-changed={}", include_root.display());
     println!("cargo:rustc-env=SPLASH_METALLIB={}", metallib.display());
-    println!(
-        "cargo:rustc-env=SPLASH_STAGED_EXPERTS_METALLIB={}",
-        staged.display()
-    );
 
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
@@ -40,31 +30,48 @@ fn main() {
 
     let sources = kernel_sources(&kernel_root);
     fs::create_dir_all(&air_dir).expect("create air dir");
-    let mut jobs: Vec<Job> = sources
+    let jobs: Vec<Job> = sources
         .iter()
         .map(|source| Job {
             source: source.clone(),
             air: air_dir.join(air_name(source, &kernel_root)),
-            define: None,
         })
         .collect();
-    let staged_air = air_dir.join("staged_experts.air");
-    jobs.push(Job {
-        source: kernel_root.join(EXPERTS),
-        air: staged_air.clone(),
-        define: Some(STAGED_TILES),
-    });
-    compile_all(&jobs, &include_root);
-    let airs: Vec<&Path> = jobs[..sources.len()].iter().map(|j| &*j.air).collect();
-    link(&airs, &metallib);
-    link(&[&staged_air], &staged);
+    let build_script = manifest.join("build.rs");
+    let stale = jobs.iter().filter(|job| !job.is_fresh(&build_script));
+    compile_all(stale.collect(), &include_root);
+    link(&jobs, &metallib);
 }
 
 /// A kernel source to compile to `air`.
 struct Job {
     source: PathBuf,
     air: PathBuf,
-    define: Option<&'static str>,
+}
+
+impl Job {
+    /// Where the compiler lists the files that `air` was made of, as a make rule.
+    fn dependencies(&self) -> PathBuf {
+        self.air.with_extension("d")
+    }
+
+    /// Whether `air` is newer than `build_script` and all it was made of.
+    fn is_fresh(&self, build_script: &Path) -> bool {
+        let modified = |path: &Path| fs::metadata(path).and_then(|m| m.modified()).ok();
+        let Some(built) = modified(&self.air) else {
+            return false;
+        };
+        let Ok(rule) = fs::read_to_string(self.dependencies()) else {
+            return false;
+        };
+        let older = |path: &Path| modified(path).is_some_and(|time| time < built);
+        let Some((_, files)) = rule.split_once(": ") else {
+            return false;
+        };
+        // A path with a space is cut, found nowhere and so never fresh.
+        let mut files = files.split_whitespace().filter(|&part| part != "\\");
+        older(build_script) && files.all(|file| older(Path::new(file)))
+    }
 }
 
 /// Every `.metal` file of the production phase directories, sorted.
@@ -83,8 +90,8 @@ fn kernel_sources(kernel_root: &Path) -> Vec<PathBuf> {
 }
 
 /// Compiles all `jobs` in parallel.
-fn compile_all(jobs: &[Job], include_root: &Path) {
-    let queue = Mutex::new(jobs.iter().collect::<Vec<_>>());
+fn compile_all(jobs: Vec<&Job>, include_root: &Path) {
+    let queue = Mutex::new(jobs);
     let workers = thread::available_parallelism().map_or(4, |n| n.get());
     thread::scope(|scope| {
         for _ in 0..workers {
@@ -117,19 +124,20 @@ fn compile(job: &Job, include_root: &Path) {
         .args(["-sdk", "macosx", "metal", "-std=metal4.0", "-O3"])
         .args(["-Wall", "-Wextra", "-Werror"])
         .arg(format!("-mmacosx-version-min={MACOS_MIN_VERSION}"))
-        .args(job.define)
         .arg("-I")
         .arg(include_root)
+        .args(["-MMD", "-MF"])
+        .arg(job.dependencies())
         .arg("-c")
         .arg(&job.source)
         .arg("-o")
         .arg(&job.air));
 }
 
-fn link(airs: &[&Path], metallib: &Path) {
+fn link(jobs: &[Job], metallib: &Path) {
     run(Command::new("xcrun")
         .args(["-sdk", "macosx", "metallib"])
-        .args(airs)
+        .args(jobs.iter().map(|job| &job.air))
         .arg("-o")
         .arg(metallib));
 }
