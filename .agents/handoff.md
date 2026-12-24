@@ -40,7 +40,7 @@ reference/ clones: untouched, clean.
 
 ## Next step
 
-P4 (`.agents/plans/2026-12-19-rust-port/p4-long-context.md`, approved, D1-D4 in its Decisions log): slice 0 done (`c7bd54e`, long oracle in `testdata/oracle/long/`); slice 1 done (KV to a capacity, `splash generate --context`); slice 2 done (`indexer_project`, `indexer_select`, `attention_block_lists`); slices 3 and 4 done (sparse prefill and decode); slice 5 done (to 128K, needle); slice 6 done (prefill speed). Next slice 7, the sampler: copy the sampling kernels with a change notice, `ops/sampling.rs`, splitmix64 and the counter per D1, the `splash generate` flags and defaults (Done when 5). Then slice 8 to the native 1M; D5 on memory is the user's decision, still open.
+P4 (`.agents/plans/2026-12-19-rust-port/p4-long-context.md`, approved, D1-D4 in its Decisions log): slice 0 done (`c7bd54e`, long oracle in `testdata/oracle/long/`); slice 1 done (KV to a capacity, `splash generate --context`); slice 2 done (`indexer_project`, `indexer_select`, `attention_block_lists`); slices 3 and 4 done (sparse prefill and decode); slice 5 done (to 128K, needle); slice 6 done (prefill speed). Next slice 7, the sampler: copy the sampling kernels with a change notice, `ops/sampling.rs`, splitmix64 and the counter per D1, the `splash generate` flags and defaults (Done when 5). Then slice 8, to 512K (524,288 tokens) and no further: D5, decided by the user 2026-12-24, bf16 KV, about 40 GB expected against a GPU limit measured at 55.7 GB.
 
 ## Open questions
 
