@@ -7,7 +7,8 @@ LLM engine. Not affiliated with Splash or incoai.
 
 Early: `splash generate` runs one model (M6 Cyber, a Qwen4-35B-A3B GGUF) on the
 GPU, greedy or sampled, up to 524,288 tokens with the prompt. A DFlash2 draft
-speeds up its greedy output without changing it. No server yet.
+speeds it up: greedy output stays the same, sampled output as likely as without.
+No server yet.
 
 ## Target hardware
 

@@ -40,7 +40,10 @@ pub use moe::{MoePlan, MoeScratch, moe_combine, moe_experts, moe_route};
 pub use ngram::{ngram_commit, ngram_convolution, ngram_gate};
 pub use normalization::rms_norm;
 pub use rope::{DRAFT_PAIRS, TARGET_PAIRS, draft_rope_tables, target_rope_tables};
-pub use sampling::{LaneRows, MAX_LANES, PENALTY_COUNT, PENALTY_PROMPT, SamplingScratch, select};
+pub use sampling::{
+    Drawn, Guesses, LaneRows, MAX_LANES, PENALTY_COUNT, PENALTY_PROMPT, SamplingScratch, select,
+    verify,
+};
 pub use selector::{CANDIDATES, Lattice, PROPOSED, SELECTOR_RANK, SelectorScratch, draft_select};
 
 use splash_metal::{Buffer, Dispatch, Grid, PipelineKey, Size3};

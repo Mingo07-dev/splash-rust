@@ -3,14 +3,14 @@
 
 use splash_metal::{CommandGraph, Device, Running, SubmitOptions};
 use splash_model::draft::Draft;
-use splash_model::ops::{LaneRows, MAX_BLOCK_ROWS, MAX_LANES, MAX_PROMPT_ROWS};
+use splash_model::ops::{Guesses, LaneRows, MAX_BLOCK_ROWS, MAX_LANES, MAX_PROMPT_ROWS};
 use splash_model::qwen4::graph::{Model, Scratch, States, Step};
 use splash_model::sampling::Sampling;
 use splash_model::selection::RowMode;
 use splash_model::{ModelError, Result};
 
 use crate::sampler::Sampler;
-use crate::speculation::Speculation;
+use crate::speculation::{Chain, Speculation};
 
 /// Rows of a prompt's steps, as upstream's: another size rounds otherwise, and
 /// smaller ones are slower (670 tokens/s with 512 rows, 740 with 2048).
@@ -63,8 +63,8 @@ impl<'a> Sequence<'a> {
     }
 
     /// The sequence, still empty, trying the tokens `draft` proposes several a
-    /// step. They are those it would choose without if the model's rows are
-    /// [`RowMode::Independent`].
+    /// step. If the model's rows are [`RowMode::Independent`], they are those it
+    /// would choose without, or drawn ones as likely as without.
     pub fn with_draft(mut self, draft: &'a Draft) -> Result<Self> {
         let rows = step_rows(self.room);
         let layers = &draft.dims.captured_layers;
@@ -105,7 +105,7 @@ impl<'a> Sequence<'a> {
                 first: last,
                 rows: 1,
             };
-            self.step(tokens, steps.peek().is_none().then_some(choice))?;
+            self.step(tokens, steps.peek().is_none().then_some(choice), None)?;
         }
         Ok(vec![self.sampler.token(last)?])
     }
@@ -147,7 +147,7 @@ impl<'a> Sequence<'a> {
         if left == 0 {
             let row = LaneRows { first: 0, rows: 1 };
             self.sampler
-                .select(&mut graph, device, &self.scratch.logits, row)?;
+                .select(&mut graph, device, &self.scratch.logits, row, None)?;
         }
         let running = device.start(graph, SubmitOptions::default())?;
         states.keep_prompt(&step);
@@ -155,8 +155,14 @@ impl<'a> Sequence<'a> {
     }
 
     /// Runs a decode step, all of whose rows count unless [`Self::stepped`] is
-    /// told otherwise, and chooses the tokens after the rows `choice`.
-    fn step(&mut self, tokens: &[u32], choice: Option<LaneRows>) -> Result<()> {
+    /// told otherwise, and chooses the tokens after the rows `choice`, which
+    /// follow `guesses` if any.
+    fn step(
+        &mut self,
+        tokens: &[u32],
+        choice: Option<LaneRows>,
+        guesses: Option<Guesses>,
+    ) -> Result<()> {
         let mut graph = CommandGraph::new();
         self.commit(&mut graph)?;
         let (device, states) = (self.device, &mut self.states);
@@ -164,7 +170,7 @@ impl<'a> Sequence<'a> {
         self.model.decode(&mut graph, &step, &self.scratch)?;
         if let Some(rows) = choice {
             self.sampler
-                .select(&mut graph, device, &self.scratch.logits, rows)?;
+                .select(&mut graph, device, &self.scratch.logits, rows, guesses)?;
         }
         device.run(&graph)?;
         self.stepped = Some((step, tokens.len() as u32));
@@ -188,29 +194,25 @@ impl<'a> Sequence<'a> {
     /// Appends `anchor` and what the draft guesses right of the tokens after
     /// it; returns these and the one the model chooses next.
     fn speculate(&mut self, anchor: u32) -> Result<Vec<u32>> {
-        if !self.sampler.takes_the_likeliest() {
-            let why = "a draft with sampling or penalties";
-            return Err(ModelError::Unsupported(why.into()));
-        }
         let mut graph = CommandGraph::new();
         self.commit(&mut graph)?;
         let room = self.room.saturating_sub(self.states.kv.committed(0) + 1);
         let Some(speculation) = &self.speculation else {
             return Err(ModelError::Unsupported("a guess without a draft".into()));
         };
-        let mut tokens = vec![anchor];
-        tokens.extend(speculation.guess(graph, self.device, self.model, anchor)?);
-        tokens.truncate(1 + room as usize);
-        let rows = tokens.len() as u32;
-        self.step(&tokens, Some(LaneRows { first: 0, rows }))?;
-        let mut chosen = Vec::with_capacity(tokens.len());
-        for row in 0..rows {
-            chosen.push(self.sampler.token(row)?);
-            // The next row was a guess: is it what the model chose here?
-            if tokens.get(row as usize + 1) != chosen.last() {
-                break;
-            }
-        }
+        let lattice = speculation.lattice(graph, self.device, self.model, anchor)?;
+        let chain = Chain::new(anchor, &lattice, self.sampler.draws(), room as usize);
+        let guesses = Guesses {
+            tokens: &chain.tokens,
+            drawn: &chain.drawn,
+        };
+        let rows = chain.tokens.len() as u32;
+        self.step(
+            &chain.tokens,
+            Some(LaneRows { first: 0, rows }),
+            Some(guesses),
+        )?;
+        let chosen = self.sampler.accept(&chain.tokens)?;
         if let Some((_, rows)) = &mut self.stepped {
             *rows = chosen.len() as u32;
         }

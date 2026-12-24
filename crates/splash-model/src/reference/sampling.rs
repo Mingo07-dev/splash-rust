@@ -1,7 +1,7 @@
 //! The penalties of a row of logits, the tokens its sampling keeps, and the
 //! draw of one of them.
 
-use crate::ops::{PENALTY_COUNT, PENALTY_PROMPT};
+use crate::ops::{Drawn, PENALTY_COUNT, PENALTY_PROMPT};
 use crate::sampling::Sampling;
 
 /// Neither a NaN nor -inf, which no row selects.
@@ -80,6 +80,35 @@ pub fn draw(distribution: &[(u32, f64)], uniform: f32) -> Option<u32> {
     drawn.or(distribution.last()).map(|d| d.0)
 }
 
+/// The token of a row that tests what a draft drew after it: that one if
+/// `test` falls below its share of the distribution over the draft's, or one
+/// that `uniform` draws from what the draft leaves of the distribution. So the
+/// row's tokens follow the distribution, whatever the draft's shares.
+pub fn test_drawn(
+    distribution: &[(u32, f64)],
+    drawn: &Drawn,
+    test: f32,
+    uniform: f32,
+) -> Option<u32> {
+    let total: f64 = distribution.iter().map(|d| d.1).sum();
+    let share = |token: u32| {
+        let kept = distribution.iter().find(|d| d.0 == token);
+        kept.map_or(0.0, |d| d.1 / total)
+    };
+    let own = f64::from(drawn.shares[drawn.place]);
+    if f64::from(test) * own < share(drawn.token()) {
+        return Some(drawn.token());
+    }
+    let candidates = drawn.candidates.iter().zip(&drawn.shares);
+    let left = candidates.map(|(&t, &q)| (t, (share(t) - f64::from(q)).max(0.0)));
+    let others = distribution
+        .iter()
+        .filter(|d| !drawn.candidates.contains(&d.0))
+        .map(|d| (d.0, d.1 / total));
+    let left: Vec<(u32, f64)> = left.chain(others).filter(|d| d.1 > 0.0).collect();
+    draw(&left, uniform)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,5 +176,28 @@ mod tests {
         let drawn = [0.0, 0.24, 0.25, 0.74, 0.99].map(|u| draw(&even, u).unwrap());
         assert_eq!(drawn, [3, 3, 5, 8, 9]);
         assert_eq!(draw(&[], 0.5), None);
+    }
+
+    #[test]
+    fn a_drawn_token_is_kept_by_its_share_or_replaced_from_the_rest() {
+        // Shares of a half, a quarter and a quarter; the draft knows not 9.
+        let kept = [(3, 2.0), (5, 1.0), (9, 1.0)];
+        let mut drawn = Drawn {
+            candidates: std::array::from_fn(|c| 100 + c as u32),
+            shares: [0.0; 16],
+            place: 0,
+        };
+        drawn.candidates[..3].copy_from_slice(&[5, 3, 7]);
+        drawn.shares[..3].copy_from_slice(&[0.5, 0.25, 0.25]);
+        let test = |place, test, uniform| {
+            let drawn = Drawn { place, ..drawn };
+            test_drawn(&kept, &drawn, test, uniform)
+        };
+        // The draft draws 5 twice as often as it comes, and 3 half as often.
+        assert_eq!(test(0, 0.49, 0.9), Some(5));
+        assert_eq!(test(1, 0.99, 0.9), Some(3));
+        // What it leaves: a quarter of 3 and all of 9.
+        assert_eq!([0.49, 0.51].map(|u| test(0, 0.5, u)), [Some(3), Some(9)]);
+        assert_eq!(test(2, 0.0, 0.1), Some(3));
     }
 }

@@ -1,5 +1,5 @@
-//! Greedy decoding on M6 with its draft: the tokens it leaves without, and how
-//! fast each comes.
+//! Decoding on M6 with its draft: greedy, the tokens it leaves without; drawn,
+//! the same for the same seed; and how fast each comes.
 //!
 //! Run: `SPLASH_RUST_M6_GGUF=<path> SPLASH_RUST_DRAFT=<folder> cargo test
 //! -p splash-engine --release --test m6_speculate -- --ignored --nocapture`,
@@ -20,11 +20,20 @@ use splash_engine::decode::{Sequence, generate};
 use splash_gguf::GgufFile;
 use splash_metal::Device;
 use splash_model::draft::Draft;
+use splash_model::qwen4::dimensions::DEFAULT_SAMPLING;
 use splash_model::qwen4::graph::Model;
+use splash_model::sampling::Sampling;
 use splash_model::selection::RowMode;
 
 /// Tokens after each prompt.
 const COUNT: usize = 257;
+
+/// The likeliest token once those before it count.
+const PENALIZED: Sampling = Sampling {
+    repetition: 1.1,
+    frequency: 0.2,
+    ..Sampling::GREEDY
+};
 
 /// What a run left.
 struct Run {
@@ -99,4 +108,44 @@ fn a_draft_leaves_the_tokens_as_they_are() {
     parted.extend(common::long().into_iter().map(|text| check(text).1));
     let parted: Vec<String> = parted.into_iter().flatten().collect();
     assert!(parted.is_empty(), "the draft changes {parted:?}");
+    check_sampling(|prompt, sampling, drafted| {
+        let sequence = Sequence::new(&device, &model, (prompt.len() + COUNT) as u32).unwrap();
+        let sequence = sequence.with_sampling(sampling, 1).unwrap();
+        match drafted {
+            true => sequence.with_draft(&draft).unwrap(),
+            false => sequence,
+        }
+    });
+}
+
+/// `sequence` makes one for a prompt with a sampling, and with the draft or
+/// without.
+fn check_sampling<'a>(sequence: impl Fn(&[u32], Sampling, bool) -> Sequence<'a>) {
+    let texts: Vec<Text> = common::teacher()
+        .into_iter()
+        .map(|(text, _)| text)
+        .collect();
+    let drawn = |text: &Text| run(sequence(&text.prompt, DEFAULT_SAMPLING, true), &text.prompt);
+    let runs: Vec<Run> = texts.iter().map(drawn).collect();
+    for (text, run) in texts.iter().zip(&runs) {
+        let (speed, a_step) = (run.speed, run.a_step);
+        println!(
+            "{} drawn: {speed:.1} tokens/s, {a_step:.2} a step",
+            text.name
+        );
+    }
+    let mean = |of: fn(&Run) -> f64| runs.iter().map(of).sum::<f64>() / runs.len() as f64;
+    println!(
+        "mean of the drawn: {:.1} tokens/s, {:.2} a step",
+        mean(|run| run.speed),
+        mean(|run| run.a_step)
+    );
+    for (text, run) in texts.iter().zip(&runs).step_by(7) {
+        assert_eq!(drawn(text).tokens, run.tokens, "{} drawn again", text.name);
+    }
+    for Text { name, prompt, .. } in texts.iter().step_by(7) {
+        let [plain, drafted] =
+            [false, true].map(|draft| run(sequence(prompt, PENALIZED, draft), prompt));
+        assert_eq!(drafted.tokens, plain.tokens, "{name} with penalties");
+    }
 }

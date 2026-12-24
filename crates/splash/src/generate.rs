@@ -154,7 +154,7 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
 
     let device = Device::new()?;
     let mut model = Model::load(&device, &file)?;
-    // The same tokens with a draft as without.
+    // A draft then changes no token, or how likely each is if they are drawn.
     model.mode = RowMode::Independent;
     let draft = match &options.draft {
         Some(folder) => Some(Draft::load(&device, Path::new(folder), &model)?),

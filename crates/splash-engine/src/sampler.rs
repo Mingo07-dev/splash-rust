@@ -2,13 +2,17 @@
 
 use splash_metal::{Buffer, CommandGraph, Device};
 use splash_model::Result;
-use splash_model::ops::{LaneRows, MAX_BLOCK_ROWS, PENALTY_PROMPT, SamplingScratch, select};
+use splash_model::ops::{
+    Guesses, LaneRows, MAX_BLOCK_ROWS, PENALTY_PROMPT, SamplingScratch, verify,
+};
 use splash_model::sampling::{Random, Sampling};
 
 /// A sequence's sampling, its random numbers and the tokens it has seen.
 pub(crate) struct Sampler {
     sampling: Sampling,
     random: Random,
+    /// What a draft of the next tokens draws them with.
+    noise: u64,
     scratch: SamplingScratch,
     /// Whether the prompt has been seen: what follows is output.
     prompted: bool,
@@ -24,62 +28,95 @@ impl Sampler {
         Ok(Self {
             sampling,
             random: Random::new(seed),
+            noise: 0,
             scratch: SamplingScratch::new(device, vocabulary, 1, MAX_BLOCK_ROWS)?,
             prompted: false,
         })
     }
 
-    /// Whether the choices are the likeliest tokens, whatever came before.
-    pub(crate) fn takes_the_likeliest(&self) -> bool {
-        !self.sampling.samples() && !self.sampling.penalizes()
+    /// The temperature and noise that a draft of the next tokens draws them
+    /// with, if they are drawn at all.
+    pub(crate) fn draws(&self) -> Option<(f32, u64)> {
+        let samples = self.sampling.samples();
+        samples.then_some((self.sampling.temperature, self.noise))
     }
 
     /// Takes in the tokens the next choice follows, the prompt first, and the
     /// random numbers it is made with. No selection may be running.
     pub(crate) fn follow(&mut self, tokens: &[u32]) -> Result<()> {
-        if self.sampling.penalizes() {
-            for &token in tokens {
-                let word = self.scratch.penalties.view(token as usize * 4, 4)?;
-                let seen = word.read::<u32>()?[0];
-                word.write(&[match self.prompted {
-                    false => seen | PENALTY_PROMPT,
-                    // Stays below the prompt's bit: no output is that long.
-                    true => seen + 1,
-                }])?;
-            }
-        }
+        self.count(tokens)?;
         if self.sampling.samples() {
-            self.scratch.uniforms.write(&match self.prompted {
-                false => self.random.first(),
+            let (uniforms, noise) = match self.prompted {
+                false => (self.random.first(), 0),
                 true => self.random.cycle(),
-            })?;
+            };
+            self.scratch.uniforms.write(&uniforms)?;
+            self.noise = noise;
         }
         self.prompted = true;
         Ok(())
     }
 
-    /// Adds the choices from `rows` of `logits` to `graph`.
+    /// Counts `tokens` for the penalties of what comes after them.
+    fn count(&self, tokens: &[u32]) -> Result<()> {
+        if !self.sampling.penalizes() {
+            return Ok(());
+        }
+        for &token in tokens {
+            let word = self.scratch.penalties.view(token as usize * 4, 4)?;
+            let seen = word.read::<u32>()?[0];
+            word.write(&[match self.prompted {
+                false => seen | PENALTY_PROMPT,
+                // Stays below the prompt's bit: no output is that long.
+                true => seen + 1,
+            }])?;
+        }
+        Ok(())
+    }
+
+    /// Adds the choices from `rows` of `logits`, which follow `guesses` if any,
+    /// to `graph`.
     pub(crate) fn select(
         &self,
         graph: &mut CommandGraph,
         device: &Device,
         logits: &Buffer,
         rows: LaneRows,
+        guesses: Option<Guesses>,
     ) -> Result<()> {
-        let lanes = [(rows, self.sampling)];
-        select(graph, device, logits, &lanes, &self.scratch)
+        let (lanes, guesses) = ([(rows, self.sampling)], guesses.as_slice());
+        verify(graph, device, logits, &lanes, guesses, &self.scratch)
     }
 
     /// The token chosen from row `row`, once its graph has run.
     pub(crate) fn token(&self, row: u32) -> Result<u32> {
         self.scratch.token(row)
     }
+
+    /// The tokens chosen after rows from the first on that followed `tokens`,
+    /// as far as each next row followed the one chosen. All but the last are
+    /// taken in with it.
+    pub(crate) fn accept(&self, tokens: &[u32]) -> Result<Vec<u32>> {
+        let mut chosen = Vec::with_capacity(tokens.len());
+        for row in 0..tokens.len() {
+            chosen.push(self.token(row as u32)?);
+            // The next row was a guess: is it what was chosen here?
+            if tokens.get(row + 1) != chosen.last() {
+                break;
+            }
+        }
+        self.count(&chosen[..chosen.len() - 1])?;
+        Ok(chosen)
+    }
 }
 
 // GPU tests need an Apple-silicon Mac; elsewhere they are not built.
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
 mod tests {
+    use splash_model::ops::{CANDIDATES, Lattice, PROPOSED};
+
     use super::*;
+    use crate::speculation::Chain;
 
     const VOCABULARY: usize = 5000;
 
@@ -92,7 +129,9 @@ mod tests {
             let mut graph = CommandGraph::new();
             sampler.follow(tokens).unwrap();
             let row = LaneRows { first: 0, rows: 1 };
-            sampler.select(&mut graph, &device, &buffer, row).unwrap();
+            sampler
+                .select(&mut graph, &device, &buffer, row, None)
+                .unwrap();
             device.run(&graph).unwrap();
             sampler.token(0).unwrap()
         };
@@ -149,5 +188,147 @@ mod tests {
         let tokens = |seed| choices(&row, warm, seed, &fed);
         assert_eq!(tokens(3), tokens(3));
         assert_ne!(tokens(3), tokens(4));
+    }
+
+    /// Tokens the drafted runs below choose among.
+    const LIVE: usize = 13;
+
+    /// How likely each comes after `from`: token 1 after 0 as often as
+    /// `sure`, else token 0 as often as `favoured`, and the rest alike.
+    fn shares(from: u32, [sure, favoured]: [f32; 2]) -> [f32; LIVE] {
+        let (favourite, share) = match from {
+            0 => (1, sure),
+            _ => (0, favoured),
+        };
+        let mut shares = [(1.0 - share) / (LIVE - 1) as f32; LIVE];
+        shares[favourite] = share;
+        shares
+    }
+
+    /// The target, and a draft that has it wrong. It is worth trying what the
+    /// draft favours; of the rest, which it draws half of the time, nothing.
+    const TARGET: [f32; 2] = [0.9, 0.3];
+    const DRAFT: [f32; 2] = [0.97, 0.5];
+
+    /// What the draft proposes after `anchor`: at every position the same
+    /// candidates, the last of them out of the question.
+    fn lattice(anchor: u32) -> Lattice {
+        let row = |from: u32| {
+            let mut row = [-60.0; CANDIDATES as usize];
+            row[..LIVE].copy_from_slice(&shares(from, DRAFT).map(f32::ln));
+            row
+        };
+        let table =
+            |p| (0..CANDIDATES).flat_map(move |from| row(if p == 0 { anchor } else { from }));
+        Lattice {
+            tokens: (0..PROPOSED).flat_map(|_| 0..CANDIDATES).collect(),
+            logits: vec![0.0; (PROPOSED * CANDIDATES) as usize],
+            edges: (0..PROPOSED).flat_map(table).collect(),
+        }
+    }
+
+    #[test]
+    fn cycles_with_a_draft_leave_the_distribution_as_it_is() {
+        const LENGTH: usize = 3;
+        const RUNS: usize = 4000;
+        /// Token 0, token 1 and all others.
+        const KINDS: usize = 3;
+        let warm = Sampling {
+            temperature: 1.0,
+            ..Sampling::GREEDY
+        };
+        let device = Device::new().unwrap();
+        let mut sampler = Sampler::new(&device, VOCABULARY as u32, warm, 101).unwrap();
+        sampler.follow(&[0]).unwrap();
+        let rows = MAX_BLOCK_ROWS as usize;
+        let logits = device
+            .buffer_with(&vec![f32::NEG_INFINITY; rows * VOCABULARY])
+            .unwrap();
+        // The next tokens after `anchor`, in one cycle.
+        let mut cycle = |anchor: u32| {
+            sampler.follow(&[anchor]).unwrap();
+            let chain = Chain::new(anchor, &lattice(anchor), sampler.draws(), 6);
+            for (row, &token) in chain.tokens.iter().enumerate() {
+                let live = logits.view(row * VOCABULARY * 4, LIVE * 4).unwrap();
+                live.write(&shares(token, TARGET).map(f32::ln)).unwrap();
+            }
+            let rows = chain.tokens.len() as u32;
+            let rows = LaneRows { first: 0, rows };
+            let guesses = Guesses {
+                tokens: &chain.tokens,
+                drawn: &chain.drawn,
+            };
+            let mut graph = CommandGraph::new();
+            sampler
+                .select(&mut graph, &device, &logits, rows, Some(guesses))
+                .unwrap();
+            device.run(&graph).unwrap();
+            sampler.accept(&chain.tokens).unwrap()
+        };
+        let (mut counts, mut cycles) = ([0u32; KINDS.pow(LENGTH as u32)], 0);
+        for _ in 0..RUNS {
+            let mut run = vec![0];
+            while run.len() <= LENGTH {
+                run.extend(cycle(run[run.len() - 1]));
+                cycles += 1;
+            }
+            let cell = |cell, &token: &u32| cell * KINDS + (token as usize).min(KINDS - 1);
+            counts[run[1..=LENGTH].iter().fold(0, cell)] += 1;
+        }
+        let share = |from: usize, to: usize| {
+            let shares = shares(from as u32, TARGET);
+            match to {
+                2 => shares[2..].iter().sum::<f32>(),
+                _ => shares[to],
+            }
+        };
+        let expected = |mut cell: usize| {
+            let mut run = [0; LENGTH + 1];
+            for kind in run[1..].iter_mut().rev() {
+                *kind = cell % KINDS;
+                cell /= KINDS;
+            }
+            let shares = run.windows(2).map(|pair| share(pair[0], pair[1]));
+            f64::from(shares.product::<f32>()) * RUNS as f64
+        };
+        let cells = counts.iter().enumerate();
+        let cells = cells.map(|(cell, &count)| (expected(cell), f64::from(count)));
+        // Those hardly ever seen count together.
+        let (often, rare): (Vec<_>, Vec<_>) = cells.partition(|cell| cell.0 >= 5.0);
+        let rare = rare.iter().fold((0.0, 0.0), |a, b| (a.0 + b.0, a.1 + b.1));
+        let squares = often.iter().chain([&rare]);
+        let chi_square: f64 = squares.map(|(e, count)| (count - e).powi(2) / e).sum();
+        println!("chi-square {chi_square:.1} of {RUNS} runs in {cycles} cycles");
+        assert_eq!(often.len(), 18);
+        // One in a thousand for eighteen degrees of freedom.
+        assert!(chi_square < 42.31, "chi-square {chi_square}");
+    }
+
+    #[test]
+    fn accepted_guesses_count_for_the_penalties() {
+        let frequency = Sampling {
+            frequency: 0.75,
+            ..Sampling::GREEDY
+        };
+        let device = Device::new().unwrap();
+        let mut sampler = Sampler::new(&device, VOCABULARY as u32, frequency, 0).unwrap();
+        let mut choose = |fed: &[u32], tokens: &[u32]| {
+            let logits = three([4.0, 3.0, 2.2]).repeat(tokens.len());
+            let logits = device.buffer_with(&logits).unwrap();
+            let rows = tokens.len() as u32;
+            let guesses = Guesses { tokens, drawn: &[] };
+            let mut graph = CommandGraph::new();
+            sampler.follow(fed).unwrap();
+            let rows = LaneRows { first: 0, rows };
+            sampler
+                .select(&mut graph, &device, &logits, rows, Some(guesses))
+                .unwrap();
+            device.run(&graph).unwrap();
+            sampler.accept(tokens).unwrap()
+        };
+        assert_eq!(choose(&[9], &[9]), [1]);
+        // As one at a time: 1, 1, 2, 1, 2 and then 3, at 2.2 above 1.75 and 1.5.
+        assert_eq!(choose(&[1], &[1, 1, 2, 3, 1]), [1, 2, 1]);
+        assert_eq!(choose(&[1], &[1, 2, 3]), [2, 3, 1]);
     }
 }

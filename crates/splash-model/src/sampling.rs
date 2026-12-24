@@ -8,7 +8,7 @@
 /// The verify rows a lane has at most in a decode cycle.
 pub const VERIFY_ROWS: usize = 16;
 /// The children each of them tests at most.
-const TREE_CHILDREN: usize = 4;
+pub(crate) const TREE_CHILDREN: usize = 4;
 /// The uniforms of a lane's decode cycle, `SPLASH_SAMPLING_UNIFORMS`: one to
 /// draw each verify row with, then one for each child it tests.
 pub const UNIFORMS: usize = VERIFY_ROWS * (1 + TREE_CHILDREN);
@@ -100,6 +100,16 @@ impl Sampling {
     }
 }
 
+/// What splitmix64 adds to its state for each number.
+pub(crate) const SPLITMIX_STEP: u64 = 0x9E37_79B9_7F4A_7C15;
+
+/// splitmix64's number of a state.
+pub(crate) fn splitmix(mut state: u64) -> u64 {
+    state = (state ^ (state >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    state = (state ^ (state >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    state ^ (state >> 31)
+}
+
 /// The random numbers of one request: splitmix64 of its seed and a counter,
 /// which moves as upstream's does, so that a seed draws the same numbers.
 #[derive(Clone, Debug)]
@@ -115,11 +125,8 @@ impl Random {
 
     fn bits(&mut self) -> u64 {
         self.counter += 1;
-        let step = self.counter.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let mut value = self.seed.wrapping_add(step);
-        value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
-        value ^ (value >> 31)
+        let step = self.counter.wrapping_mul(SPLITMIX_STEP);
+        splitmix(self.seed.wrapping_add(step))
     }
 
     /// In [0, 1), of 24 bits.
@@ -134,12 +141,10 @@ impl Random {
         uniforms
     }
 
-    /// The uniforms of the next decode cycle.
-    pub fn cycle(&mut self) -> [f32; UNIFORMS] {
-        let uniforms = std::array::from_fn(|_| self.uniform());
-        // The noise of the cycle's draft, which nothing reads yet.
-        self.bits();
-        uniforms
+    /// The uniforms of the next decode cycle, and the noise its draft draws
+    /// with.
+    pub fn cycle(&mut self) -> ([f32; UNIFORMS], u64) {
+        (std::array::from_fn(|_| self.uniform()), self.bits())
     }
 }
 
@@ -188,7 +193,9 @@ mod tests {
         assert_eq!(first[1..], [0.0; UNIFORMS - 1]);
         for _ in 0..2 {
             let want: Vec<f32> = (0..81).map(|_| plain()).collect();
-            assert_eq!(random.cycle(), want[..80]);
+            let (uniforms, noise) = random.cycle();
+            assert_eq!(uniforms, want[..80]);
+            assert_eq!((noise >> 40) as f32 / (1 << 24) as f32, want[80]);
         }
         assert_eq!(random.counter, 1 + 2 * 81);
     }

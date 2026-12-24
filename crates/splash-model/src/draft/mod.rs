@@ -6,6 +6,6 @@ pub mod dimensions;
 mod model;
 pub mod weights;
 
-pub use chain::{Guess, greedy_chain};
+pub use chain::{Guess, drawn_chain, greedy_chain};
 pub use dimensions::DraftDimensions;
 pub use model::{Draft, DraftContext, DraftScratch};

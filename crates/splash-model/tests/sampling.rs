@@ -10,9 +10,11 @@ use std::ops::Range;
 
 use common::{assert_close, sample};
 use splash_metal::{Buffer, CommandGraph, Device};
-use splash_model::ops::{LaneRows, PENALTY_PROMPT, SamplingScratch, select};
+use splash_model::ops::{
+    Drawn, Guesses, LaneRows, PENALTY_PROMPT, SamplingScratch, select, verify,
+};
 use splash_model::qwen4::dimensions::QWEN4_35B;
-use splash_model::reference::{self, distribution, draw};
+use splash_model::reference::{self, distribution, draw, test_drawn};
 use splash_model::sampling::{Random, Sampling, UNIFORMS};
 use splash_model::{ModelError, Result};
 
@@ -63,13 +65,19 @@ impl Bench {
 
     /// The token of every row, drawn with its lane's uniforms.
     fn select(&self, uniforms: &[[f32; UNIFORMS]]) -> Vec<Result<u32>> {
+        self.verify(uniforms, &[])
+    }
+
+    /// The same of rows that follow each lane's `guesses`.
+    fn verify(&self, uniforms: &[[f32; UNIFORMS]], guesses: &[Guesses]) -> Vec<Result<u32>> {
         self.scratch
             .uniforms
             .write(uniforms.as_flattened())
             .unwrap();
         let mut graph = CommandGraph::new();
         let (device, logits) = (&self.device, &self.logits);
-        select(&mut graph, device, logits, &self.lanes, &self.scratch).unwrap();
+        let (lanes, scratch) = (&self.lanes, &self.scratch);
+        verify(&mut graph, device, logits, lanes, guesses, scratch).unwrap();
         device.run(&graph).unwrap();
         let rows = self.lanes.iter().flat_map(|l| Self::rows(l.0));
         rows.map(|row| self.scratch.token(row as u32)).collect()
@@ -85,7 +93,7 @@ fn drawn(logits: &[f32], sampling: Sampling, uniform: f32) -> Result<u32> {
 /// Rows with the long tail of a model's: Gumbel noise.
 fn gumbel(rows: usize, vocabulary: usize, scale: f32, seed: u64) -> Vec<f32> {
     let mut random = Random::new(seed);
-    let uniforms = std::iter::repeat_with(|| random.cycle()).flatten();
+    let uniforms = std::iter::repeat_with(|| random.cycle().0).flatten();
     uniforms
         .map(|u| -(-(u + 1e-8).ln()).ln() * scale)
         .take(rows * vocabulary)
@@ -205,7 +213,7 @@ fn eight_lanes_draw_each_by_its_own_sampling() {
     let mut randoms: Vec<_> = (0..8).map(Random::new).collect();
     let (mut draws, mut moved) = (0, 0);
     for _ in 0..25 {
-        let mut uniforms: Vec<_> = randoms.iter_mut().map(Random::cycle).collect();
+        let mut uniforms: Vec<_> = randoms.iter_mut().map(|r| r.cycle().0).collect();
         for (lane, uniforms) in uniforms.iter_mut().enumerate() {
             if !samplings[lane].samples() {
                 *uniforms = [f32::NAN; UNIFORMS];
@@ -282,26 +290,203 @@ fn seeded_draws_follow_the_distribution() {
     let mut randoms: Vec<_> = (0..8).map(|lane| Random::new(2026 + lane)).collect();
     let (rounds, mut counts) = (60, vec![0u32; vocabulary]);
     for _ in 0..rounds {
-        let uniforms: Vec<_> = randoms.iter_mut().map(Random::cycle).collect();
+        let uniforms: Vec<_> = randoms.iter_mut().map(|r| r.cycle().0).collect();
         for token in bench.select(&uniforms) {
             counts[token.unwrap() as usize] += 1;
         }
     }
-    let kept = distribution(&row, &sampling);
-    let total: f64 = kept.iter().map(|k| k.1).sum();
     let draws = f64::from(rounds * 8 * 16);
-    assert_eq!(
-        kept.iter().map(|k| counts[k.0 as usize]).sum::<u32>(),
-        draws as u32
-    );
+    let chi_square = chi_square(&distribution(&row, &sampling), &counts, draws);
+    println!("chi-square {chi_square:.2} of {draws} draws");
+    // One in a thousand for seven degrees of freedom.
+    assert!(chi_square < 24.32, "chi-square {chi_square}");
+}
+
+/// A draft's idea of `row`: its 16 best tokens under some noise, in an order of
+/// their own, and the one that `uniform` draws of them.
+fn guess(row: &[f32], noise: &[f32], uniform: f32) -> Drawn {
+    let noisy: Vec<f32> = row.iter().zip(noise).map(|(l, n)| l + n).collect();
+    let mut order: Vec<u32> = (0..row.len() as u32).collect();
+    order.select_nth_unstable_by(16, |&a, &b| {
+        noisy[b as usize].partial_cmp(&noisy[a as usize]).unwrap()
+    });
+    let candidates: [u32; 16] = order[..16].try_into().unwrap();
+    let weights = candidates.map(|t| noisy[t as usize].exp());
+    let total: f32 = weights.iter().sum();
+    let shares = weights.map(|w| w / total);
+    let numbered: Vec<_> = (0..16).zip(shares.map(f64::from)).collect();
+    Drawn {
+        candidates,
+        shares,
+        place: draw(&numbered, uniform).unwrap() as usize,
+    }
+}
+
+#[test]
+fn rows_test_what_a_draft_drew_after_them() {
+    let own = Sampling {
+        top_p: 0.95,
+        top_k: 20,
+        ..WARM
+    };
+    let cold = Sampling {
+        temperature: 0.6,
+        ..own
+    };
+    // The last lane's row after its last guess tests nothing.
+    let lanes = [(7, own), (1, WARM), (4, Sampling::GREEDY), (8, cold)];
+    let logits = gumbel(20, VOCABULARY, 1.5, 21);
+    let bench = Bench::new(&logits, VOCABULARY, &lanes);
+    let row = |r: usize| &logits[r * VOCABULARY..][..VOCABULARY];
+    let noise = gumbel(1, VOCABULARY + 1000, 1.0, 22);
+    let mut random = Random::new(23);
+    let (mut kept, mut replaced, mut moved) = (0, 0, 0);
+    for round in 0..12 {
+        let uniforms: Vec<_> = (0..4).map(|_| random.cycle().0).collect();
+        let draws = random.cycle().0;
+        let drawn = |r: usize| guess(row(r), &noise[(r + 20 * round) % 1000..], draws[r]);
+        let rows = |lane: usize| Bench::rows(bench.lanes[lane].0);
+        let drawn: Vec<Vec<Drawn>> = (0..4)
+            .map(|lane| rows(lane).take(7).map(drawn).collect())
+            .collect();
+        let tokens = [0; 8];
+        let guesses: Vec<_> = lanes
+            .iter()
+            .zip(&drawn)
+            .map(|(lane, drawn)| Guesses {
+                tokens: &tokens[..lane.0 as usize],
+                drawn,
+            })
+            .collect();
+        let got = bench.verify(&uniforms, &guesses);
+        for (lane, &(_, sampling)) in lanes.iter().enumerate() {
+            for (i, r) in rows(lane).enumerate() {
+                let token = *got[r].as_ref().unwrap();
+                if !sampling.samples() {
+                    assert_eq!(token, reference::argmax(row(r)));
+                    continue;
+                }
+                let kept_tokens = distribution(row(r), &sampling);
+                let (uniform, test) = (uniforms[lane][i], uniforms[lane][16 + 4 * i]);
+                let want = |test, uniform| match drawn[lane].get(i) {
+                    Some(drawn) => test_drawn(&kept_tokens, drawn, test, uniform),
+                    None => draw(&kept_tokens, uniform),
+                };
+                if Some(token) != want(test, uniform) {
+                    moved += 1;
+                    let shifts = [-MARGIN, 0.0, MARGIN];
+                    let near = shifts.map(|t| shifts.map(|u| want(test + t, uniform + u)));
+                    let near = near.as_flattened();
+                    assert!(
+                        near.contains(&Some(token)),
+                        "lane {lane}, row {r}: {token} of {near:?}"
+                    );
+                }
+                match drawn[lane].get(i).map(Drawn::token) == Some(token) {
+                    true => kept += 1,
+                    false => replaced += 1,
+                }
+            }
+        }
+    }
+    println!("{kept} kept, {replaced} replaced, {moved} at a boundary");
+    assert!(kept > 50 && replaced > 50 && moved < 10);
+}
+
+#[test]
+fn a_draft_leaves_the_distribution_as_it_is() {
+    let vocabulary = 512;
+    // The draft knows six of the target's eight tokens, and ten it never takes.
+    let tokens = [0, 31, 32, 255, 256, 400, 510, 511];
+    let mut row = vec![NONE; vocabulary];
+    for (i, token) in tokens.into_iter().enumerate() {
+        row[token] = i as f32 * 0.3;
+    }
+    let candidates = std::array::from_fn(|c| match c {
+        0..6 => tokens[c + 2] as u32,
+        _ => 100 + c as u32,
+    });
+    let weights: [f32; 16] = std::array::from_fn(|c| ((c * 7 % 16) as f32 * -0.4).exp());
+    let total: f32 = weights.iter().sum();
+    let shares = weights.map(|w| w / total);
+    let numbered: Vec<_> = (0..16).zip(shares.map(f64::from)).collect();
+    let bench = Bench::new(&row.repeat(8 * 7), vocabulary, &[(7, WARM); 8]);
+    let mut randoms: Vec<_> = (0..8).map(|lane| Random::new(77 + lane)).collect();
+    let mut draws = Random::new(5);
+    let (rounds, mut counts, mut kept) = (120, vec![0u32; vocabulary], 0);
+    for _ in 0..rounds {
+        let uniforms: Vec<_> = randoms.iter_mut().map(|r| r.cycle().0).collect();
+        let draws = draws.cycle().0;
+        let drawn: Vec<Drawn> = draws[..56]
+            .iter()
+            .map(|&uniform| Drawn {
+                candidates,
+                shares,
+                place: draw(&numbered, uniform).unwrap() as usize,
+            })
+            .collect();
+        let guesses: Vec<_> = drawn
+            .chunks(7)
+            .map(|drawn| Guesses {
+                tokens: &[0; 7],
+                drawn,
+            })
+            .collect();
+        for (token, drawn) in bench.verify(&uniforms, &guesses).into_iter().zip(&drawn) {
+            let token = token.unwrap();
+            counts[token as usize] += 1;
+            kept += u32::from(token == drawn.token());
+        }
+    }
+    let draws = f64::from(rounds * 8 * 7);
+    let chi_square = chi_square(&distribution(&row, &WARM), &counts, draws);
+    println!("chi-square {chi_square:.2} of {draws} draws, {kept} of the draft's");
+    assert!(f64::from(kept) > 0.1 * draws);
+    // One in a thousand for seven degrees of freedom.
+    assert!(chi_square < 24.32, "chi-square {chi_square}");
+}
+
+/// How far the counts of `draws` tokens are from what `kept` gives.
+fn chi_square(kept: &[(u32, f64)], counts: &[u32], draws: f64) -> f64 {
+    let total: f64 = kept.iter().map(|k| k.1).sum();
+    let counted = |k: &(u32, f64)| counts[k.0 as usize];
+    assert_eq!(kept.iter().map(counted).sum::<u32>(), draws as u32);
     let squares = kept.iter().map(|&(token, weight)| {
         let expected = draws * weight / total;
         (f64::from(counts[token as usize]) - expected).powi(2) / expected
     });
-    let chi_square: f64 = squares.sum();
-    println!("chi-square {chi_square:.2} of {draws} draws");
-    // One in a thousand for seven degrees of freedom.
-    assert!(chi_square < 24.32, "chi-square {chi_square}");
+    squares.sum()
+}
+
+#[test]
+fn penalties_count_the_guesses_before_a_row() {
+    let vocabulary = 600;
+    let penalized = Sampling {
+        repetition: 1.2,
+        presence: 0.4,
+        frequency: 0.3,
+        ..Sampling::GREEDY
+    };
+    let logits = gumbel(6, vocabulary, 3.0, 8);
+    let bench = Bench::new(&logits, vocabulary, &[(2, penalized), (4, penalized)]);
+    let mut words = vec![0u32; 2 * vocabulary];
+    words[vocabulary + 5] = PENALTY_PROMPT | 1;
+    words[vocabulary + 7] = 2;
+    bench.scratch.penalties.write(&words).unwrap();
+    // The first token of a lane is in its words already.
+    let tokens: [&[u32]; 2] = [&[7, 9], &[7, 5, 11, 5]];
+    let guesses = tokens.map(|tokens| Guesses { tokens, drawn: &[] });
+    bench.verify(&[[0.0; UNIFORMS]; 2], &guesses);
+    let got = bench.logits.read::<f32>().unwrap();
+    for (lane, tokens) in tokens.iter().enumerate() {
+        for (i, row) in Bench::rows(bench.lanes[lane].0).enumerate() {
+            let mut words = words[lane * vocabulary..][..vocabulary].to_vec();
+            tokens[1..=i].iter().for_each(|&t| words[t as usize] += 1);
+            let cells = row * vocabulary..(row + 1) * vocabulary;
+            let want = reference::penalize(&logits[cells.clone()], &words, &penalized);
+            assert_close("penalized", &got[cells], &want, 1e-6, 1e-6);
+        }
+    }
 }
 
 #[test]
@@ -395,4 +580,17 @@ fn a_selection_past_its_scratch_is_refused() {
     assert!(!refused(&[[0, 16], [16, 4]]));
     assert!(refused(&[]) && refused(&[[0, 1]; 3]));
     assert!(refused(&[[0, 17]]) && refused(&[[0, 0]]) && refused(&[[18, 3]]));
+    // Guesses as many as the rows, and draws no more than a draft makes.
+    let refused = |rows: u32, tokens: usize, drawn: usize| {
+        let lanes = [(LaneRows { first: 0, rows }, WARM)];
+        let drawn = vec![guess(&[0.0; 64], &[0.0; 64], 0.5); drawn];
+        let guesses = [Guesses {
+            tokens: &vec![0; tokens],
+            drawn: &drawn,
+        }];
+        let mut graph = CommandGraph::new();
+        verify(&mut graph, &device, &logits, &lanes, &guesses, &scratch).is_err()
+    };
+    assert!(!refused(8, 8, 7) && !refused(3, 3, 3));
+    assert!(refused(8, 7, 7) && refused(8, 8, 8) && refused(2, 2, 3));
 }

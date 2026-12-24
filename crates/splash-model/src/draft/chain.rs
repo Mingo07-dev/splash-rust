@@ -1,9 +1,16 @@
 //! The walk through a proposal's candidates.
+//!
+//! The draws are translated from paperniuk/splash 1.8.2-m1 (9fbac1ee),
+//! runtime/metal/kernels/decode/sampling.metal (Apache-2.0; see NOTICE).
+//! Changes: on the CPU, and one token a row instead of a tree's children.
 
-use std::iter;
+use std::array;
 
-use crate::ops::{CANDIDATES, Lattice};
+use crate::ops::{CANDIDATES, Drawn, Lattice};
 use crate::reference::argmax;
+use crate::sampling::{SPLITMIX_STEP, splitmix};
+
+const WIDTH: usize = CANDIDATES as usize;
 
 /// How much less sure the candidates' scores are than they look: over 5600
 /// guesses on the oracle texts, dividing them by this gives the shares that
@@ -22,40 +29,81 @@ pub struct Guess {
 /// one a position, up to the first of `stops`: past it nothing is kept, and
 /// that it comes the target's row before it says too.
 pub fn greedy_chain(lattice: &Lattice, stops: &[u32]) -> Vec<Guess> {
-    let width = CANDIDATES as usize;
-    let positions = lattice.tokens.chunks_exact(width);
-    let scores = lattice.logits.chunks_exact(width);
-    let tables = lattice.edges.chunks_exact(width * width);
-    let mut positions = positions.zip(scores.zip(tables));
-    let (mut previous, mut chance) = (0, 1.0);
-    let chain = iter::from_fn(|| {
-        let (tokens, (logits, edges)) = positions.next()?;
-        let edges = &edges[previous * width..][..width];
-        let scores: Vec<f32> = logits.iter().zip(edges).map(|(l, e)| l + e).collect();
-        previous = argmax(&scores) as usize;
-        chance *= share(&scores, scores[previous]);
-        Some(Guess {
-            token: tokens[previous],
-            chance,
-        })
+    let mut chance = 1.0;
+    let chain = walk(lattice, |tokens, scores| {
+        let place = argmax(scores) as usize;
+        chance *= shares(scores, SPREAD)[place];
+        let token = tokens[place];
+        (place, Guess { token, chance })
     });
     chain
         .take_while(|guess| !stops.contains(&guess.token))
         .collect()
 }
 
-/// The share of `best`, the largest of `scores`, among them.
-fn share(scores: &[f32], best: f32) -> f32 {
-    let weights = scores.iter().map(|score| ((score - best) / SPREAD).exp());
-    1.0 / weights.sum::<f32>()
+/// A token a position, each drawn from the candidates as they follow the one
+/// before at `temperature`. The same `noise` draws the same ones.
+pub fn drawn_chain(lattice: &Lattice, temperature: f32, noise: u64) -> Vec<Drawn> {
+    let mut key = noise;
+    let chain = walk(lattice, |tokens, scores| {
+        let shares = shares(scores, temperature);
+        // The largest of the logarithms with a Gumbel each is a draw.
+        let keys = array::from_fn::<f32, WIDTH, _>(|c| shares[c].ln() + gumbel(key, tokens[c]));
+        let drawn = Drawn {
+            candidates: *tokens,
+            shares,
+            place: argmax(&keys) as usize,
+        };
+        key = splitmix(key.wrapping_add(token_step(SPLITMIX_STEP, drawn.token())));
+        (drawn.place, drawn)
+    });
+    chain.collect()
+}
+
+/// What `take` makes of each position's tokens and of their scores after the
+/// candidate taken before, whose place it returns too.
+fn walk<T>(
+    lattice: &Lattice,
+    mut take: impl FnMut(&[u32; WIDTH], &[f32; WIDTH]) -> (usize, T),
+) -> impl Iterator<Item = T> {
+    let (tokens, _) = lattice.tokens.as_chunks::<WIDTH>();
+    let (logits, _) = lattice.logits.as_chunks::<WIDTH>();
+    let (edges, _) = lattice.edges.as_chunks::<WIDTH>();
+    let (tables, _) = edges.as_chunks::<WIDTH>();
+    let mut previous = 0;
+    let positions = tokens.iter().zip(logits.iter().zip(tables));
+    positions.map(move |(tokens, (logits, table))| {
+        let scores = array::from_fn(|c| logits[c] + table[previous][c]);
+        let (place, taken) = take(tokens, &scores);
+        previous = place;
+        taken
+    })
+}
+
+/// The share of each of `scores`, divided by `spread`, among them.
+fn shares(scores: &[f32; WIDTH], spread: f32) -> [f32; WIDTH] {
+    let best = scores.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+    let weights = scores.map(|score| ((score - best) / spread).exp());
+    let total: f32 = weights.iter().sum();
+    weights.map(|weight| weight / total)
+}
+
+/// The standard Gumbel of `token` under a row's `key`, of a uniform of 23
+/// bits: with 24 the largest would round to 1.
+fn gumbel(key: u64, token: u32) -> f32 {
+    let bits = splitmix(key ^ token_step(0xD1B5_4A32_D192_ED03, token)) >> 41;
+    let uniform = (bits as f32 + 0.5) / (1 << 23) as f32;
+    -(-uniform.ln()).ln()
+}
+
+fn token_step(step: u64, token: u32) -> u64 {
+    step.wrapping_mul(u64::from(token) + 1)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ops::PROPOSED;
-
-    const WIDTH: usize = CANDIDATES as usize;
 
     /// Position `p`'s candidate `c` is token `100 p + c`, the first one best.
     fn lattice() -> Lattice {
@@ -112,5 +160,56 @@ mod tests {
         let chain = greedy_chain(&lattice, &[]);
         let chances: Vec<f32> = chain[..3].iter().map(|guess| guess.chance).collect();
         assert_eq!(chances, [0.5, 0.5, 0.5 / WIDTH as f32]);
+    }
+
+    /// How often each place of position `p` is drawn over many noises, when
+    /// `after` was drawn before it.
+    fn counts(lattice: &Lattice, temperature: f32, p: usize, after: usize) -> [f64; WIDTH] {
+        let mut counts = [0.0; WIDTH];
+        for noise in 0..40_000 {
+            let chain = drawn_chain(lattice, temperature, splitmix(noise));
+            if p == 0 || chain[p - 1].place == after {
+                counts[chain[p].place] += 1.0;
+            }
+        }
+        let total: f64 = counts.iter().sum();
+        counts.map(|count| count / total)
+    }
+
+    #[test]
+    fn tokens_are_drawn_by_their_shares() {
+        let mut lattice = lattice();
+        // After its second candidate, position 1 favours its last.
+        lattice.edges[(WIDTH + 1) * WIDTH + WIDTH - 1] = 16.0;
+        let chain = drawn_chain(&lattice, 0.8, 5);
+        assert_eq!(chain.len(), PROPOSED as usize);
+        let first = &chain[0];
+        assert_eq!(first.candidates[..3], [0, 1, 2]);
+        let ratio = first.shares[1] / first.shares[0];
+        assert!((ratio - (-1.0f32 / 0.8).exp()).abs() < 1e-6);
+        for (p, after) in [(0, 0), (1, 1), (1, 0)] {
+            let scores = array::from_fn(|c| {
+                let edge = lattice.edges[(p * WIDTH + after) * WIDTH + c];
+                lattice.logits[p * WIDTH + c] + edge
+            });
+            let want = shares(&scores, 0.8);
+            let got = counts(&lattice, 0.8, p, after);
+            for (got, want) in got.iter().zip(want) {
+                assert!((got - f64::from(want)).abs() < 0.015, "{got} for {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_noise_draws_the_same_chain_again() {
+        let places = |noise| {
+            let chain = drawn_chain(&lattice(), 1.0, noise);
+            chain.iter().map(|drawn| drawn.place).collect::<Vec<_>>()
+        };
+        assert_eq!(places(3), places(3));
+        assert_ne!(places(3), places(4));
+        // As cold as can be, the draws are the likeliest tokens.
+        let cold = drawn_chain(&lattice(), 1e-3, 9);
+        assert!(cold.iter().all(|drawn| drawn.place == 0));
     }
 }

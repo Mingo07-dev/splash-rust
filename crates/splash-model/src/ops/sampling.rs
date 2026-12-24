@@ -2,13 +2,14 @@
 //!
 //! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
 //! runtime/ops/Sampling.cpp and runtime/metal/abi/Sampling.h (Apache-2.0; see
-//! NOTICE). Changes: no constraint masks, no draft trees and no excluded tokens.
+//! NOTICE). Changes: no constraint masks and no excluded tokens; a draft's tree
+//! is a chain, whose tokens the CPU drew.
 
 use splash_metal::{Buffer, CommandGraph, Device, PipelineKey, Size3, Storage};
 
 use super::block::{MAX_BLOCK_ROWS, chain_row};
-use super::{GROUP_THREADS, dispatch};
-use crate::sampling::{Sampling, UNIFORMS};
+use super::{CANDIDATES, GROUP_THREADS, PROPOSED, dispatch};
+use crate::sampling::{Sampling, TREE_CHILDREN, UNIFORMS, VERIFY_ROWS};
 use crate::{ModelError, Result};
 
 /// The most lanes of one dispatch.
@@ -30,14 +31,44 @@ const RANGE_BYTES: u32 = 8;
 pub const PENALTY_PROMPT: u32 = 0x8000_0000;
 /// The bits that count how often it is in the output.
 pub const PENALTY_COUNT: u32 = 0x7fff_ffff;
-/// What a row without a logit to choose by selects.
+/// What a row without a logit to choose by selects, and where one that tests
+/// no token finds what its draft drew.
 const NO_TOKEN: u32 = 0xFFFF_FFFF;
+/// `kNoDraw`: no further token to test.
+const NO_DRAW: u8 = 0xFF;
 
 /// The logits rows of one lane.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LaneRows {
     pub first: u32,
     pub rows: u32,
+}
+
+/// A token that a draft drew to follow a row, and what it drew it from.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Drawn {
+    pub candidates: [u32; CANDIDATES as usize],
+    /// How likely it was to draw each.
+    pub shares: [f32; CANDIDATES as usize],
+    /// The one drawn, by its place among them.
+    pub place: usize,
+}
+
+impl Drawn {
+    pub fn token(&self) -> u32 {
+        self.candidates[self.place]
+    }
+}
+
+/// What a lane's rows follow when a draft guessed all of it but the first.
+#[derive(Clone, Copy, Debug)]
+pub struct Guesses<'a> {
+    /// The token of each row.
+    pub tokens: &'a [u32],
+    /// What the draft drew after each row, or after the first of them. A row
+    /// that samples tests it, and selects it as often as leaves the row's
+    /// distribution as it is.
+    pub drawn: &'a [Drawn],
 }
 
 /// `TargetSamplingParams`; a lane of zeros takes the likeliest token.
@@ -101,15 +132,12 @@ pub struct SamplingScratch {
     ranges: Buffer,
     /// The groups of a row's draw that are done; every draw leaves zero.
     arrivals: Buffer,
-    /// Rows without a path before them.
-    roots: Buffer,
 }
 
 impl SamplingScratch {
     /// Scratch for `lanes` lanes with logits rows below `rows`.
     pub fn new(device: &Device, vocabulary: u32, lanes: u32, rows: u32) -> Result<Self> {
         let private = |bytes: u32| device.buffer((rows * bytes) as usize, Storage::Private);
-        let roots: Vec<u32> = (0..rows).flat_map(|_| chain_row(0)).collect();
         let words = vec![0u32; (lanes * vocabulary) as usize];
         Ok(Self {
             vocabulary,
@@ -124,7 +152,6 @@ impl SamplingScratch {
             ends: private(MASS_BYTES)?,
             ranges: private(VOCABULARY_RANGES * RANGE_BYTES)?,
             arrivals: device.buffer_with(&vec![0u32; rows as usize])?,
-            roots: device.buffer_with(&roots)?,
         })
     }
 
@@ -146,6 +173,18 @@ pub fn select(
     lanes: &[(LaneRows, Sampling)],
     scratch: &SamplingScratch,
 ) -> Result<()> {
+    verify(graph, device, logits, lanes, &[], scratch)
+}
+
+/// [`select`], of lanes whose rows follow the tokens of `guesses`, one a lane.
+pub fn verify(
+    graph: &mut CommandGraph,
+    device: &Device,
+    logits: &Buffer,
+    lanes: &[(LaneRows, Sampling)],
+    guesses: &[Guesses<'_>],
+    scratch: &SamplingScratch,
+) -> Result<()> {
     let fits = |&(lane, _): &(LaneRows, Sampling)| {
         (1..=MAX_BLOCK_ROWS).contains(&lane.rows) && lane.first + lane.rows <= scratch.rows
     };
@@ -161,6 +200,7 @@ pub fn select(
         lanes: lanes.len() as u32,
         most: lanes.iter().map(|l| l.0.rows).max().unwrap_or(0),
         params: sampling_params(lanes, scratch.vocabulary),
+        chains: Chains::new(device, lanes, guesses, scratch.rows)?,
         scratch,
     };
     if lanes.iter().any(|l| l.1.penalizes()) {
@@ -175,9 +215,74 @@ pub fn select(
     Ok(())
 }
 
+/// What the rows of a selection follow and test. Each row follows the one of
+/// its lane before it.
+struct Chains {
+    /// `SplashTreeRow` and u32 token, a logits row.
+    tree: Buffer,
+    tokens: Buffer,
+    /// By logits row, the row of its lane whose draw it tests, or `NO_TOKEN`.
+    sources: Buffer,
+    /// What was drawn: the u32 candidates by lane and position; their f32
+    /// shares, and the u8 places of the tokens to test, by lane and row.
+    candidates: Buffer,
+    shares: Buffer,
+    places: Buffer,
+}
+
+impl Chains {
+    fn new(
+        device: &Device,
+        lanes: &[(LaneRows, Sampling)],
+        guesses: &[Guesses<'_>],
+        rows: u32,
+    ) -> Result<Self> {
+        let width = CANDIDATES as usize;
+        let mut tree = vec![[0; 2]; rows as usize];
+        let mut tokens = vec![NO_TOKEN; rows as usize];
+        let mut sources = tokens.clone();
+        // A lane's at least, so that no buffer is empty.
+        let held = guesses.len().max(1);
+        let mut candidates = vec![0u32; held * PROPOSED as usize * width];
+        let mut shares = vec![0f32; held * VERIFY_ROWS * width];
+        let mut places = vec![NO_DRAW; held * VERIFY_ROWS * TREE_CHILDREN];
+        for &(lane, _) in lanes {
+            for row in 0..lane.rows {
+                tree[(lane.first + row) as usize] = chain_row(row);
+            }
+        }
+        for (lane, (&(rows, _), guesses)) in lanes.iter().zip(guesses).enumerate() {
+            let (first, count) = (rows.first as usize, rows.rows as usize);
+            let most = count.min(PROPOSED as usize);
+            if guesses.tokens.len() != count || guesses.drawn.len() > most {
+                let why = format!("{} draws after {count} rows", guesses.drawn.len());
+                return Err(ModelError::Unsupported(why));
+            }
+            tokens[first..][..count].copy_from_slice(guesses.tokens);
+            for (row, drawn) in guesses.drawn.iter().enumerate() {
+                sources[first + row] = row as u32;
+                let position = lane * PROPOSED as usize + row;
+                candidates[position * width..][..width].copy_from_slice(&drawn.candidates);
+                let row = lane * VERIFY_ROWS + row;
+                shares[row * width..][..width].copy_from_slice(&drawn.shares);
+                places[row * TREE_CHILDREN] = drawn.place as u8;
+            }
+        }
+        Ok(Self {
+            tree: device.buffer_with(tree.as_flattened())?,
+            tokens: device.buffer_with(&tokens)?,
+            sources: device.buffer_with(&sources)?,
+            candidates: device.buffer_with(&candidates)?,
+            shares: device.buffer_with(&shares)?,
+            places: device.buffer_with(&places)?,
+        })
+    }
+}
+
 fn sampling_params(lanes: &[(LaneRows, Sampling)], vocabulary: u32) -> SamplingParams {
     let mut params = SamplingParams {
         vocabulary,
+        trees: 1,
         ..Default::default()
     };
     let sampled = lanes.iter().enumerate().filter(|(_, l)| l.1.samples());
@@ -222,6 +327,7 @@ struct Selection<'a> {
     /// Rows of the largest lane.
     most: u32,
     params: SamplingParams,
+    chains: Chains,
     scratch: &'a SamplingScratch,
 }
 
@@ -232,9 +338,8 @@ impl Selection<'_> {
             vec![
                 self.logits.clone(),
                 self.scratch.penalties.clone(),
-                // The rows' tokens, of which roots count none before them.
-                self.scratch.tokens.clone(),
-                self.scratch.roots.clone(),
+                self.chains.tokens.clone(),
+                self.chains.tree.clone(),
                 self.lane_rows.clone(),
             ],
             params,
@@ -275,7 +380,6 @@ impl Selection<'_> {
             &[logits, mask, masses, ends, lane_rows],
             (1, VOCABULARY_THREADS),
         );
-        let roots = &self.scratch.roots;
         self.push(
             graph,
             "decode_sample_vocabulary_draw",
@@ -288,12 +392,11 @@ impl Selection<'_> {
                 &self.scratch.ranges,
                 &self.scratch.arrivals,
                 lane_rows,
-                roots,
-                // What a draft drew, read only of its trees.
-                roots,
-                roots,
-                roots,
-                roots,
+                &self.chains.tree,
+                &self.chains.sources,
+                &self.chains.candidates,
+                &self.chains.places,
+                &self.chains.shares,
             ],
             (VOCABULARY_GROUPS, VOCABULARY_THREADS),
         );
@@ -301,7 +404,7 @@ impl Selection<'_> {
 
     /// What stands for the constraint masks, which no constrained lane reads.
     fn mask(&self) -> &Buffer {
-        &self.scratch.roots
+        &self.lane_rows
     }
 
     /// A dispatch of so many groups a row, of so many threads.
