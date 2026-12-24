@@ -4,11 +4,13 @@
 //! server/server.py and server/frontend.py (Apache-2.0; see NOTICE). Changes:
 //! `/health` is 200 only when the model is ready.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, TcpStream};
 
 use serde_json::{Map, Value, json};
 
-use super::State;
+use super::request::Request;
+use super::{State, generation};
+use crate::answer::Kind;
 use crate::error::ApiError;
 use crate::http::{self, Head, RequestReader, Response, Source};
 
@@ -19,6 +21,10 @@ enum Route<'a> {
     Model(&'a str),
     Tokenize,
     ApplyTemplate,
+    /// Completes a chat.
+    Chat,
+    /// Completes a raw text.
+    Text,
 }
 
 impl<'a> Route<'a> {
@@ -29,26 +35,29 @@ impl<'a> Route<'a> {
             "/v1/models" => Self::Models,
             "/tokenize" => Self::Tokenize,
             "/apply-template" => Self::ApplyTemplate,
+            "/v1/chat/completions" => Self::Chat,
+            "/v1/completions" => Self::Text,
             _ => Self::Model(path.strip_prefix("/v1/models/")?),
         })
     }
 
     fn method(&self) -> &'static str {
         match self {
-            Self::Tokenize | Self::ApplyTemplate => "POST",
-            _ => "GET",
+            Self::Health | Self::Ready | Self::Models | Self::Model(_) => "GET",
+            Self::Tokenize | Self::ApplyTemplate | Self::Chat | Self::Text => "POST",
         }
     }
 }
 
 /// The answer to the request `head` opens; its body is read from `reader`.
+/// There is none left to send where `client` was already sent a stream.
 pub(super) fn answer(
     state: &State,
     head: &Head,
     local: IpAddr,
     reader: &mut RequestReader<impl Source>,
-    writer: &mut impl std::io::Write,
-) -> Result<Response, ApiError> {
+    client: &TcpStream,
+) -> Result<Option<Response>, ApiError> {
     let keyed = !matches!(head.path.as_str(), "/health" | "/ready");
     state.access.check(head, local, keyed)?;
     let route =
@@ -56,32 +65,47 @@ pub(super) fn answer(
     let method = route.method();
     if head.method != method && !(head.method == "HEAD" && method == "GET") {
         let refusal = ApiError::new(405, "method_not_allowed", "method not allowed");
-        return Ok(Response {
+        return Ok(Some(Response {
             allow: Some(method),
             ..refusal.into()
-        });
+        }));
     }
-    let mut body = || read_body(head, reader, writer);
-    Ok(match route {
+    let mut body = || read_body(head, reader, client);
+    Ok(Some(match route {
         Route::Health => readiness(state, "ok"),
         Route::Ready => readiness(state, "ready"),
         Route::Models => Response::ok(json!({"object": "list", "data": [model(state)]})),
         Route::Model(name) => one_model(state, name)?,
         Route::Tokenize => tokenize(state, &body()?)?,
         Route::ApplyTemplate => apply_template(state, &body()?)?,
-    })
+        Route::Chat => return generate(state, Kind::Chat, body()?, client),
+        Route::Text => return generate(state, Kind::Text, body()?, client),
+    }))
+}
+
+/// Generates what `body` asks for. The body is not kept meanwhile.
+fn generate(
+    state: &State,
+    kind: Kind,
+    body: Map<String, Value>,
+    client: &TcpStream,
+) -> Result<Option<Response>, ApiError> {
+    check_model(state, &body)?;
+    let request = Request::read(kind, &state.chat, state.engine.context_length(), &body)?;
+    drop(body);
+    generation::run(state, request, client)
 }
 
 /// The JSON object of a request that names the model served, or none.
 fn read_body(
     head: &Head,
     reader: &mut RequestReader<impl Source>,
-    writer: &mut impl std::io::Write,
+    mut client: &TcpStream,
 ) -> Result<Map<String, Value>, ApiError> {
     // A body that will be refused is not asked for.
     http::body_length(head)?;
     // Where the invitation cannot be sent, the read says what went wrong.
-    let _ = http::invite_body(head, writer);
+    let _ = http::invite_body(head, &mut client);
     match reader.json_body(head)? {
         Value::Object(body) => Ok(body),
         _ => Err(ApiError::invalid("request body must be an object")),

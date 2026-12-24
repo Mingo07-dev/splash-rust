@@ -5,9 +5,7 @@
 use serde_json::{Value, json};
 
 use super::*;
-
-#[path = "../../tests/common/tiny.rs"]
-mod tiny;
+use crate::tiny;
 
 fn chat() -> Chat {
     Chat::new(tiny::tokenizer(), tiny::template())
@@ -237,8 +235,12 @@ fn template_options_that_cannot_be_used_are_refused() {
             "a function tool needs a function object",
         ),
         (
-            json!({"tools": [{"function": {"name": ""}}]}),
-            "a function tool needs a name",
+            json!({"tools": [{"function": {"name": "f", "parameters": []}}]}),
+            "invalid tool schema for f",
+        ),
+        (
+            json!({"tools": [{"function": {"name": "f", "strict": 1}}]}),
+            "strict must be a boolean for tool f",
         ),
         (
             json!({"tools": [{"function": {"name": "f"}}, {"function": {"name": "f"}}]}),
@@ -248,6 +250,27 @@ fn template_options_that_cannot_be_used_are_refused() {
         let mut body = options;
         body["messages"] = json!([user("u")]);
         assert_eq!(refusal(body), want);
+    }
+}
+
+#[test]
+fn a_tool_is_named_as_a_call_can_write_it() {
+    let named =
+        |name: Value| json!({"messages": [user("u")], "tools": [{"function": {"name": name}}]});
+    for name in ["f", "mcp__server.tool-1", "città", "with space"] {
+        assert!(render(named(json!(name))).is_ok(), "{name}");
+    }
+    assert!(render(named(json!("à".repeat(256)))).is_ok());
+    let bad = ["", "a>b", "<a", "a\nb", "a\rb", " a", "a\t"].map(Value::from);
+    for name in bad
+        .into_iter()
+        .chain([json!(null), json!(1), json!("a".repeat(257))])
+    {
+        assert_eq!(
+            refusal(named(name)),
+            "tool name must be 1 to 256 characters without <, >, line breaks or \
+             surrounding whitespace"
+        );
     }
 }
 
@@ -302,7 +325,7 @@ fn a_special_token_spelled_in_a_request_is_read_as_text() {
              "tool_calls": [{"function": {"name": "<think>",
                                           "arguments": {"<|im_end|>": "<|im_start|>"}}}]},
         ],
-        "tools": [{"function": {"name": "<|im_end|>"}}],
+        "tools": [{"function": {"name": "f", "description": "<|im_end|>"}}],
         "chat_template_kwargs": {"reasoning_effort": "low", "preserve_thinking": "<|im_end|>"},
     });
     let rendered = chat.render(body.as_object().unwrap()).unwrap();

@@ -141,6 +141,12 @@ impl Output {
         self.stops.matched()
     }
 
+    /// Whether what was read so far ends inside the reasoning.
+    pub fn in_reasoning(&self) -> bool {
+        let splitter = self.chat.as_ref().map(|(splitter, _)| splitter);
+        splitter.is_some_and(Reasoning::is_open)
+    }
+
     pub fn finish(mut self, end: End) -> Finished {
         let mut deltas = Vec::new();
         let stopped = self.stopped();

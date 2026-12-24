@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use common::{FakeEngine, config, post, start};
 use serde_json::{Value, json};
-use splash_server::Chat;
+use splash_server::{Chat, Log};
 use splash_tokenizer::{ChatTemplate, Tokenizer};
 
 /// The reference file written by the oracle script.
@@ -50,7 +50,8 @@ fn answer(address: SocketAddr, path: &str, body: &Value) -> Value {
 #[ignore = "needs a Qwen4 GGUF file and the oracle dump"]
 fn the_routes_answer_as_splash_m1() {
     let expected = expected();
-    let address = start(config(), model(), Arc::new(FakeEngine::default()));
+    let engine = Arc::new(FakeEngine::default());
+    let address = start(config(), model(), engine, Log::new(std::io::sink()));
     let tokens = |content: &Value| {
         let body = json!({"content": content});
         answer(address, "/tokenize", &body)["tokens"].clone()

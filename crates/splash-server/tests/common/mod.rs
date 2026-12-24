@@ -2,21 +2,66 @@
 
 #![allow(dead_code, reason = "each test file uses a part of this")]
 
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
-use splash_server::{Chat, Config, Engine, Event, FinishReason, Job, Server, SubmitError};
+use splash_server::{Chat, Config, Engine, Event, Job, Log, Server, SubmitError};
 
-/// Answers every job at once with no tokens, and keeps it.
+/// How long anything here may take before the test is lost.
+const PATIENCE: Duration = Duration::from_secs(10);
+
+/// What the engine does next with a job.
+#[derive(Clone, Debug)]
+pub enum Step {
+    Send(Event),
+    Wait(Duration),
+    /// Until the server gives the job up.
+    UntilCancelled,
+}
+
+/// Plays its script for every job, and keeps the jobs. It begins unready, but
+/// that stops no job.
 #[derive(Default)]
 pub struct FakeEngine {
     pub ready: AtomicBool,
     pub jobs: Mutex<Vec<Job>>,
+    script: Mutex<Vec<Step>>,
+    refusal: Mutex<Option<SubmitError>>,
+}
+
+impl FakeEngine {
+    pub fn play(&self, script: Vec<Step>) {
+        *self.script.lock().expect("unpoisoned") = script;
+    }
+
+    /// Takes no job from now on, or takes them again.
+    pub fn refuse(&self, refusal: Option<SubmitError>) {
+        *self.refusal.lock().expect("unpoisoned") = refusal;
+    }
+
+    /// The last job taken.
+    pub fn job(&self) -> Job {
+        let jobs = self.jobs.lock().expect("unpoisoned");
+        jobs.last().expect("a job").clone()
+    }
+
+    pub fn job_count(&self) -> usize {
+        self.jobs.lock().expect("unpoisoned").len()
+    }
+
+    /// Returns once the server has given up the last job.
+    pub fn await_cancel(&self) {
+        let job = self.job();
+        await_that("the job is cancelled", || {
+            job.cancel.load(Ordering::Relaxed)
+        });
+    }
 }
 
 impl Engine for FakeEngine {
@@ -29,15 +74,64 @@ impl Engine for FakeEngine {
     }
 
     fn submit(&self, job: Job) -> Result<Receiver<Event>, SubmitError> {
-        let (events, received) = mpsc::channel();
-        for event in [
-            Event::Started { cached_tokens: 0 },
-            Event::Finished(FinishReason::Stop),
-        ] {
-            events.send(event).map_err(|_| SubmitError::Unavailable)?;
+        if let Some(refusal) = *self.refusal.lock().expect("unpoisoned") {
+            return Err(refusal);
         }
+        let script = self.script.lock().expect("unpoisoned").clone();
+        let cancel = Arc::clone(&job.cancel);
         self.jobs.lock().expect("unpoisoned").push(job);
+        let (events, received) = mpsc::channel();
+        thread::spawn(move || perform(script, &cancel, &events));
         Ok(received)
+    }
+}
+
+/// Ends with the script, or where nobody listens any more.
+fn perform(script: Vec<Step>, cancel: &AtomicBool, events: &Sender<Event>) {
+    for step in script {
+        match step {
+            Step::Send(event) => {
+                if events.send(event).is_err() {
+                    return;
+                }
+            }
+            Step::Wait(time) => thread::sleep(time),
+            Step::UntilCancelled => {
+                await_that("the job is cancelled", || cancel.load(Ordering::Relaxed));
+            }
+        }
+    }
+}
+
+pub fn await_that(what: &str, happened: impl Fn() -> bool) {
+    let start = Instant::now();
+    while !happened() {
+        assert!(start.elapsed() < PATIENCE, "waited too long: {what}");
+        thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A log a test can read.
+#[derive(Clone, Default)]
+pub struct Lines(Arc<Mutex<Vec<u8>>>);
+
+impl Lines {
+    /// The lines so far, without the time each begins with.
+    pub fn all(&self) -> Vec<String> {
+        let bytes = self.0.lock().expect("unpoisoned").clone();
+        let text = String::from_utf8(bytes).expect("text");
+        let untimed = |line: &str| line.split_once(' ').expect("a time").1.to_owned();
+        text.lines().map(untimed).collect()
+    }
+}
+
+impl Write for Lines {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().expect("unpoisoned").write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -52,10 +146,10 @@ pub fn config() -> Config {
 }
 
 /// Serves until the test process ends.
-pub fn start(config: Config, chat: Chat, engine: Arc<FakeEngine>) -> SocketAddr {
-    let server = Server::bind(config, chat, engine).expect("a free loopback port");
+pub fn start(config: Config, chat: Chat, engine: Arc<FakeEngine>, log: Log) -> SocketAddr {
+    let server = Server::bind(config, chat, engine, log).expect("a free loopback port");
     let address = server.local_addr();
-    std::thread::spawn(move || server.serve());
+    thread::spawn(move || server.serve());
     address
 }
 
@@ -69,12 +163,27 @@ impl Answer {
     pub fn json(&self) -> Value {
         serde_json::from_str(&self.body).expect("a JSON body")
     }
+
+    /// The payloads of a stream that came to its end, without the comments.
+    pub fn events(&self) -> Vec<Value> {
+        let events = self.body.strip_suffix("data: [DONE]\n\n");
+        let events = events.unwrap_or_else(|| panic!("no end: {}", self.body));
+        events
+            .split_terminator("\n\n")
+            .filter(|event| !event.starts_with(':'))
+            .map(|event| {
+                let payload = event.strip_prefix("data: ").expect("an event of data");
+                serde_json::from_str(payload).expect("a JSON payload")
+            })
+            .collect()
+    }
 }
 
 pub fn connect(address: SocketAddr) -> TcpStream {
     let stream = TcpStream::connect(address).expect("the server listens");
-    let limit = Some(Duration::from_secs(10));
-    stream.set_read_timeout(limit).expect("a time limit");
+    stream
+        .set_read_timeout(Some(PATIENCE))
+        .expect("a time limit");
     stream
 }
 
@@ -88,6 +197,17 @@ pub fn read_answer(stream: &mut TcpStream) -> Answer {
         status: status.parse().expect("a number"),
         head: head.to_owned(),
         body: body.to_owned(),
+    }
+}
+
+/// Reads only until `text` has come.
+pub fn read_until(stream: &mut TcpStream, text: &str) {
+    let mut read = Vec::new();
+    while !String::from_utf8_lossy(&read).contains(text) {
+        let mut some = [0; 1024];
+        let count = stream.read(&mut some).expect("more of the answer");
+        assert!(count > 0, "the answer ended without {text:?}");
+        read.extend_from_slice(&some[..count]);
     }
 }
 
@@ -106,11 +226,18 @@ pub fn get(address: SocketAddr, path: &str) -> Answer {
 }
 
 pub fn post(address: SocketAddr, path: &str, body: &Value) -> Answer {
+    read_answer(&mut begin(address, path, body))
+}
+
+/// Sends a request whose answer is still to be read.
+pub fn begin(address: SocketAddr, path: &str, body: &Value) -> TcpStream {
     let body = body.to_string();
     let request = format!(
         "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
          Content-Length: {}\r\n\r\n{body}",
         body.len()
     );
-    send(address, &request)
+    let mut stream = connect(address);
+    stream.write_all(request.as_bytes()).expect("sent");
+    stream
 }
