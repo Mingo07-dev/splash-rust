@@ -23,6 +23,8 @@ const COUNT: u32 = 257;
 /// Generations in the whole test: two texts, two of mingo's, two with the
 /// tool, one whose client leaves, one after it, one that SIGTERM ends.
 const REQUESTS: u32 = 9;
+/// The one that the model answers with a tool's call; its result comes next.
+const CALL: usize = 5;
 /// The one whose client leaves.
 const LEFT: u32 = 7;
 
@@ -238,6 +240,7 @@ fn llmbar_reads(lines: &[String]) {
     assert!(lines.iter().any(|line| line == stopping));
 
     let find = |start: String| lines.iter().find(|line| line.starts_with(&start));
+    let mut done = Vec::new();
     // The last was under way at the end of the process, which may be faster
     // than its last line.
     for request in 1..REQUESTS {
@@ -249,21 +252,25 @@ fn llmbar_reads(lines: &[String]) {
             assert!(cancelled.is_some(), "no end of request {request}");
             continue;
         }
-        let done = find(format!("Done · request {request} · "));
-        has_the_numbers(done.expect("its end"));
+        let end = find(format!("Done · request {request} · "));
+        done.push(numbers(end.expect("its end")));
     }
     assert!(find(format!("Started · request {REQUESTS} · ")).is_some());
+    let ([input, ..], [_, cached, _]) = (done[CALL - 1], done[CALL]);
+    assert_eq!(cached, input, "the call's prompt was read again");
 }
 
-fn has_the_numbers(done: &str) {
+/// The input, cached and output tokens of a request's last line.
+fn numbers(done: &str) -> [u32; 3] {
     let parts: Vec<&str> = done.split(" · ").collect();
-    for (at, name) in [(2, "input "), (3, "cached "), (4, "output ")] {
+    let tokens = [(2, "input "), (3, "cached "), (4, "output ")].map(|(at, name)| {
         let number = parts[at].strip_prefix(name).expect(name);
-        number.replace(',', "").parse::<u32>().expect(name);
-    }
+        number.replace(',', "").parse().expect(name)
+    });
     let time = parts[5].strip_prefix("TTFT ").expect("a time");
     let time = time.strip_suffix('s').expect("seconds");
     time.parse::<f64>().expect("a number");
     let speed = parts[6].strip_suffix(" tok/s").expect("a speed");
     speed.parse::<f64>().expect("a number");
+    tokens
 }

@@ -8,12 +8,12 @@ use splash_gguf::GgufFile;
 use splash_metal::{Buffer, CommandGraph, Device};
 
 use super::Dimensions;
-use super::kv::{KvStates, KvStep};
+use super::kv::{KvCheckpoint, KvStates, KvStep};
 use super::layers::{
     AttentionLayer, AttentionLayerScratch, GdnLayer, GdnScratch, MixLayer, MixScratch, MixerInput,
     MoeLayer, PleLayer, PleScratch, Residual, Rows, linear_scratch,
 };
-use super::ple::{PleStates, PleStep, PleTable};
+use super::ple::{PleCheckpoint, PleStates, PleStep, PleTable};
 use super::state::{GdnPrefill, GdnStates, GdnStep};
 use super::weights::{HeadWeights, HyperWeights, LayerWeights, MixerWeights, WeightLoader};
 use crate::ops::{
@@ -42,6 +42,15 @@ pub struct States {
     pub gdn: GdnStates,
     pub kv: KvStates,
     pub ple: PleStates,
+}
+
+/// What a lane carries on after some tokens, but for their KV rows, which stay
+/// where they are: about 61 MiB.
+#[derive(Clone, Debug)]
+pub struct Checkpoint {
+    gdn: Vec<u8>,
+    kv: KvCheckpoint,
+    ple: PleCheckpoint,
 }
 
 /// The GDN layers' part of a step.
@@ -111,6 +120,25 @@ impl States {
         self.gdn.reset()?;
         self.kv.reset();
         self.ple.reset()
+    }
+
+    /// What brings a lane back to the tokens it holds with [`Self::restore`]:
+    /// not after a decode step, nor while a step is running.
+    pub fn checkpoint(&self, lane: usize) -> Result<Checkpoint> {
+        Ok(Checkpoint {
+            gdn: self.gdn.checkpoint(lane)?,
+            kv: self.kv.checkpoint(lane)?,
+            ple: self.ple.checkpoint(lane)?,
+        })
+    }
+
+    /// Goes back to a [`Self::checkpoint`] of the lane, which since then has
+    /// taken only tokens after it: going back to one ends those after it. No
+    /// step may be running.
+    pub fn restore(&mut self, lane: usize, checkpoint: &Checkpoint) -> Result<()> {
+        self.gdn.restore(lane, &checkpoint.gdn)?;
+        self.kv.restore(lane, &checkpoint.kv)?;
+        self.ple.restore(lane, &checkpoint.ple)
     }
 
     /// Keeps rows of each lane of the last step, a bit each: a path from its

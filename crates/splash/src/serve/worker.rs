@@ -19,8 +19,10 @@ const MOST_WAITING: usize = 32;
 pub trait Decoder {
     type Error: fmt::Display;
 
-    /// Forgets the job before, whatever became of it.
-    fn restart(&mut self, sampling: Sampling) -> Result<(), Self::Error>;
+    /// Goes on from the job before, whatever became of it, as far as `prompt`
+    /// begins as that one did. Returns how many of its tokens that spares: the
+    /// rest, one at least, is fed next.
+    fn resume(&mut self, prompt: &[u32], sampling: Sampling) -> Result<usize, Self::Error>;
 
     /// Appends `tokens` and returns those chosen after them: none if it was
     /// `cancelled` before it had any.
@@ -137,7 +139,7 @@ impl Inbox {
 /// it.
 fn answer(decoder: &mut impl Decoder, job: &Job, events: &Sender<Event>, stopping: &AtomicBool) {
     let cancelled = || job.cancel.load(Ordering::Relaxed) || stopping.load(Ordering::Relaxed);
-    if cancelled() || events.send(Event::Started { cached_tokens: 0 }).is_err() {
+    if cancelled() {
         return;
     }
     let end = match decode(decoder, job, events, &cancelled) {
@@ -156,7 +158,13 @@ fn decode<D: Decoder>(
     events: &Sender<Event>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Finish, D::Error> {
-    decoder.restart(job.sampling)?;
+    let cached = decoder.resume(&job.prompt, job.sampling)?;
+    let started = Event::Started {
+        cached_tokens: cached as u32,
+    };
+    if events.send(started).is_err() {
+        return Ok(Finish::Cancelled);
+    }
     let feed = |tokens: &[u32]| decoder.feed(tokens, cancelled);
     let emit = |token| {
         if cancelled() || events.send(Event::Tokens(vec![token])).is_err() {
@@ -165,7 +173,7 @@ fn decode<D: Decoder>(
         ControlFlow::Continue(())
     };
     generate(
-        &job.prompt,
+        &job.prompt[cached..],
         job.max_tokens as usize,
         &STOP_TOKENS,
         feed,
@@ -188,7 +196,7 @@ mod tests {
 
     #[derive(Debug, PartialEq)]
     enum Call {
-        Restart(Sampling),
+        Resume(Vec<u32>, Sampling),
         Feed(Vec<u32>),
     }
 
@@ -198,14 +206,16 @@ mod tests {
         steps: Receiver<Step>,
         /// Whether it looks at `cancelled`, as only a prompt does.
         heeds: bool,
+        /// Tokens it has of every prompt.
+        cached: usize,
     }
 
     impl Decoder for Scripted {
         type Error = &'static str;
 
-        fn restart(&mut self, sampling: Sampling) -> Result<(), Self::Error> {
-            let _ = self.calls.send(Call::Restart(sampling));
-            Ok(())
+        fn resume(&mut self, prompt: &[u32], sampling: Sampling) -> Result<usize, Self::Error> {
+            let _ = self.calls.send(Call::Resume(prompt.to_vec(), sampling));
+            Ok(self.cached)
         }
 
         fn feed(&mut self, tokens: &[u32], cancelled: &dyn Fn() -> bool) -> Step {
@@ -230,6 +240,10 @@ mod tests {
 
     impl Bench {
         fn new(heeds: bool) -> Self {
+            Self::with_cached(heeds, 0)
+        }
+
+        fn with_cached(heeds: bool, cached: usize) -> Self {
             let (worker, inbox) = channel(100);
             let (calls, called) = mpsc::channel();
             let (steps, given) = mpsc::channel();
@@ -237,6 +251,7 @@ mod tests {
                 calls,
                 steps: given,
                 heeds,
+                cached,
             };
             thread::spawn(move || inbox.work(&mut decoder));
             let start = Instant::now();
@@ -265,7 +280,8 @@ mod tests {
 
         /// Checks that `job` is what the decoder begins next.
         fn begins(&self, job: &Job) {
-            assert_eq!(self.call(), Call::Restart(job.sampling));
+            let resumed = Call::Resume(job.prompt.clone(), job.sampling);
+            assert_eq!(self.call(), resumed);
             assert_eq!(self.call(), Call::Feed(job.prompt.clone()));
         }
     }
@@ -327,6 +343,17 @@ mod tests {
         );
         bench.begins(&job(1));
         assert_eq!(bench.call(), Call::Feed(vec![5]));
+    }
+
+    #[test]
+    fn only_what_the_decoder_lacks_is_fed() {
+        let bench = Bench::with_cached(true, 1);
+        let job = job(1);
+        let events = bench.submit(&job);
+        bench.choose(Ok(vec![STOP_TOKENS[0]]));
+        assert_eq!(event(&events), Some(Event::Started { cached_tokens: 1 }));
+        assert_eq!(bench.call(), Call::Resume(job.prompt.clone(), job.sampling));
+        assert_eq!(bench.call(), Call::Feed(job.prompt[1..].to_vec()));
     }
 
     #[test]

@@ -2,5 +2,6 @@
 //! a draft several tokens a step. Future role: scheduler.
 
 pub mod decode;
+mod prefix;
 mod sampler;
 mod speculation;

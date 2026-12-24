@@ -80,9 +80,36 @@ impl Tables {
     }
 }
 
+/// A copy of a [`DraftContext`], 10 MiB.
+#[derive(Clone, Debug)]
+pub struct DraftCheckpoint {
+    /// Keys and values by layer.
+    rings: Vec<[Vec<u8>; 2]>,
+    length: u32,
+}
+
 impl DraftContext {
     pub fn length(&self) -> u32 {
         self.length
+    }
+
+    /// No pass that reads or writes the context may be running, here and in
+    /// [`Self::restore`].
+    pub fn checkpoint(&self) -> Result<DraftCheckpoint> {
+        let copy = |ring: &DraftRing| Ok([ring.keys.read()?, ring.values.read()?]);
+        Ok(DraftCheckpoint {
+            rings: self.rings.iter().map(copy).collect::<Result<_>>()?,
+            length: self.length,
+        })
+    }
+
+    pub fn restore(&mut self, checkpoint: &DraftCheckpoint) -> Result<()> {
+        for (ring, [keys, values]) in self.rings.iter().zip(&checkpoint.rings) {
+            ring.keys.write(keys)?;
+            ring.values.write(values)?;
+        }
+        self.length = checkpoint.length;
+        Ok(())
     }
 }
 

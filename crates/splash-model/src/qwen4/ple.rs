@@ -186,6 +186,23 @@ struct Lane {
     stepped: usize,
 }
 
+impl Lane {
+    /// Goes on after the tokens `before`, with the first history. The other
+    /// one is written before it is read.
+    fn begin(&mut self, before: Vec<u32>) {
+        self.turn = 0;
+        self.before = before;
+        self.stepped = 0;
+    }
+}
+
+/// What a lane carries on after its tokens.
+#[derive(Clone, Debug)]
+pub struct PleCheckpoint {
+    before: Vec<u32>,
+    history: Vec<u8>,
+}
+
 /// The n-gram embedding's states of a number of lanes, empty at first.
 #[derive(Debug)]
 pub struct PleStates {
@@ -223,12 +240,27 @@ impl PleStates {
     /// Empties the lanes. No step may be running.
     pub fn reset(&mut self) -> Result<()> {
         for lane in &mut self.lanes {
-            // The other history is written before it is read.
             lane.history[0].clear()?;
-            lane.turn = 0;
-            lane.before.clear();
-            lane.stepped = 0;
+            lane.begin(Vec::new());
         }
+        Ok(())
+    }
+
+    /// A copy of what the lane carries on, for [`Self::restore`]. No step may
+    /// be running.
+    pub fn checkpoint(&self, lane: usize) -> Result<PleCheckpoint> {
+        let lane = &self.lanes[lane];
+        Ok(PleCheckpoint {
+            before: lane.before.clone(),
+            history: lane.history[lane.turn].read()?,
+        })
+    }
+
+    /// Goes back to a [`Self::checkpoint`]. No step may be running.
+    pub fn restore(&mut self, lane: usize, checkpoint: &PleCheckpoint) -> Result<()> {
+        let lane = &mut self.lanes[lane];
+        lane.history[0].write(&checkpoint.history)?;
+        lane.begin(checkpoint.before.clone());
         Ok(())
     }
 

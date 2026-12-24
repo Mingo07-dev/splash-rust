@@ -10,9 +10,9 @@ use crate::load::random_seed;
 impl Decoder for Sequence<'_> {
     type Error = ModelError;
 
-    fn restart(&mut self, sampling: Sampling) -> Result<(), ModelError> {
+    fn resume(&mut self, prompt: &[u32], sampling: Sampling) -> Result<usize, ModelError> {
         let seed = sampling.seed.unwrap_or_else(random_seed);
-        Sequence::restart(self, of_the_model(sampling), seed)
+        Sequence::resume(self, prompt, of_the_model(sampling), seed)
     }
 
     fn feed(

@@ -1,5 +1,6 @@
 //! Compares `/tokenize` and `/apply-template` with splash-m1's answers to the
-//! same requests (`scripts/oracle/dump_tokens.py`).
+//! same requests (`scripts/oracle/dump_tokens.py`), and checks what the model's
+//! template lets the engine use again.
 //!
 //! Run with:
 //! SPLASH_RUST_M6_GGUF=<path> cargo test -p splash-server --test m6_oracle -- --ignored
@@ -85,4 +86,49 @@ fn the_routes_answer_as_splash_m1() {
         );
     }
     println!("{} texts, {} chats", texts.len(), chats.len());
+}
+
+/// The engine reads only what is new after the prompt before: this holds if a
+/// chat's next prompt begins with it, token by token.
+#[test]
+#[ignore = "needs a Qwen4 GGUF file"]
+fn a_chats_next_prompt_begins_with_the_one_before() {
+    let engine = Arc::new(FakeEngine::default());
+    let address = start(config(), model(), engine, Log::new(std::io::sink()));
+    let tokens = |messages: &[Value], thinking: bool| -> Vec<Value> {
+        let body = json!({
+            "messages": messages,
+            "tools": [{"type": "function", "function": {"name": "time", "parameters": {
+                "type": "object", "properties": {"city": {"type": "string"}}}}}],
+            "chat_template_kwargs": {"enable_thinking": thinking},
+        });
+        let prompt = answer(address, "/apply-template", &body)["prompt"].clone();
+        let tokens = answer(address, "/tokenize", &json!({"content": prompt}))["tokens"].clone();
+        tokens.as_array().expect("tokens").clone()
+    };
+    let call = json!([{"id": "1", "type": "function",
+        "function": {"name": "time", "arguments": "{\"city\": \"Rome\"}"}}]);
+    let calls = json!({"role": "assistant", "content": "", "tool_calls": call});
+    let mut thought = calls.clone();
+    thought["reasoning_content"] = json!("Look it up.");
+    // A client may leave out what the model thought.
+    for (thinking, calls) in [(false, &calls), (true, &calls), (true, &thought)] {
+        let chat = [
+            json!({"role": "system", "content": "Be brief."}),
+            json!({"role": "user", "content": "What time is it in Rome?"}),
+            calls.clone(),
+            json!({"role": "tool", "tool_call_id": "1", "content": "12:30"}),
+            json!({"role": "assistant", "content": "Half past twelve."}),
+            json!({"role": "user", "content": "And in Paris?"}),
+        ];
+        // What each answer was asked with: all that is said before it.
+        let prompts = [2, 4, 6].map(|said| tokens(&chat[..said], thinking));
+        for pair in prompts.windows(2) {
+            let (before, next) = (&pair[0], &pair[1]);
+            let same = before.iter().zip(next).take_while(|(b, n)| b == n);
+            let (same, all) = (same.count(), before.len());
+            println!("thinking {thinking}: {same} of {all}");
+            assert_eq!(same, all, "thinking {thinking}, {}", chat[2]);
+        }
+    }
 }

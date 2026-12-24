@@ -231,6 +231,23 @@ pub struct KvStates {
     rows: RowBuffers,
 }
 
+impl Lane {
+    /// Goes on after `tokens` tokens, with the first pending keys.
+    fn begin(&mut self, tokens: u32) {
+        self.turn = 0;
+        self.committed = tokens;
+        self.stepped = 0;
+    }
+}
+
+/// What a lane carries on after its tokens, but for their rows.
+#[derive(Clone, Debug)]
+pub struct KvCheckpoint {
+    tokens: u32,
+    /// The keys of its unfinished block.
+    pending: Vec<u8>,
+}
+
 /// What the layers compute for a step's rows.
 #[derive(Clone, Debug)]
 struct RowBuffers {
@@ -318,10 +335,27 @@ impl KvStates {
     /// unread: rows read only the tokens before them and their own.
     pub fn reset(&mut self) {
         for lane in &mut self.lanes {
-            lane.turn = 0;
-            lane.committed = 0;
-            lane.stepped = 0;
+            lane.begin(0);
         }
+    }
+
+    /// What brings the lane back to its tokens with [`Self::restore`], as long
+    /// as their rows are not written over. No step may be running.
+    pub fn checkpoint(&self, lane: usize) -> Result<KvCheckpoint> {
+        let lane = &self.lanes[lane];
+        Ok(KvCheckpoint {
+            tokens: lane.committed,
+            pending: lane.pending[lane.turn].read()?,
+        })
+    }
+
+    /// Goes back to a [`Self::checkpoint`] of the lane, which since then has
+    /// written only rows after it. No step may be running.
+    pub fn restore(&mut self, lane: usize, checkpoint: &KvCheckpoint) -> Result<()> {
+        let lane = &mut self.lanes[lane];
+        lane.pending[0].write(&checkpoint.pending)?;
+        lane.begin(checkpoint.tokens);
+        Ok(())
     }
 
     /// Tokens the lane has accepted.

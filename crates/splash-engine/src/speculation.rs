@@ -1,8 +1,10 @@
 //! Guessing the next tokens of one sequence with a draft.
 
 use splash_metal::{CommandGraph, Device};
-use splash_model::draft::{Draft, DraftContext, DraftScratch, Guess, drawn_chain, greedy_chain};
-use splash_model::ops::{DRAFT_ROWS, DRAFT_WINDOW, Drawn, Lattice};
+use splash_model::draft::{
+    Draft, DraftCheckpoint, DraftContext, DraftScratch, Guess, drawn_chain, greedy_chain,
+};
+use splash_model::ops::{DRAFT_ROWS, Drawn, Lattice};
 use splash_model::qwen4::dimensions::STOP_TOKENS;
 use splash_model::qwen4::graph::{Model, Scratch, Step};
 use splash_model::{ModelError, Result};
@@ -39,9 +41,14 @@ impl<'a> Speculation<'a> {
         })
     }
 
-    /// Whether the guesses after a prompt read its rows before the last `left`.
-    pub(crate) fn reads_back(left: usize) -> bool {
-        left < DRAFT_WINDOW as usize
+    /// What brings back all it has read so far with [`Self::restore`]. No pass
+    /// of the draft may be running, here and there.
+    pub(crate) fn checkpoint(&self) -> Result<DraftCheckpoint> {
+        self.context.checkpoint()
+    }
+
+    pub(crate) fn restore(&mut self, checkpoint: &DraftCheckpoint) -> Result<()> {
+        self.context.restore(checkpoint)
     }
 
     /// Reads the first `rows` rows of `step`, which `scratch` captured.

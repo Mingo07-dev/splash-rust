@@ -107,6 +107,14 @@ impl Lane {
     fn takes_prompt(&self) -> bool {
         self.pending_path == 0
     }
+
+    /// Goes on from the first cell. The other one and the tape are written
+    /// before they are read.
+    fn begin(&mut self) {
+        self.turn = 0;
+        self.pending_path = 0;
+        self.stepped = 0;
+    }
 }
 
 /// The states of a number of lanes, all zero at first.
@@ -141,12 +149,28 @@ impl GdnStates {
     /// Empties the lanes. No step may be running.
     pub fn reset(&mut self) -> Result<()> {
         for lane in &mut self.lanes {
-            // The other cell and the tape are written before they are read.
             lane.cells[0].clear()?;
-            lane.turn = 0;
-            lane.pending_path = 0;
-            lane.stepped = 0;
+            lane.begin();
         }
+        Ok(())
+    }
+
+    /// A copy of the lane's state, for [`Self::restore`]: not after a decode
+    /// step, nor while a step is running.
+    pub fn checkpoint(&self, lane: usize) -> Result<Vec<u8>> {
+        let lane = &self.lanes[lane];
+        if !lane.takes_prompt() {
+            let after = "a checkpoint after a decode step";
+            return Err(ModelError::Unsupported(after.into()));
+        }
+        Ok(lane.cells[lane.turn].read()?)
+    }
+
+    /// Goes back to a [`Self::checkpoint`]. No step may be running.
+    pub fn restore(&mut self, lane: usize, cell: &[u8]) -> Result<()> {
+        let lane = &mut self.lanes[lane];
+        lane.cells[0].write(cell)?;
+        lane.begin();
         Ok(())
     }
 

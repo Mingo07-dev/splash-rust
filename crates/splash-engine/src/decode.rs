@@ -4,13 +4,14 @@
 use std::ops::ControlFlow;
 
 use splash_metal::{CommandGraph, Device, Running, SubmitOptions};
-use splash_model::draft::Draft;
+use splash_model::draft::{Draft, DraftCheckpoint};
 use splash_model::ops::{Guesses, LaneRows, MAX_BLOCK_ROWS, MAX_LANES, MAX_PROMPT_ROWS};
-use splash_model::qwen4::graph::{Model, Scratch, States, Step};
+use splash_model::qwen4::graph::{Checkpoint, Model, Scratch, States, Step};
 use splash_model::sampling::Sampling;
 use splash_model::selection::RowMode;
 use splash_model::{ModelError, Result};
 
+use crate::prefix::Prefix;
 use crate::sampler::Sampler;
 use crate::speculation::{Chain, Speculation};
 
@@ -41,9 +42,18 @@ pub struct Sequence<'a> {
     /// The last decode step and how many of its rows count: the next graph
     /// puts them in the states.
     stepped: Option<(Step, u32)>,
-    /// The draft a restart takes up again.
+    /// The draft of every prompt's speculation.
     draft: Option<&'a Draft>,
     speculation: Option<Speculation<'a>>,
+    /// The prompt, for the next one to go on from.
+    prefix: Prefix<Copy>,
+}
+
+/// The states after some of a prompt.
+struct Copy {
+    states: Checkpoint,
+    /// What the draft had read, if there is one.
+    draft: Option<DraftCheckpoint>,
 }
 
 impl<'a> Sequence<'a> {
@@ -59,6 +69,7 @@ impl<'a> Sequence<'a> {
             stepped: None,
             draft: None,
             speculation: None,
+            prefix: Prefix::new(),
         })
     }
 
@@ -83,24 +94,36 @@ impl<'a> Sequence<'a> {
         Ok(self)
     }
 
-    /// Empties the sequence, whatever became of it, to choose the next tokens
-    /// as a new one with this `sampling` and `seed` would. It keeps its room
-    /// and its draft.
-    pub fn restart(&mut self, sampling: Sampling, seed: u64) -> Result<()> {
-        let (device, model, rows) = (self.device, self.model, step_rows(self.room));
+    /// Makes the sequence ready for another `prompt`, whatever became of the
+    /// one before: it goes back to the last copy of its states that the new one
+    /// begins with, or to nothing. Returns how many tokens it holds; the rest
+    /// of `prompt`, one at least, is what to feed next. It then chooses as a
+    /// new one with this `sampling` and `seed` would, but for the rounding of a
+    /// prompt read in other steps.
+    pub fn resume(&mut self, prompt: &[u32], sampling: Sampling, seed: u64) -> Result<usize> {
+        let (device, model) = (self.device, self.model);
         self.stepped = None;
-        self.states.reset()?;
         self.sampler = Sampler::new(device, model.dims.vocabulary, sampling, seed)?;
-        let speculation = |draft| Speculation::new(device, model, draft, rows);
-        self.speculation = self.draft.map(speculation).transpose()?;
-        Ok(())
+        let Some((tokens, copy)) = self.prefix.resume(prompt) else {
+            self.states.reset()?;
+            let rows = step_rows(self.room);
+            let speculation = |draft| Speculation::new(device, model, draft, rows);
+            self.speculation = self.draft.map(speculation).transpose()?;
+            return Ok(0);
+        };
+        self.states.restore(0, &copy.states)?;
+        if let (Some(speculation), Some(draft)) = (&mut self.speculation, &copy.draft) {
+            speculation.restore(draft)?;
+        }
+        self.sampler.recall(&prompt[..tokens])?;
+        Ok(tokens)
     }
 
     /// Appends `tokens`, the first time the prompt and then output, and returns
     /// the tokens chosen after them, one or with a draft a few: all but the
     /// last are appended already, and that one goes in the next call. Many take
     /// a prompt's steps, but only before the first decode step. After an error
-    /// the sequence is of no use until a [`Self::restart`].
+    /// the sequence is of no use until a [`Self::resume`].
     ///
     /// # Panics
     ///
@@ -111,7 +134,7 @@ impl<'a> Sequence<'a> {
 
     /// As [`Self::feed`], but a prompt, whose steps may take minutes, is given
     /// up before the first step that finds it `cancelled`. It then returns no
-    /// tokens, and the sequence is of no use until a [`Self::restart`].
+    /// tokens, and the sequence is of no use until a [`Self::resume`].
     ///
     /// # Panics
     ///
@@ -124,7 +147,11 @@ impl<'a> Sequence<'a> {
         assert!(!tokens.is_empty(), "no tokens to feed");
         self.sampler.follow(tokens)?;
         if tokens.len() > 1 && self.states.takes_prompt(0) {
-            return self.prompt(tokens, cancelled);
+            let chosen = self.prompt(tokens, cancelled);
+            if chosen.is_err() {
+                self.prefix.forget();
+            }
+            return chosen;
         }
         if let ([anchor], Some(_)) = (tokens, &self.speculation) {
             return self.speculate(*anchor);
@@ -158,6 +185,12 @@ impl<'a> Sequence<'a> {
                 // The step still running is waited for as it is dropped.
                 return Ok(Vec::new());
             }
+            if self.prefix.is_copy_due() {
+                if let Some(before) = running.take() {
+                    before.wait()?;
+                }
+                self.keep_copy()?;
+            }
             left -= tokens.len();
             let next = self.start_prompt(tokens, left)?;
             if let Some(before) = running.replace(next) {
@@ -167,8 +200,20 @@ impl<'a> Sequence<'a> {
         if let Some(step) = running {
             step.wait()?;
         }
+        self.keep_copy()?;
         // A prompt's step leaves the logits of its last row alone.
         Ok(vec![self.sampler.token(0)?])
+    }
+
+    /// Keeps the states for a prompt that begins as this one so far. No step
+    /// may be running.
+    fn keep_copy(&mut self) -> Result<()> {
+        let speculation = self.speculation.as_ref();
+        self.prefix.keep(Copy {
+            states: self.states.checkpoint(0)?,
+            draft: speculation.map(Speculation::checkpoint).transpose()?,
+        });
+        Ok(())
     }
 
     /// Starts a step of a prompt with `left` tokens after its own; the last one
@@ -176,12 +221,11 @@ impl<'a> Sequence<'a> {
     fn start_prompt(&mut self, tokens: &[u32], left: usize) -> Result<Running> {
         let (device, states) = (self.device, &mut self.states);
         let mut step = self.model.prompt(device, states, 0, tokens)?;
-        let mut speculation = self.speculation.as_mut();
-        speculation = speculation.filter(|_| Speculation::reads_back(left));
-        step.captured = speculation.is_some();
+        step.captured = self.speculation.is_some();
         let mut graph = CommandGraph::new();
         self.model.decode(&mut graph, &step, &self.scratch)?;
-        if let Some(speculation) = speculation {
+        // The draft reads every row: any of them may be in a copy's window.
+        if let Some(speculation) = &mut self.speculation {
             let rows = tokens.len() as u32;
             speculation.follow(&mut graph, device, &self.scratch, &step, rows)?;
         }
@@ -192,6 +236,7 @@ impl<'a> Sequence<'a> {
         }
         let running = device.start(graph, SubmitOptions::default())?;
         states.keep_prompt(&step);
+        self.prefix.read(tokens);
         Ok(running)
     }
 

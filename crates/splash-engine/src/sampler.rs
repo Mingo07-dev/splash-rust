@@ -57,6 +57,12 @@ impl Sampler {
         Ok(())
     }
 
+    /// Takes in the start of a prompt that [`Self::follow`] gets the rest of.
+    /// No selection may be running.
+    pub(crate) fn recall(&mut self, tokens: &[u32]) -> Result<()> {
+        self.count(tokens)
+    }
+
     /// Counts `tokens` for the penalties of what comes after them.
     fn count(&self, tokens: &[u32]) -> Result<()> {
         if !self.sampling.penalizes() {
