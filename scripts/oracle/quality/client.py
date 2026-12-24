@@ -8,12 +8,16 @@ import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass
+from http import HTTPStatus
 from pathlib import Path
+
+from items import asked
 
 SETTINGS = Path.home() / "Library" / "Application Support" / "LLMBar" / "settings.json"
 LLMBAR_PORT = 8080
 LLMBAR_MODEL = "local/qwen4-m6"
 TIMEOUT_S = 1800
+LOADING_S = 300
 MAX_TOKENS = 8192
 SAMPLING = {"temperature": 1.0, "top_p": 0.95, "top_k": 20}
 MODES = {"think": True, "plain": False}
@@ -41,7 +45,17 @@ class Server:
 
     def ready(self) -> None:
         """Waits for a real answer: LLMBar starts its model on it, and models list before they load."""
-        self.post({**body(self.model, [{"role": "user", "content": "Say hi."}], [], "plain", 1), "max_tokens": 8})
+        request = {**body(self.model, asked("Say hi."), [], "plain", 1), "max_tokens": 8}
+        deadline = time.monotonic() + LOADING_S
+        while True:
+            try:
+                self.post(request)
+                return
+            except urllib.error.HTTPError as error:
+                error.close()
+                if error.code != HTTPStatus.SERVICE_UNAVAILABLE or time.monotonic() > deadline:
+                    raise
+            time.sleep(2)
 
     def ask(self, messages: list[dict], tools: list[dict], mode: str, seed: int) -> dict:
         """The answer's record; a refused request is one too, a server that is gone ends the run."""

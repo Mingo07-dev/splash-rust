@@ -200,9 +200,10 @@ class Briefs(unittest.TestCase):
 
 
 class FakeServer(BaseHTTPRequestHandler):
-    """Answers with a call when it is offered tools, and refuses seed 9."""
+    """Answers with a call when it is offered tools, refuses seed 9 and the first ``loading`` requests."""
 
     asked: list[dict] = []
+    loading = 0
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
@@ -212,7 +213,8 @@ class FakeServer(BaseHTTPRequestHandler):
             call = {"id": "1", "type": "function", "function": {"name": "f", "arguments": "{}"}}
             message = {"role": "assistant", "content": None, "tool_calls": [call]}
         reply = {"choices": [{"message": message, "finish_reason": "stop"}], "usage": {"completion_tokens": 2}}
-        self.send_response(400 if body["seed"] == 9 else 200)
+        loading = len(self.asked) <= self.loading
+        self.send_response(503 if loading else 400 if body["seed"] == 9 else 200)
         self.end_headers()
         self.wfile.write(json.dumps(reply).encode())
 
@@ -256,6 +258,11 @@ class Asking(unittest.TestCase):
         self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": False})
         self.server.ask(items.asked("a"), [], "plain", 3)
         self.assertNotEqual(body["cache_salt"], FakeServer.asked[1]["cache_salt"])
+
+    def test_a_server_that_still_loads_is_waited_for(self):
+        with mock.patch.object(FakeServer, "loading", 2), mock.patch("time.sleep"):
+            self.server.ready()
+        self.assertEqual(len(FakeServer.asked), 3)
 
     def test_a_refused_request_is_kept_and_a_missing_server_ends_the_run(self):
         self.assertIn("HTTP 400", self.server.ask([], [], "think", 9)["error"])
