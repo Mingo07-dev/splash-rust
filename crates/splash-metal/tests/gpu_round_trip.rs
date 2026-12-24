@@ -145,6 +145,33 @@ fn chained_dispatches_split_over_command_buffers_keep_order() {
 }
 
 #[test]
+fn started_commands_run_in_order() {
+    let device = Device::new().unwrap();
+    let values = pattern(256);
+    let a = device.buffer_with(&values).unwrap();
+    let b = device.buffer(512, Storage::Private).unwrap();
+    let c = device.buffer_with(&[0u16; 256]).unwrap();
+    let start = |source: &Buffer, destination: &Buffer| {
+        let mut graph = CommandGraph::new();
+        graph.push(copy_rows(source, destination, whole_rows(4, 64)));
+        device.start(graph, SubmitOptions::default()).unwrap()
+    };
+    let first = start(&a, &b);
+    let second = start(&b, &c);
+    assert_eq!(first.wait().unwrap().command_buffers, 1);
+    assert_eq!(second.wait().unwrap().command_buffers, 1);
+    assert_eq!(c.read::<u16>().unwrap(), values);
+
+    // One that is dropped has run too.
+    c.write(&[0u16; 256]).unwrap();
+    drop(start(&a, &c));
+    assert_eq!(c.read::<u16>().unwrap(), values);
+
+    let empty = device.start(CommandGraph::new(), SubmitOptions::default());
+    assert_eq!(empty.unwrap().wait().unwrap().command_buffers, 0);
+}
+
+#[test]
 fn indirect_grid_runs_the_counts_in_the_buffer() {
     let device = Device::new().unwrap();
     let source = device.buffer_with(&pattern(256)).unwrap();

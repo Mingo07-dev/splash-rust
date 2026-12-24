@@ -109,7 +109,7 @@ impl States {
     }
 
     /// Goes on from the rows of the last [`Model::prompt`], whose graph writes
-    /// all they leave.
+    /// all they leave: it must have been started, and may still run.
     pub fn keep_prompt(&mut self, step: &Step) {
         self.kv.keep_prefill(&step.kv);
         self.ple.keep_prefill(&step.ple);

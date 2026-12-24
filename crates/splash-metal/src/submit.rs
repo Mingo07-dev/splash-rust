@@ -32,7 +32,7 @@ pub struct SubmitOptions {
     /// encoded, so the GPU starts while the rest is encoded, and no single command
     /// buffer outgrows what a bounded part of the model's work needs.
     pub dispatches_per_buffer: usize,
-    /// A command that has not completed this long after its last commit fails
+    /// A command that has not completed after being waited for this long fails
     /// (splash-m1's `supervision::kCommandTimeout`).
     pub timeout: Duration,
 }
@@ -54,7 +54,7 @@ pub struct CommandReport {
     pub gpu_time: Duration,
     /// The longest single command buffer on the GPU.
     pub longest_buffer: Duration,
-    /// From the first commit to completion, on the host clock.
+    /// From before the first commit until it was waited for, on the host clock.
     pub wall_time: Duration,
 }
 
@@ -71,10 +71,21 @@ impl Device {
     /// waits for the last part; fails if any part failed or the command timed
     /// out. Buffers stay alive until the GPU is done with them.
     pub fn submit(&self, graph: &CommandGraph, options: SubmitOptions) -> Result<CommandReport> {
+        self.commit(graph, options)?.wait()
+    }
+
+    /// Like [`Self::submit`], without waiting: a command started while another
+    /// runs is ready when that one ends. They run in the order of their starts.
+    pub fn start(&self, graph: CommandGraph, options: SubmitOptions) -> Result<Running> {
+        let command = Some(self.commit(&graph, options)?);
+        Ok(Running {
+            command,
+            _graph: graph,
+        })
+    }
+
+    fn commit(&self, graph: &CommandGraph, options: SubmitOptions) -> Result<Committed> {
         let pipelines = self.prepare(graph)?;
-        if graph.is_empty() {
-            return Ok(CommandReport::default());
-        }
         let parts = graph.parts(options.dispatches_per_buffer.max(1));
         let started = Instant::now();
         let completion = Completion::new();
@@ -88,8 +99,12 @@ impl Device {
             }
             Ok(committed)
         })?;
-        completion.wait(options.timeout)?;
-        report(&buffers, started.elapsed())
+        Ok(Committed {
+            buffers,
+            completion,
+            started,
+            timeout: options.timeout,
+        })
     }
 
     /// Checks every dispatch and resolves its pipeline before anything is encoded.
@@ -139,6 +154,51 @@ impl Device {
         }
         command.commit();
         Ok(command)
+    }
+}
+
+/// The command buffers of a graph, all committed.
+struct Committed {
+    buffers: Vec<CommandBuffer>,
+    completion: Completion,
+    started: Instant,
+    timeout: Duration,
+}
+
+impl Committed {
+    fn wait(self) -> Result<CommandReport> {
+        if self.buffers.is_empty() {
+            return Ok(CommandReport::default());
+        }
+        self.completion.wait(self.timeout)?;
+        report(&self.buffers, self.started.elapsed())
+    }
+}
+
+/// A command the GPU has been given by [`Device::start`]. Dropping it waits for
+/// it too, but leaves out whether it failed.
+#[must_use = "only waiting tells whether the command failed"]
+pub struct Running {
+    /// Until it is waited for.
+    command: Option<Committed>,
+    /// Keeps the buffers alive while the command runs.
+    _graph: CommandGraph,
+}
+
+impl Running {
+    /// Waits for the command; fails if it did, or if it takes longer than its
+    /// options allow.
+    pub fn wait(mut self) -> Result<CommandReport> {
+        let command = self.command.take();
+        command.map_or_else(|| Ok(CommandReport::default()), Committed::wait)
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if let Some(command) = self.command.take() {
+            let _ = command.wait();
+        }
     }
 }
 

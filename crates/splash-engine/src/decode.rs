@@ -1,6 +1,6 @@
 //! Greedy decoding of one sequence: its prompt, then a token a step.
 
-use splash_metal::{CommandGraph, Device};
+use splash_metal::{CommandGraph, Device, Running, SubmitOptions};
 use splash_model::Result;
 use splash_model::ops::{MAX_BLOCK_ROWS, MAX_PROMPT_ROWS};
 use splash_model::qwen4::graph::{Model, Scratch, States};
@@ -39,7 +39,8 @@ impl<'a> Sequence<'a> {
     }
 
     /// Appends `tokens` and returns the likeliest token after them. Many take
-    /// a prompt's steps, but only before the first decode step.
+    /// a prompt's steps, but only before the first decode step. After an error
+    /// the sequence is of no more use.
     ///
     /// # Panics
     ///
@@ -48,8 +49,17 @@ impl<'a> Sequence<'a> {
         assert!(!tokens.is_empty(), "no tokens to feed");
         let mut last = 0;
         if tokens.len() > 1 && self.states.takes_prompt(0) {
+            // Each step is started while the one before it runs, so the GPU
+            // does not wait for the host in between.
+            let mut running: Option<Running> = None;
             for tokens in tokens.chunks(PROMPT_ROWS as usize) {
-                self.prompt(tokens)?;
+                let next = self.start_prompt(tokens)?;
+                if let Some(before) = running.replace(next) {
+                    before.wait()?;
+                }
+            }
+            if let Some(step) = running {
+                step.wait()?;
             }
         } else {
             for tokens in tokens.chunks(MAX_BLOCK_ROWS as usize) {
@@ -62,14 +72,14 @@ impl<'a> Sequence<'a> {
         Ok(argmax(&logits.read::<f32>()?))
     }
 
-    fn prompt(&mut self, tokens: &[u32]) -> Result<()> {
+    fn start_prompt(&mut self, tokens: &[u32]) -> Result<Running> {
         let (device, states) = (self.device, &mut self.states);
         let step = self.model.prompt(device, states, 0, tokens)?;
         let mut graph = CommandGraph::new();
         self.model.decode(&mut graph, &step, &self.scratch)?;
-        device.run(&graph)?;
+        let running = device.start(graph, SubmitOptions::default())?;
         states.keep_prompt(&step);
-        Ok(())
+        Ok(running)
     }
 
     fn step(&mut self, tokens: &[u32]) -> Result<()> {
