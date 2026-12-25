@@ -274,12 +274,16 @@ impl<'a> Sequence<'a> {
         let step = self
             .model
             .step_trees(device, states, &[0], &[tokens], trees)?;
-        self.model.decode(&mut graph, &step, &self.scratch)?;
+        self.model.decode_first(&mut graph, &step, &self.scratch)?;
+        let first = device.start(graph, SubmitOptions::default())?;
+        let mut graph = CommandGraph::new();
+        self.model.decode_rest(&mut graph, &step, &self.scratch)?;
         if let Some(rows) = choice {
             self.sampler
                 .select(&mut graph, device, &self.scratch.logits, rows, guesses)?;
         }
         device.run(&graph)?;
+        first.wait()?;
         self.stepped = Some(Stepped {
             step,
             tokens: tokens.to_vec(),

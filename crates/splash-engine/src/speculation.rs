@@ -11,7 +11,7 @@ use splash_model::{ModelError, Result};
 
 /// Milliseconds of a cycle that tries 0, 1, ... guesses, on an M1 Max after a
 /// few hundred tokens.
-const CYCLE_COSTS: [f32; DRAFT_ROWS as usize] = [27.4, 29.7, 32.1, 34.3, 36.3, 38.1, 39.7, 41.2];
+const CYCLE_COSTS: [f32; DRAFT_ROWS as usize] = [27.4, 30.7, 33.3, 35.0, 36.6, 38.1, 39.6, 41.3];
 
 /// The logistic fit of how often a drawn token is kept by the logit of its
 /// share: 9948 tokens after the oracle's 20 prompts, by the model's default

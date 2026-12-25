@@ -23,6 +23,10 @@ use crate::ops::{
 use crate::selection::RowMode;
 use crate::{ModelError, Result};
 
+/// Layers of a step the GPU starts on while the others are put together, about
+/// 3 ms of its time: with 1 or 4 as many tokens a second within noise.
+const FIRST_LAYERS: usize = 2;
+
 /// A model's weights, but for the n-gram table: that stays in the GGUF.
 #[derive(Debug)]
 pub struct Model<'a> {
@@ -362,8 +366,33 @@ impl<'a> Model<'a> {
 
     /// The logits of every row of a decode step, or of a prompt's last.
     pub fn decode(&self, graph: &mut CommandGraph, step: &Step, scratch: &Scratch) -> Result<()> {
+        self.decode_first(graph, step, scratch)?;
+        self.decode_rest(graph, step, scratch)
+    }
+
+    /// What of [`Self::decode`] the GPU can run while [`Self::decode_rest`] is
+    /// put together: the embedding and [`FIRST_LAYERS`].
+    pub fn decode_first(
+        &self,
+        graph: &mut CommandGraph,
+        step: &Step,
+        scratch: &Scratch,
+    ) -> Result<()> {
         self.embed(graph, step, scratch);
-        for index in 0..self.layers.len() {
+        for index in 0..FIRST_LAYERS {
+            self.decode_layer(graph, index, step, scratch)?;
+        }
+        Ok(())
+    }
+
+    /// The layers after those of [`Self::decode_first`], and the logits.
+    pub fn decode_rest(
+        &self,
+        graph: &mut CommandGraph,
+        step: &Step,
+        scratch: &Scratch,
+    ) -> Result<()> {
+        for index in FIRST_LAYERS..self.layers.len() {
             self.decode_layer(graph, index, step, scratch)?;
         }
         self.decode_head(graph, step, scratch)
