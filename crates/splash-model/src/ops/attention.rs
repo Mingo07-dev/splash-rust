@@ -83,6 +83,17 @@ struct Params {
 
 const _: () = assert!(size_of::<Params>() == 32 + 44 * MAX_LANES);
 
+impl Params {
+    /// The same for the slots the step's rows are stored in, one after another
+    /// whatever row each follows.
+    fn of_slots(mut self, step: &KvStep) -> Self {
+        for (entry, of_rows) in self.sequence.iter_mut().zip(&step.block.sequences) {
+            entry.committed_tokens = step.lanes[of_rows.lane].committed + of_rows.skipped;
+        }
+        self
+    }
+}
+
 /// Splits of each tile of a sequence of `rows` rows after `committed` tokens, of
 /// which a row reads `selected` blocks at most.
 fn sequence_splits(committed: u32, rows: u32, selected: u32) -> u32 {
@@ -134,7 +145,7 @@ impl Plan {
         let mut sequence = [Sequence::default(); MAX_LANES];
         let (mut tiles, mut slots, mut splits, mut staged) = (0, 0, 0, 0);
         for (entry, of_rows) in sequence.iter_mut().zip(&step.block.sequences) {
-            let committed = step.lanes[of_rows.lane].committed + of_rows.skipped;
+            let committed = step.lanes[of_rows.lane].committed + of_rows.depth;
             let of_tile = sequence_splits(committed, of_rows.rows, selected);
             let stride = chunk_stride(of_rows.rows);
             *entry = Sequence {
@@ -290,7 +301,7 @@ pub fn attention_block_lists(
         *entry = ListSequence {
             sequence: index,
             row_bound: of_rows.rows,
-            first_position: step.lanes[of_rows.lane].committed + of_rows.skipped,
+            first_position: step.lanes[of_rows.lane].committed + of_rows.depth,
             list: tiles,
         };
         tiles += of_rows.rows.div_ceil(TILE_ROWS);
@@ -398,7 +409,7 @@ pub fn attention_rows(
     graph.push(dispatch(
         PipelineKey::new("attention_bf16_qkv_kv2_g8_vt_f32"),
         buffers,
-        &plan.params,
+        &plan.params.of_slots(step),
         Size3::new(
             QUERY_HEADS + KV_HEADS,
             step.block.sequence_most_rows(),
@@ -448,6 +459,39 @@ pub fn attention_rows(
         GROUP_THREADS,
     ));
     Ok(())
+}
+
+/// `SplashKvPathCommitParams`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PathCommitParams {
+    extent_pages: u32,
+    layers: u32,
+    committed_tokens: [u32; MAX_LANES],
+}
+
+/// Moves every layer's keys and values of each lane's accepted path (a u32 mask
+/// of its rows) to the slots of their positions.
+pub fn attention_commit(graph: &mut CommandGraph, step: &KvStep, paths: &Buffer) {
+    let mut committed_tokens = [0; MAX_LANES];
+    for (tokens, lane) in committed_tokens.iter_mut().zip(&step.lanes) {
+        *tokens = lane.committed;
+    }
+    let tables: Vec<Buffer> = step.lanes.iter().map(|l| l.pages.clone()).collect();
+    let mut buffers = lane_bindings(&tables).to_vec();
+    buffers.push(paths.clone());
+    step.reach_pages(graph);
+    graph.push(dispatch(
+        PipelineKey::new("attention_bf16_commit_kv2_vt"),
+        buffers,
+        &PathCommitParams {
+            extent_pages: step.layout.extent_pages,
+            layers: step.layout.layers,
+            committed_tokens,
+        },
+        Size3::new(KV_HEADS * step.layout.layers, step.lanes.len() as u32, 1),
+        GROUP_THREADS,
+    ));
 }
 
 /// The pipeline of a tile's split, and the threads of its threadgroups. A tile

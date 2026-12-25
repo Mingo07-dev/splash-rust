@@ -12,7 +12,7 @@ use splash_metal::{Buffer, CommandGraph, Device, Storage};
 
 use super::Dimensions;
 use super::dimensions::mismatch;
-use crate::ops::{Block, MAX_BLOCK_ROWS, MAX_LANES, ngram_commit};
+use crate::ops::{Block, MAX_BLOCK_ROWS, MAX_LANES, Tree, ngram_commit, path_rows};
 use crate::{ModelError, Result};
 
 /// Which rows of the table a token takes: one a head, by the hashes of the
@@ -104,6 +104,21 @@ impl PleHash {
         }
         rows
     }
+
+    /// The same of tokens each of which follows its path in `tree` alone.
+    fn tree_rows(&self, before: &[u32], tokens: &[u32], tree: &Tree) -> Vec<u64> {
+        let of_row = |(&token, &path): (&u32, &u32)| {
+            let mut text = [before, &on_path(tokens, path)].concat();
+            text.pop();
+            self.rows(&text, &[token])
+        };
+        tokens.iter().zip(tree.paths()).flat_map(of_row).collect()
+    }
+}
+
+/// The tokens of a path's rows.
+fn on_path(tokens: &[u32], path: u32) -> Vec<u32> {
+    path_rows(path).map(|row| tokens[row as usize]).collect()
 }
 
 /// The embedding's table, left in the mapped file.
@@ -328,10 +343,13 @@ impl PleStates {
         }
         let mut rows = Vec::new();
         let mut steps = Vec::with_capacity(lanes.len());
-        for (&index, of_lane) in lanes.iter().zip(block.lanes()) {
+        for (at, (&index, of_lane)) in lanes.iter().zip(block.lanes()).enumerate() {
             let lane = &self.lanes[index];
             let tokens = &tokens[of_lane.first as usize..][..of_lane.rows as usize];
-            rows.extend(table.hash.rows(&lane.before, tokens));
+            match block.trees().get(at) {
+                Some(tree) => rows.extend(table.hash.tree_rows(&lane.before, tokens, tree)),
+                None => rows.extend(table.hash.rows(&lane.before, tokens)),
+            }
             steps.push(PleLaneStep {
                 lane: index,
                 history: lane.history[lane.turn].clone(),
@@ -349,8 +367,8 @@ impl PleStates {
         })
     }
 
-    /// Keeps rows of each lane of the last step, a bit each: a path from its
-    /// first row on. The histories move when `graph` runs, which must be after
+    /// Keeps rows of each lane of the last step, a bit each: the path to one of
+    /// them. The histories move when `graph` runs, which must be after
     /// the step's own graph and before the next step's.
     pub fn accept(
         &mut self,
@@ -359,21 +377,20 @@ impl PleStates {
         step: &PleStep,
         paths: &[u32],
     ) -> Result<()> {
-        let chain = |(of_step, &path): (&PleLaneStep, &u32)| {
+        let trees = step.block.trees();
+        let held = |((of_step, &path), tree): ((&PleLaneStep, &u32), &Tree)| {
             let stepped = self.lanes.get(of_step.lane).map_or(0, |l| l.stepped);
-            path & 1 == 1
-                && path & (path + 1) == 0
-                && path >> stepped == 0
-                && stepped == of_step.tokens.len()
+            tree.holds(path) && stepped == of_step.tokens.len()
         };
-        if paths.len() != step.lanes.len() || !step.lanes.iter().zip(paths).all(chain) {
+        let counts = [paths.len(), trees.len()] == [step.lanes.len(); 2];
+        if !counts || !step.lanes.iter().zip(paths).zip(trees).all(held) {
             return Err(ModelError::Unsupported(format!(
                 "paths {paths:x?} of the step"
             )));
         }
         ngram_commit(graph, &self.dims, step, &device.buffer_with(paths)?);
-        for (of_step, path) in step.lanes.iter().zip(paths) {
-            self.go_on(of_step.lane, &of_step.tokens[..path.count_ones() as usize]);
+        for (of_step, &path) in step.lanes.iter().zip(paths) {
+            self.go_on(of_step.lane, &on_path(&of_step.tokens, path));
         }
         Ok(())
     }
@@ -431,6 +448,15 @@ mod tests {
         assert_eq!(rows, want.concat());
         // The end token itself still reads those before it.
         assert_eq!(hash().rows(&[3, 4], &[END]), rows_of([end, 4, 3]));
+    }
+
+    #[test]
+    fn a_trees_row_hashes_the_tokens_of_its_path() {
+        // 3 and 4 after 2, 5 after 4.
+        let tree = Tree::after(&[0, 0, 2]).unwrap();
+        let rows = hash().tree_rows(&[6, 1], &[2, 3, 4, 5], &tree);
+        let want = [[2, 1, 6], [3, 2, 1], [4, 2, 1], [5, 4, 2]].map(rows_of);
+        assert_eq!(rows, want.concat());
     }
 
     #[test]

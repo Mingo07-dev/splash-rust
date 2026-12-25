@@ -7,15 +7,17 @@
 //! extents of bf16 pages, all there from the start, of which each lane owns a
 //! run.
 //!
-//! A step writes its rows' keys and values in their positions' slots before it
-//! attends. A lane's rows follow one another, so those it accepts are already
-//! in place and the next step overwrites the others.
+//! A step writes its rows' keys and values in the slots after the lane's tokens
+//! before it attends, a row after another. Those of a chain's rows are their
+//! positions' slots; where the rows a lane accepts are not its first ones, they
+//! move there. The next step overwrites the others.
 
 use splash_metal::{Buffer, CommandGraph, Device, Storage};
 
 use super::Dimensions;
 use crate::ops::{
-    Block, KvLayer, MAX_BLOCK_ROWS, MAX_LANES, TARGET_PAIRS, indexer_commit, target_rope_tables,
+    Block, KvLayer, MAX_BLOCK_ROWS, MAX_LANES, TARGET_PAIRS, Tree, attention_commit,
+    indexer_commit, target_rope_tables,
 };
 use crate::{ModelError, Result};
 
@@ -415,7 +417,7 @@ impl KvStates {
         };
         let mut steps = Vec::with_capacity(lanes.len());
         let (mut positions, mut blocks) = (Vec::new(), Vec::new());
-        for (&index, rows) in lanes.iter().zip(block.lanes()) {
+        for (at, (&index, rows)) in lanes.iter().zip(block.lanes()).enumerate() {
             let lane = &self.lanes[index];
             let committed = lane.committed;
             if committed + rows.rows > held {
@@ -424,7 +426,9 @@ impl KvStates {
                     rows.rows
                 )));
             }
-            positions.extend((committed..committed + rows.rows).flat_map(|p| [p; 3]));
+            let tree = block.trees().get(at);
+            let depth = |row| tree.map_or(row, |tree| tree.depth(row));
+            positions.extend((0..rows.rows).flat_map(|row| [committed + depth(row); 3]));
             // A block's record: its first token's position and rotary axes.
             let open = committed / self.layout.block_tokens;
             let of_lane = open..open + lane_blocks;
@@ -455,8 +459,8 @@ impl KvStates {
         })
     }
 
-    /// Keeps rows of each lane of the last step, a bit each: a path from its
-    /// first row on. Their indexer keys move when `graph` runs, which must be
+    /// Keeps rows of each lane of the last step, a bit each: the path to one of
+    /// them. What they left moves to its place when `graph` runs, which must be
     /// after the step's own graph and before the next step's layers.
     pub fn accept(
         &mut self,
@@ -469,16 +473,21 @@ impl KvStates {
         if paths.len() != step.lanes.len() {
             return Err(refused());
         }
-        for (of_step, &path) in step.lanes.iter().zip(paths) {
+        let trees = step.block.trees();
+        for (at, (of_step, &path)) in step.lanes.iter().zip(paths).enumerate() {
             let lane = self.lanes.get(of_step.lane).ok_or_else(refused)?;
-            // Rows of a chain: none is kept without those before it.
-            let chain = path & 1 == 1 && path & (path + 1) == 0;
+            let held = trees.get(at).is_some_and(|tree: &Tree| tree.holds(path));
             let current = lane.committed == of_step.committed;
-            if !chain || !current || path >> lane.stepped != 0 {
+            if !held || !current || path >> lane.stepped != 0 {
                 return Err(refused());
             }
         }
-        indexer_commit(graph, step, &device.buffer_with(paths)?);
+        let moved = paths.iter().any(|path| path & (path + 1) != 0);
+        let paths_buffer = device.buffer_with(paths)?;
+        indexer_commit(graph, step, &paths_buffer);
+        if moved {
+            attention_commit(graph, step, &paths_buffer);
+        }
         for (of_step, path) in step.lanes.iter().zip(paths) {
             let lane = &mut self.lanes[of_step.lane];
             lane.committed += path.count_ones();

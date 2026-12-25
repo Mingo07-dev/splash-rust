@@ -5,13 +5,14 @@
 
 ## Goal
 
-Objective 1 is met but for its decode speed. Next, the user's choice: keep 100 tok/s as the bar and go on with P5's speed levers, or accept what is there, close objective 1 and go to P8 (NemoChonk Nano, waiting for its quants) or P9 (Muse Glimmer 1.5).
+Objective 1 is met but for its decode speed. The bar stays: 100 tok/s, and above splash-m1's 83.6 (user, 2026-12-25). Next, once the user says go: the cost of a cycle, "Later levers" of `.agents/plans/2026-12-25-exact-tree/plan.md`.
 
 ## State
 
 - P7 is finished: coding, maths, tool calls, refusals and Italian equal within noise of splash-m1 on 720 answers a server, the 20 judged briefs too (`p7-quality.md`, `.agents/autopilot/2026-12-24-p7-quality/report.md`). The harness is `scripts/oracle/quality/`; its answers stay in `testdata/oracle/quality/`, so a rerun of ours alone compares with splash-m1's kept ones.
-- P3 to P6 are finished, but for P5's speed: 77 tok/s mean greedy on the 20 oracle prompts (71 sampled, 36 without the draft; splash-m1 83.6, goal 100). The run's report: `.agents/autopilot/2026-12-24-p4-to-p6/report.md`.
-- Speed lever E (the one-row attention tile) is done: 8.65 ms less on a step of 8 rows at 6000 tokens, 1.3 at 300. Lever left, in `p5-draft.md`'s decisions log: narrower linear tiles (about 4 %). `CYCLE_COSTS` must follow when a step's cost changes.
+- P3 to P6 are finished, but for P5's speed: 80.6 tok/s mean greedy on the 20 oracle prompts, 45.6 at 4K, 45.8 at 8K, 74.2 sampled (36 without the draft; splash-m1 83.6, goal 100).
+- Speed levers done on 2026-12-25: the draft's head over part of the vocabulary, and the exact tree of guesses (a spine with a spare beside each guess; tokens still those without the draft). Tokens a cycle 3.46, splash-m1 3.72.
+- The larger lever left is the cycle: 8 rows about 45 ms with the draft. GPU ms by kernel (`m6_profile`): experts about 17, the other Q8_0 projections about 16 at half the memory bandwidth, about 650 small dispatches 5-6, draft 3, GDN 3, head 2. `CYCLE_COSTS` must follow when a step's cost changes, and with it the chances in the tests of `speculation.rs`.
 - Exact mode (`RowMode::Independent`) is the default of `generate` and `serve`: a row's bits do not depend on its step's other rows (`m6_rows`). The oracle tests keep `RowMode::Shared`, equal to upstream.
 - `splash serve` answers one request at a time and goes on from the last prompt's states. LLMBar has not started it yet: its settings are the user's.
 - The whole suite with the ignored tests takes about 95 min; the long ones are `m6_teacher` (31 min), `m6_needle` (29) and `m6_prefill` (10). `Model::load` takes about 27 GB: one model at a time, LLMBar's included.
@@ -24,7 +25,7 @@ Not investigated:
 - `blk.40` (the MTP block; its attention and MoE tensors are Q5_K) is not covered.
 
 .:
-- Branch: dev; `main` equal to it locally; both on GitHub at 400cacc: `git push origin dev main` is left to the user
+- Branch: dev, ahead of `main` (f4723a7) by the draft head (ea877ea) and the tree; both on GitHub at 400cacc: pushing is left to the user
 - Uncommitted: nothing
 
 reference/ clones: untouched, clean.

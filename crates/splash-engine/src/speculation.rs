@@ -1,17 +1,17 @@
 //! Guessing the next tokens of one sequence with a draft.
 
-use splash_metal::{CommandGraph, Device};
+use splash_metal::{Buffer, CommandGraph, Device};
 use splash_model::draft::{
-    Draft, DraftCheckpoint, DraftContext, DraftScratch, Guess, drawn_chain, greedy_chain,
+    Draft, DraftCheckpoint, DraftContext, DraftScratch, Guess, drawn_chain, greedy_guesses,
 };
-use splash_model::ops::{DRAFT_ROWS, Drawn, Lattice};
+use splash_model::ops::{DRAFT_ROWS, Drawn, Lattice, RowsAt, Tree, copy_rows, path_rows};
 use splash_model::qwen4::dimensions::STOP_TOKENS;
 use splash_model::qwen4::graph::{Model, Scratch, Step};
 use splash_model::{ModelError, Result};
 
 /// Milliseconds of a cycle that tries 0, 1, ... guesses, on an M1 Max after a
 /// few hundred tokens.
-const CYCLE_COSTS: [f32; DRAFT_ROWS as usize] = [34.9, 37.3, 39.8, 41.5, 43.5, 45.3, 46.8, 48.6];
+const CYCLE_COSTS: [f32; DRAFT_ROWS as usize] = [30.4, 33.6, 36.4, 38.5, 40.5, 42.4, 43.9, 45.2];
 
 /// The logistic fit of how often a drawn token is kept by the logit of its
 /// share: 9948 tokens after the oracle's 20 prompts, by the model's default
@@ -46,6 +46,30 @@ impl<'a> Speculation<'a> {
         self.context.restore(checkpoint)
     }
 
+    /// Makes the rows of `path` the first ones that `scratch` captured, in their
+    /// order.
+    pub(crate) fn gather(
+        &self,
+        graph: &mut CommandGraph,
+        scratch: &Scratch,
+        path: u32,
+    ) -> Result<()> {
+        let dims = &self.draft.dims;
+        let stride = dims.captured_layers.len() as u32 * dims.hidden;
+        let buffer = captured(scratch)?;
+        let at = |row| RowsAt {
+            buffer,
+            row,
+            stride,
+            column: 0,
+        };
+        // One at a time: a row may take the place of the next one to move.
+        for (to, from) in (0..).zip(path_rows(path)).filter(|(to, from)| to != from) {
+            copy_rows(graph, at(from), at(to), 1, stride);
+        }
+        Ok(())
+    }
+
     /// Reads the first rows of `step`, those of `tokens`, which `scratch` captured.
     pub(crate) fn follow(
         &mut self,
@@ -55,10 +79,8 @@ impl<'a> Speculation<'a> {
         step: &Step,
         tokens: &[u32],
     ) -> Result<()> {
-        let captures = scratch.captures();
-        let captures = captures.ok_or(ModelError::Unsupported("a draft without rows".into()))?;
         let start = step.kv.lanes[0].committed;
-        let (context, captured) = (&mut self.context, &captures.rows);
+        let (context, captured) = (&mut self.context, captured(scratch)?);
         self.draft.follow(
             graph,
             device,
@@ -87,52 +109,89 @@ impl<'a> Speculation<'a> {
     }
 }
 
+/// The target's rows that a draft reads.
+fn captured(scratch: &Scratch) -> Result<&Buffer> {
+    let captures = scratch.captures();
+    let captures = captures.ok_or(ModelError::Unsupported("a draft without rows".into()))?;
+    Ok(&captures.rows)
+}
+
 /// A token and what a draft guesses after it, for a step to verify.
-pub(crate) struct Chain {
+pub(crate) struct Trial {
     /// One a row, the first of them certain.
     pub(crate) tokens: Vec<u32>,
+    /// What each row follows.
+    pub(crate) tree: Tree,
     /// If the guesses were drawn, what after each row, also after the last one
     /// as far as there was a guess.
     pub(crate) drawn: Vec<Drawn>,
 }
 
-impl Chain {
-    /// The guesses of `lattice` after `anchor`, up to `room`, as far as trying
-    /// them is worth its time: the likeliest, or those that `draws`, a
-    /// temperature and a noise, picks.
-    pub(crate) fn new(
+impl Trial {
+    /// The likeliest guesses of `lattice` after `anchor`, up to `room`, as far
+    /// as trying them is worth its time; without `spares`, only those that
+    /// follow each other.
+    pub(crate) fn greedy(
         anchor: u32,
         lattice: &Lattice,
-        draws: Option<(f32, u64)>,
         room: usize,
-    ) -> Self {
-        let mut tokens = vec![anchor];
-        let mut drawn = Vec::new();
-        match draws {
-            None => {
-                let chain = greedy_chain(lattice, &STOP_TOKENS);
-                let tried = &chain[..worth_trying(&chain).min(room)];
-                tokens.extend(tried.iter().map(|guess| guess.token));
-            }
-            Some((temperature, noise)) => {
-                drawn = drawn_chain(lattice, temperature, noise);
-                let tried = worth_following(&drawn).min(room);
-                tokens.extend(drawn[..tried].iter().map(Drawn::token));
-                // The last row tests the guess after it even if no row tries it:
-                // left out for what it is, it would come less often.
-                drawn.truncate(tried + 1);
-            }
+        spares: bool,
+    ) -> Result<Self> {
+        let mut guesses = greedy_guesses(lattice, &STOP_TOKENS);
+        guesses.retain(|guess| spares || !guess.spare);
+        // A guess is as likely as the one it follows at most, and of two alike
+        // the earlier stays before the other: what is left follows what is left.
+        guesses.sort_by(|a, b| b.chance.total_cmp(&a.chance));
+        guesses.truncate(worth_trying(&guesses).min(room));
+        // What goes on is the last row of its position.
+        guesses.sort_by_key(|guess| (guess.position, !guess.spare));
+        let mut parents: Vec<u32> = Vec::new();
+        let mut before = None;
+        for (row, guess) in guesses.iter().enumerate() {
+            parents.push(match before {
+                Some(before) if before == guess.position => parents[row - 1],
+                _ => row as u32,
+            });
+            before = Some(guess.position);
         }
-        Self { tokens, drawn }
+        let tokens = guesses.iter().map(|guess| guess.token);
+        Ok(Self {
+            tokens: [anchor].into_iter().chain(tokens).collect(),
+            tree: Tree::after(&parents)?,
+            drawn: Vec::new(),
+        })
+    }
+
+    /// Guesses of `lattice` after `anchor`, up to `room`, each drawn at
+    /// `temperature` with `noise`, as far as trying them is worth its time.
+    pub(crate) fn drawn(
+        anchor: u32,
+        lattice: &Lattice,
+        room: usize,
+        (temperature, noise): (f32, u64),
+    ) -> Result<Self> {
+        let mut drawn = drawn_chain(lattice, temperature, noise);
+        let tried = worth_following(&drawn).min(room);
+        let tokens = drawn[..tried].iter().map(Drawn::token);
+        let tokens: Vec<u32> = [anchor].into_iter().chain(tokens).collect();
+        // The last row tests the guess after it even if no row tries it: left
+        // out for what it is, it would come less often.
+        drawn.truncate(tried + 1);
+        Ok(Self {
+            tree: Tree::chain(tokens.len() as u32)?,
+            tokens,
+            drawn,
+        })
     }
 }
 
-/// How many guesses of `chain` to try for the most tokens in the same time.
-fn worth_trying(chain: &[Guess]) -> usize {
+/// How many of `guesses`, the likeliest first, to try for the most tokens in
+/// the same time.
+fn worth_trying(guesses: &[Guess]) -> usize {
     // The model's own next token comes whatever is tried.
     let mut tokens = 1.0;
     let mut best = (0, tokens / CYCLE_COSTS[0]);
-    for (tried, (guess, cost)) in (1..).zip(chain.iter().zip(&CYCLE_COSTS[1..])) {
+    for (tried, (guess, cost)) in (1..).zip(guesses.iter().zip(&CYCLE_COSTS[1..])) {
         tokens += guess.chance;
         if tokens / cost > best.1 {
             best = (tried, tokens / cost);
@@ -167,14 +226,70 @@ fn keep_chance(share: f32) -> f32 {
 
 #[cfg(test)]
 mod tests {
-    use splash_model::ops::CANDIDATES;
+    use splash_model::ops::{CANDIDATES, PROPOSED};
 
     use super::*;
 
     fn tried(chances: &[f32]) -> usize {
-        let guess = |&chance| Guess { token: 0, chance };
-        let chain: Vec<Guess> = chances.iter().map(guess).collect();
-        worth_trying(&chain)
+        let guess = |&chance| Guess {
+            token: 0,
+            chance,
+            position: 0,
+            spare: false,
+        };
+        let guesses: Vec<Guess> = chances.iter().map(guess).collect();
+        worth_trying(&guesses)
+    }
+
+    /// Position `p`'s candidate `c` is token `100 p + c`. The first two of the
+    /// positions of `close` are alike and the others' first ones certain, each
+    /// after the first of the position before.
+    fn lattice(close: &[usize]) -> Lattice {
+        let score = |p: usize, c| match c {
+            0 => 0.0,
+            1 if close.contains(&p) => 0.0,
+            _ => -100.0,
+        };
+        let entries = (0..PROPOSED).flat_map(|p| (0..CANDIDATES).map(move |c| (p, c)));
+        Lattice {
+            tokens: entries.clone().map(|(p, c)| 100 * p + c).collect(),
+            logits: entries.map(|(p, c)| score(p as usize, c)).collect(),
+            edges: vec![0.0; (PROPOSED * CANDIDATES * CANDIDATES) as usize],
+        }
+    }
+
+    fn greedy(close: &[usize], room: usize, spares: bool) -> (Vec<u32>, Tree) {
+        let trial = Trial::greedy(9, &lattice(close), room, spares).unwrap();
+        assert!(trial.drawn.is_empty());
+        (trial.tokens, trial.tree)
+    }
+
+    #[test]
+    fn a_spare_is_tried_beside_a_guess_as_likely() {
+        let (tokens, tree) = greedy(&[1], 7, true);
+        assert_eq!(tokens, [9, 0, 101, 100, 200, 300, 400, 500]);
+        assert_eq!(tree, Tree::after(&[0, 1, 1, 3, 4, 5, 6]).unwrap());
+        let (tokens, tree) = greedy(&[0, 2], 7, true);
+        assert_eq!(tokens, [9, 1, 0, 100, 201, 200, 300, 400]);
+        assert_eq!(tree, Tree::after(&[0, 0, 2, 3, 3, 5, 6]).unwrap());
+    }
+
+    #[test]
+    fn without_spares_or_doubts_the_guesses_are_a_chain() {
+        let chain = [9, 0, 100, 200, 300, 400, 500, 600];
+        assert_eq!(greedy(&[], 7, true).0, chain);
+        let (tokens, tree) = greedy(&[1], 7, false);
+        assert_eq!(tokens, chain);
+        assert!(tree.is_chain());
+    }
+
+    #[test]
+    fn no_more_is_tried_than_there_is_room_for() {
+        assert_eq!(greedy(&[1], 0, true).0, [9]);
+        let (tokens, tree) = greedy(&[1], 3, true);
+        // The spare is as likely as what follows the best.
+        assert_eq!(tokens, [9, 0, 101, 100]);
+        assert_eq!(tree.rows(), 4);
     }
 
     #[test]
@@ -193,7 +308,7 @@ mod tests {
     #[test]
     fn a_poor_guess_is_tried_for_the_good_ones_after_it() {
         // Alone the first would not pay for its row.
-        let chances = [0.065; 7];
+        let chances = [0.09; 7];
         assert_eq!(tried(&chances[..1]), 0);
         assert_eq!(tried(&chances), 7);
     }

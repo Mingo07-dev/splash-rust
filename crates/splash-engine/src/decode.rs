@@ -5,7 +5,9 @@ use std::ops::ControlFlow;
 
 use splash_metal::{CommandGraph, Device, Running, SubmitOptions};
 use splash_model::draft::{Draft, DraftCheckpoint};
-use splash_model::ops::{Guesses, LaneRows, MAX_BLOCK_ROWS, MAX_LANES, MAX_PROMPT_ROWS};
+use splash_model::ops::{
+    Guesses, LaneRows, MAX_BLOCK_ROWS, MAX_LANES, MAX_PROMPT_ROWS, Tree, path_rows,
+};
 use splash_model::qwen4::graph::{Checkpoint, Model, Scratch, States, Step};
 use splash_model::sampling::Sampling;
 use splash_model::selection::RowMode;
@@ -13,7 +15,7 @@ use splash_model::{ModelError, Result};
 
 use crate::prefix::Prefix;
 use crate::sampler::Sampler;
-use crate::speculation::{Chain, Speculation};
+use crate::speculation::{Speculation, Trial};
 
 /// Rows of a prompt's steps, as upstream's: another size rounds otherwise, and
 /// smaller ones are slower (670 tokens/s with 512 rows, 740 with 2048).
@@ -39,14 +41,22 @@ pub struct Sequence<'a> {
     sampler: Sampler,
     /// Tokens it has room for.
     room: u32,
-    /// The last decode step and the tokens of its first rows, those that count:
-    /// the next graph puts them in the states.
-    stepped: Option<(Step, Vec<u32>)>,
+    /// The last decode step: the next graph puts what counts in the states.
+    stepped: Option<Stepped>,
     /// The draft of every prompt's speculation.
     draft: Option<&'a Draft>,
     speculation: Option<Speculation<'a>>,
     /// The prompt, for the next one to go on from.
     prefix: Prefix<Copy>,
+}
+
+/// A decode step that ran.
+struct Stepped {
+    step: Step,
+    /// One a row.
+    tokens: Vec<u32>,
+    /// The rows that count, each after the one before it, as a mask.
+    path: u32,
 }
 
 /// The states after some of a prompt.
@@ -173,7 +183,9 @@ impl<'a> Sequence<'a> {
                 first: last,
                 rows: 1,
             };
-            self.step(tokens, steps.peek().is_none().then_some(choice), None)?;
+            let choice = steps.peek().is_none().then_some(choice);
+            let chain = Tree::chain(tokens.len() as u32)?;
+            self.step(tokens, &chain, choice, None)?;
         }
         Ok(vec![self.sampler.token(last)?])
     }
@@ -244,41 +256,51 @@ impl<'a> Sequence<'a> {
         Ok(running)
     }
 
-    /// Runs a decode step, all of whose rows count unless [`Self::stepped`] is
-    /// told otherwise, and chooses the tokens after the rows `choice`, which
-    /// follow `guesses` if any.
+    /// Runs a decode step of `tokens` that follow one another as `tree` has
+    /// them, and chooses those after the rows `choice`, which follow `guesses`
+    /// if any. The path of its last row counts unless [`Self::stepped`] is
+    /// told otherwise.
     fn step(
         &mut self,
         tokens: &[u32],
+        tree: &Tree,
         choice: Option<LaneRows>,
         guesses: Option<Guesses>,
     ) -> Result<()> {
         let mut graph = CommandGraph::new();
         self.commit(&mut graph)?;
         let (device, states) = (self.device, &mut self.states);
-        let step = self.model.step(device, states, &[0], &[tokens])?;
+        let trees = std::slice::from_ref(tree);
+        let step = self
+            .model
+            .step_trees(device, states, &[0], &[tokens], trees)?;
         self.model.decode(&mut graph, &step, &self.scratch)?;
         if let Some(rows) = choice {
             self.sampler
                 .select(&mut graph, device, &self.scratch.logits, rows, guesses)?;
         }
         device.run(&graph)?;
-        self.stepped = Some((step, tokens.to_vec()));
+        self.stepped = Some(Stepped {
+            step,
+            tokens: tokens.to_vec(),
+            path: tree.path(tree.rows() - 1),
+        });
         Ok(())
     }
 
     /// Puts what counts of the last decode step in the states, and in what the
     /// draft reads.
     fn commit(&mut self, graph: &mut CommandGraph) -> Result<()> {
-        let Some((step, tokens)) = self.stepped.take() else {
+        let Some(Stepped { step, tokens, path }) = self.stepped.take() else {
             return Ok(());
         };
-        let path = (1 << tokens.len()) - 1;
         self.states.accept(self.device, graph, &step, &[path])?;
-        match &mut self.speculation {
-            Some(draft) => draft.follow(graph, self.device, &self.scratch, &step, &tokens),
-            None => Ok(()),
-        }
+        let Some(speculation) = &mut self.speculation else {
+            return Ok(());
+        };
+        let tokens: Vec<u32> = path_rows(path).map(|row| tokens[row as usize]).collect();
+        speculation.gather(graph, &self.scratch, path)?;
+        speculation.follow(graph, self.device, &self.scratch, &step, &tokens)
     }
 
     /// Appends `anchor` and what the draft guesses right of the tokens after
@@ -286,25 +308,36 @@ impl<'a> Sequence<'a> {
     fn speculate(&mut self, anchor: u32) -> Result<Vec<u32>> {
         let mut graph = CommandGraph::new();
         self.commit(&mut graph)?;
-        let room = self.room.saturating_sub(self.states.kv.committed(0) + 1);
+        let room = self.room.saturating_sub(self.states.kv.committed(0) + 1) as usize;
         let Some(speculation) = &self.speculation else {
             return Err(ModelError::Unsupported("a guess without a draft".into()));
         };
         let lattice = speculation.lattice(graph, self.device, self.model, anchor)?;
-        let chain = Chain::new(anchor, &lattice, self.sampler.draws(), room as usize);
-        let guesses = Guesses {
-            tokens: &chain.tokens,
-            drawn: &chain.drawn,
+        let Trial {
+            tokens,
+            tree,
+            drawn,
+        } = match self.sampler.draws() {
+            Some(draws) => Trial::drawn(anchor, &lattice, room, draws)?,
+            // Rows that share a tile round with their neighbours: a chain's.
+            None => {
+                let spares = self.model.mode == RowMode::Independent;
+                Trial::greedy(anchor, &lattice, room, spares)?
+            }
         };
-        let rows = chain.tokens.len() as u32;
-        self.step(
-            &chain.tokens,
-            Some(LaneRows { first: 0, rows }),
-            Some(guesses),
-        )?;
-        let chosen = self.sampler.accept(&chain.tokens)?;
-        if let Some((_, tokens)) = &mut self.stepped {
-            tokens.truncate(chosen.len());
+        let guesses = Guesses {
+            tokens: &tokens,
+            tree: &tree,
+            drawn: &drawn,
+        };
+        let rows = LaneRows {
+            first: 0,
+            rows: tree.rows(),
+        };
+        self.step(&tokens, &tree, Some(rows), Some(guesses))?;
+        let (chosen, path) = self.sampler.accept(&tokens, &tree)?;
+        if let Some(stepped) = &mut self.stepped {
+            stepped.path = path;
         }
         Ok(chosen)
     }

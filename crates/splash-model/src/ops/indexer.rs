@@ -9,7 +9,7 @@
 
 use splash_metal::{Buffer, CommandGraph, Device, PipelineKey, Size3, Storage};
 
-use super::{GROUP_THREADS, MAX_BLOCK_ROWS, MAX_LANES, dispatch, lane_bindings};
+use super::{Block, GROUP_THREADS, MAX_BLOCK_ROWS, MAX_LANES, dispatch, lane_bindings};
 use crate::qwen4::kv::{KvLaneStep, KvStep};
 use crate::qwen4::weights::{AttentionWeights, Floats};
 use crate::{ModelError, Result};
@@ -343,7 +343,12 @@ pub fn indexer_select_rows(
         row_masks,
         ..
     } = selection;
-    let (tree, lane_rows) = (&step.block.tree, &step.block.lane_rows);
+    let Block {
+        tree,
+        straight,
+        lane_rows,
+        ..
+    } = &step.block;
     let history = step.lanes.iter().map(|l| l.committed / BLOCK_TOKENS);
     let history = history.max().unwrap_or(0);
     let (lanes, most_rows) = (step.lanes.len() as u32, step.block.most_rows());
@@ -378,6 +383,8 @@ pub fn indexer_select_rows(
         ),
         GROUP_THREADS,
     ));
+    // The masks go by positions: a row's blocks are those its own tokens are in,
+    // whatever slots they are stored in.
     let mut select = |kernel, buffers: &[&Buffer], groups, threads| {
         let buffers = buffers.iter().copied().cloned().collect();
         let kernel = PipelineKey::new(kernel);
@@ -388,19 +395,19 @@ pub fn indexer_select_rows(
         let of_shards = Size3::new(count, most_rows, lanes);
         select(
             "block_indexer_select_hist_tree",
-            &[scores, tree, lane_rows, scratch],
+            &[scores, straight, lane_rows, scratch],
             of_shards,
             SHARD_THREADS,
         );
         select(
             "block_indexer_select_thresh_tree",
-            &[tree, lane_rows, scratch],
+            &[straight, lane_rows, scratch],
             of_rows,
             SHARD_THREADS,
         );
         select(
             "block_indexer_select_gather_tree",
-            &[scores, tree, lane_rows, masks, scratch],
+            &[scores, straight, lane_rows, masks, scratch],
             of_shards,
             SHARD_THREADS,
         );
@@ -412,7 +419,7 @@ pub fn indexer_select_rows(
     };
     select(
         "block_indexer_select_tree",
-        &[scores, tree, lane_rows, masks, row_masks, scratch],
+        &[scores, straight, lane_rows, masks, row_masks, scratch],
         of_rows,
         threads,
     );

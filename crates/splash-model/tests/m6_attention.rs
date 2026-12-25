@@ -11,7 +11,9 @@ use std::ops::Range;
 
 use common::*;
 use splash_metal::Buffer;
-use splash_model::ops::{ATTENTION_PACKED, Block, LinearOps, MAX_PROMPT_ROWS, SelectionScratch};
+use splash_model::ops::{
+    ATTENTION_PACKED, Block, LinearOps, MAX_PROMPT_ROWS, SelectionScratch, Tree,
+};
 use splash_model::qwen4::dimensions::QWEN4_35B;
 use splash_model::qwen4::kv::{KvStates, KvStep, PAGE_TOKENS};
 use splash_model::qwen4::layers::AttentionLayer;
@@ -191,7 +193,8 @@ fn run(
                 states.step(&m6.device, &lanes, block)
             }
             Step::Apart(_) => {
-                let block = Block::rows_apart(&m6.device, &rows).unwrap();
+                let trees: Vec<_> = rows.iter().map(|&r| Tree::chain(r).unwrap()).collect();
+                let block = Block::rows_apart(&m6.device, &trees).unwrap();
                 states.step(&m6.device, &lanes, block)
             }
             Step::Prompt(rows) => {

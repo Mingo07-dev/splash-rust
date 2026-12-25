@@ -2,12 +2,13 @@
 //!
 //! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
 //! runtime/ops/Sampling.cpp and runtime/metal/abi/Sampling.h (Apache-2.0; see
-//! NOTICE). Changes: no constraint masks and no excluded tokens; a draft's tree
-//! is a chain, whose tokens the CPU drew.
+//! NOTICE). Changes: no constraint masks and no excluded tokens; a draft's drawn
+//! tokens are a chain, which the CPU drew.
 
 use splash_metal::{Buffer, CommandGraph, Device, PipelineKey, Size3, Storage};
 
-use super::block::{MAX_BLOCK_ROWS, chain_row};
+use super::block::MAX_BLOCK_ROWS;
+use super::tree::{Tree, chain_path, row_words};
 use super::{CANDIDATES, GROUP_THREADS, PROPOSED, dispatch};
 use crate::sampling::{Sampling, TREE_CHILDREN, UNIFORMS, VERIFY_ROWS};
 use crate::{ModelError, Result};
@@ -65,9 +66,11 @@ impl Drawn {
 pub struct Guesses<'a> {
     /// The token of each row.
     pub tokens: &'a [u32],
-    /// What the draft drew after each row, or after the first of them. A row
-    /// that samples tests it, and selects it as often as leaves the row's
-    /// distribution as it is.
+    /// The rows that each follows.
+    pub tree: &'a Tree,
+    /// What the draft drew after each row of a chain, or after the first of
+    /// them; nothing of another tree. A row that samples tests it, and selects
+    /// it as often as leaves the row's distribution as it is.
     pub drawn: &'a [Drawn],
 }
 
@@ -200,7 +203,7 @@ pub fn verify(
         lanes: lanes.len() as u32,
         most: lanes.iter().map(|l| l.0.rows).max().unwrap_or(0),
         params: sampling_params(lanes, scratch.vocabulary),
-        chains: Chains::new(device, lanes, guesses, scratch.rows)?,
+        trees: Trees::new(device, lanes, guesses, scratch.rows)?,
         scratch,
     };
     if lanes.iter().any(|l| l.1.penalizes()) {
@@ -215,9 +218,9 @@ pub fn verify(
     Ok(())
 }
 
-/// What the rows of a selection follow and test. Each row follows the one of
-/// its lane before it.
-struct Chains {
+/// What the rows of a selection follow and test. Without guesses each follows
+/// the one of its lane before it.
+struct Trees {
     /// `SplashTreeRow` and u32 token, a logits row.
     tree: Buffer,
     tokens: Buffer,
@@ -230,7 +233,7 @@ struct Chains {
     places: Buffer,
 }
 
-impl Chains {
+impl Trees {
     fn new(
         device: &Device,
         lanes: &[(LaneRows, Sampling)],
@@ -248,15 +251,20 @@ impl Chains {
         let mut places = vec![NO_DRAW; held * VERIFY_ROWS * TREE_CHILDREN];
         for &(lane, _) in lanes {
             for row in 0..lane.rows {
-                tree[(lane.first + row) as usize] = chain_row(row);
+                tree[(lane.first + row) as usize] = row_words(chain_path(row));
             }
         }
         for (lane, (&(rows, _), guesses)) in lanes.iter().zip(guesses).enumerate() {
             let (first, count) = (rows.first as usize, rows.rows as usize);
             let most = count.min(PROPOSED as usize);
-            if guesses.tokens.len() != count || guesses.drawn.len() > most {
-                let why = format!("{} draws after {count} rows", guesses.drawn.len());
+            let drawn = guesses.drawn.len();
+            let fits = guesses.tokens.len() == count && guesses.tree.rows() == rows.rows;
+            if !fits || drawn > most || drawn > 0 && !guesses.tree.is_chain() {
+                let why = format!("{drawn} draws after {count} rows");
                 return Err(ModelError::Unsupported(why));
+            }
+            for (row, &path) in tree[first..].iter_mut().zip(guesses.tree.paths()) {
+                *row = row_words(path);
             }
             tokens[first..][..count].copy_from_slice(guesses.tokens);
             for (row, drawn) in guesses.drawn.iter().enumerate() {
@@ -327,7 +335,7 @@ struct Selection<'a> {
     /// Rows of the largest lane.
     most: u32,
     params: SamplingParams,
-    chains: Chains,
+    trees: Trees,
     scratch: &'a SamplingScratch,
 }
 
@@ -338,8 +346,8 @@ impl Selection<'_> {
             vec![
                 self.logits.clone(),
                 self.scratch.penalties.clone(),
-                self.chains.tokens.clone(),
-                self.chains.tree.clone(),
+                self.trees.tokens.clone(),
+                self.trees.tree.clone(),
                 self.lane_rows.clone(),
             ],
             params,
@@ -392,11 +400,11 @@ impl Selection<'_> {
                 &self.scratch.ranges,
                 &self.scratch.arrivals,
                 lane_rows,
-                &self.chains.tree,
-                &self.chains.sources,
-                &self.chains.candidates,
-                &self.chains.places,
-                &self.chains.shares,
+                &self.trees.tree,
+                &self.trees.sources,
+                &self.trees.candidates,
+                &self.trees.places,
+                &self.trees.shares,
             ],
             (VOCABULARY_GROUPS, VOCABULARY_THREADS),
         );

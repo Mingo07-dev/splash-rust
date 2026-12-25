@@ -11,7 +11,7 @@ use std::ops::Range;
 use common::{assert_close, sample};
 use splash_metal::{Buffer, CommandGraph, Device};
 use splash_model::ops::{
-    Drawn, Guesses, LaneRows, PENALTY_PROMPT, SamplingScratch, select, verify,
+    Drawn, Guesses, LaneRows, PENALTY_PROMPT, SamplingScratch, Tree, path_rows, select, verify,
 };
 use splash_model::qwen4::dimensions::QWEN4_35B;
 use splash_model::reference::{self, distribution, draw, test_drawn};
@@ -350,11 +350,13 @@ fn rows_test_what_a_draft_drew_after_them() {
             .map(|lane| rows(lane).take(7).map(drawn).collect())
             .collect();
         let tokens = [0; 8];
-        let guesses: Vec<_> = lanes
+        let trees = lanes.each_ref().map(|lane| Tree::chain(lane.0).unwrap());
+        let guesses: Vec<_> = trees
             .iter()
             .zip(&drawn)
-            .map(|(lane, drawn)| Guesses {
-                tokens: &tokens[..lane.0 as usize],
+            .map(|(tree, drawn)| Guesses {
+                tokens: &tokens[..tree.rows() as usize],
+                tree,
                 drawn,
             })
             .collect();
@@ -425,10 +427,12 @@ fn a_draft_leaves_the_distribution_as_it_is() {
                 place: draw(&numbered, uniform).unwrap() as usize,
             })
             .collect();
+        let tree = Tree::chain(7).unwrap();
         let guesses: Vec<_> = drawn
             .chunks(7)
             .map(|drawn| Guesses {
                 tokens: &[0; 7],
+                tree: &tree,
                 drawn,
             })
             .collect();
@@ -475,13 +479,19 @@ fn penalties_count_the_guesses_before_a_row() {
     bench.scratch.penalties.write(&words).unwrap();
     // The first token of a lane is in its words already.
     let tokens: [&[u32]; 2] = [&[7, 9], &[7, 5, 11, 5]];
-    let guesses = tokens.map(|tokens| Guesses { tokens, drawn: &[] });
+    let trees = [&[0][..], &[0, 0, 2]].map(|parents| Tree::after(parents).unwrap());
+    let guesses = [0, 1].map(|lane| Guesses {
+        tokens: tokens[lane],
+        tree: &trees[lane],
+        drawn: &[],
+    });
     bench.verify(&[[0.0; UNIFORMS]; 2], &guesses);
     let got = bench.logits.read::<f32>().unwrap();
     for (lane, tokens) in tokens.iter().enumerate() {
         for (i, row) in Bench::rows(bench.lanes[lane].0).enumerate() {
             let mut words = words[lane * vocabulary..][..vocabulary].to_vec();
-            tokens[1..=i].iter().for_each(|&t| words[t as usize] += 1);
+            let before = path_rows(trees[lane].path(i as u32)).skip(1);
+            before.for_each(|r| words[tokens[r as usize] as usize] += 1);
             let cells = row * vocabulary..(row + 1) * vocabulary;
             let want = reference::penalize(&logits[cells.clone()], &words, &penalized);
             assert_close("penalized", &got[cells], &want, 1e-6, 1e-6);
@@ -581,16 +591,22 @@ fn a_selection_past_its_scratch_is_refused() {
     assert!(refused(&[]) && refused(&[[0, 1]; 3]));
     assert!(refused(&[[0, 17]]) && refused(&[[0, 0]]) && refused(&[[18, 3]]));
     // Guesses as many as the rows, and draws no more than a draft makes.
-    let refused = |rows: u32, tokens: usize, drawn: usize| {
+    let refused = |rows: u32, tokens: usize, tree: &Tree, drawn: usize| {
         let lanes = [(LaneRows { first: 0, rows }, WARM)];
         let drawn = vec![guess(&[0.0; 64], &[0.0; 64], 0.5); drawn];
         let guesses = [Guesses {
             tokens: &vec![0; tokens],
+            tree,
             drawn: &drawn,
         }];
         let mut graph = CommandGraph::new();
         verify(&mut graph, &device, &logits, &lanes, &guesses, &scratch).is_err()
     };
-    assert!(!refused(8, 8, 7) && !refused(3, 3, 3));
-    assert!(refused(8, 7, 7) && refused(8, 8, 8) && refused(2, 2, 3));
+    let chain = |rows| Tree::chain(rows).unwrap();
+    assert!(!refused(8, 8, &chain(8), 7) && !refused(3, 3, &chain(3), 3));
+    assert!(refused(8, 7, &chain(8), 7) && refused(8, 8, &chain(7), 7));
+    assert!(refused(8, 8, &chain(8), 8) && refused(2, 2, &chain(2), 3));
+    // Draws only follow a chain.
+    let tree = Tree::after(&[0, 0]).unwrap();
+    assert!(!refused(3, 3, &tree, 0) && refused(3, 3, &tree, 1));
 }

@@ -18,7 +18,7 @@ use super::state::{GdnPrefill, GdnStates, GdnStep};
 use super::weights::{HeadWeights, HyperWeights, LayerWeights, MixerWeights, WeightLoader};
 use crate::ops::{
     Block, HyperOps, Input, LinearOps, LinearScratch, MAX_BLOCK_ROWS, MoeScratch, RowsAt, Target,
-    copy_rows, embed_iq4_nl,
+    Tree, copy_rows, embed_iq4_nl,
 };
 use crate::selection::RowMode;
 use crate::{ModelError, Result};
@@ -141,8 +141,8 @@ impl States {
         self.ple.restore(lane, &checkpoint.ple)
     }
 
-    /// Keeps rows of each lane of the last step, a bit each: a path from its
-    /// first row on. `graph` must run after the step's own and before the next
+    /// Keeps rows of each lane of the last step, a bit each: the path to one of
+    /// them. `graph` must run after the step's own and before the next
     /// step's.
     pub fn accept(
         &mut self,
@@ -275,8 +275,9 @@ impl<'a> Model<'a> {
         })
     }
 
-    /// The next step of `lanes`, each of which takes its `tokens`. Until
-    /// [`States::accept`], another step of a lane replaces this one.
+    /// The next step of `lanes`, each of which takes its `tokens`, one after
+    /// another. Until [`States::accept`], another step of a lane replaces this
+    /// one.
     pub fn step(
         &self,
         device: &Device,
@@ -284,12 +285,35 @@ impl<'a> Model<'a> {
         lanes: &[usize],
         tokens: &[&[u32]],
     ) -> Result<Step> {
-        let rows: Vec<u32> = tokens.iter().map(|t| t.len() as u32).collect();
+        let chain = |tokens: &&[u32]| Tree::chain(tokens.len() as u32);
+        let trees: Result<Vec<_>> = tokens.iter().map(chain).collect();
+        self.step_trees(device, states, lanes, tokens, &trees?)
+    }
+
+    /// The same, of tokens that follow one another as each lane's tree has
+    /// them: of any other than a chain in [`RowMode::Independent`] alone.
+    pub fn step_trees(
+        &self,
+        device: &Device,
+        states: &mut States,
+        lanes: &[usize],
+        tokens: &[&[u32]],
+        trees: &[Tree],
+    ) -> Result<Step> {
+        let rows: Vec<u32> = trees.iter().map(Tree::rows).collect();
+        let refused = !rows
+            .iter()
+            .copied()
+            .eq(tokens.iter().map(|t| t.len() as u32));
+        let shared = self.mode == RowMode::Shared;
+        if refused || shared && !trees.iter().all(Tree::is_chain) {
+            return Err(ModelError::Unsupported(format!("trees of {rows:?} rows")));
+        }
         let tokens = tokens.concat();
         self.check_tokens(&tokens)?;
         let block = match self.mode {
             RowMode::Shared => Block::chains(device, &rows)?,
-            RowMode::Independent => Block::rows_apart(device, &rows)?,
+            RowMode::Independent => Block::rows_apart(device, trees)?,
         };
         let table = &self.table;
         Ok(Step {

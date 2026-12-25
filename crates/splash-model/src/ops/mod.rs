@@ -16,10 +16,12 @@ mod normalization;
 mod rope;
 mod sampling;
 mod selector;
+mod tree;
 
 pub(crate) use attention::KvLayer;
 pub use attention::{
-    ATTENTION_PACKED, AttentionScratch, BlockLists, attention_block_lists, attention_rows,
+    ATTENTION_PACKED, AttentionScratch, BlockLists, attention_block_lists, attention_commit,
+    attention_rows,
 };
 pub use block::{Block, MAX_BLOCK_ROWS, MAX_PROMPT_ROWS};
 pub use copy::{RowsAt, copy_rows};
@@ -47,6 +49,7 @@ pub use sampling::{
 pub use selector::{
     CANDIDATES, Columns, Lattice, PROPOSED, SELECTOR_RANK, SelectorScratch, draft_select,
 };
+pub use tree::{Tree, path_rows};
 
 use splash_metal::{Buffer, Dispatch, Grid, PipelineKey, Size3};
 

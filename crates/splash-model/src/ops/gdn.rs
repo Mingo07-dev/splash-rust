@@ -4,7 +4,8 @@
 //! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
 //! runtime/ops/GDN.cpp (`GDN::addDecode` and `GDN::addPrefill`; Apache-2.0; see
 //! NOTICE). Changes: only the shape of 32 value heads, fp32 states and eight
-//! simdgroups.
+//! simdgroups; a decode step's rows are run by a kernel of our own, which gives a
+//! row the same bits in any tree.
 
 use splash_gguf::TensorType;
 use splash_metal::{Buffer, CommandGraph, Device, PipelineKey, Size3, Storage};
@@ -108,7 +109,7 @@ pub fn gdn_decode(
     let to_table = if table.is_some() { "_table16f" } else { "" };
     let wide = if most > NARROW_ROWS { "_r16" } else { "" };
     graph.push(dispatch(
-        PipelineKey::new(format!("verify_gdn_fused{to_table}_vh32_f32{wide}")),
+        PipelineKey::new(format!("verify_gdn_spine{to_table}_vh32_f32{wide}")),
         buffers,
         &params,
         Size3::new(VALUE_HEADS, step.lanes.len() as u32, 1),

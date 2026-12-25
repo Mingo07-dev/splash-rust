@@ -17,28 +17,48 @@ const WIDTH: usize = CANDIDATES as usize;
 /// make the best cuts of a chain.
 const SPREAD: f32 = 1.8;
 
-/// A token of a chain.
+/// A token that may come.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Guess {
     pub token: u32,
-    /// How likely the target keeps it and all before it.
+    /// How likely the target takes it and all before it.
     pub chance: f32,
+    /// Its position, from 0. It follows the best guess of each one before.
+    pub position: usize,
+    /// Whether it is only the next best of its position: none follows it.
+    pub spare: bool,
 }
 
 /// The candidates that follow each other best from the block's first token,
-/// one a position, up to the first of `stops`: past it nothing is kept, and
-/// that it comes the target's row before it says too.
-pub fn greedy_chain(lattice: &Lattice, stops: &[u32]) -> Vec<Guess> {
-    let mut chance = 1.0;
-    let chain = walk(lattice, |tokens, scores| {
-        let place = argmax(scores) as usize;
-        chance *= shares(scores, SPREAD)[place];
-        let token = tokens[place];
-        (place, Guess { token, chance })
+/// one a position, each before the next best that could have come in its place.
+/// None is of `stops`, or follows one: nothing is kept past a stop, and that it
+/// comes the target's row before it says too.
+pub fn greedy_guesses(lattice: &Lattice, stops: &[u32]) -> Vec<Guess> {
+    let (mut chance, mut position) = (1.0, 0);
+    let positions = walk(lattice, |tokens, scores| {
+        let shares = shares(scores, SPREAD);
+        let best = argmax(scores) as usize;
+        let mut others = *scores;
+        others[best] = f32::NEG_INFINITY;
+        let guess = |place: usize, spare| Guess {
+            token: tokens[place],
+            chance: chance * shares[place],
+            position,
+            spare,
+        };
+        let guesses = [guess(best, false), guess(argmax(&others) as usize, true)];
+        chance = guesses[0].chance;
+        position += 1;
+        (best, guesses)
     });
-    chain
-        .take_while(|guess| !stops.contains(&guess.token))
-        .collect()
+    let mut kept = Vec::new();
+    for guesses in positions {
+        kept.extend(guesses.iter().filter(|guess| !stops.contains(&guess.token)));
+        if stops.contains(&guesses[0].token) {
+            break;
+        }
+    }
+    kept
 }
 
 /// A token a position, each drawn from the candidates as they follow the one
@@ -116,9 +136,11 @@ mod tests {
         }
     }
 
+    /// The best guesses' tokens.
     fn tokens(lattice: &Lattice, stops: &[u32]) -> Vec<u32> {
-        let chain = greedy_chain(lattice, stops);
-        chain.iter().map(|guess| guess.token).collect()
+        let guesses = greedy_guesses(lattice, stops);
+        let best = guesses.iter().filter(|guess| !guess.spare);
+        best.map(|guess| guess.token).collect()
     }
 
     #[test]
@@ -141,9 +163,29 @@ mod tests {
     }
 
     #[test]
-    fn the_chain_ends_before_a_stop() {
+    fn beside_each_best_guess_is_the_next_best() {
+        let mut lattice = lattice();
+        // After the first position's best, not after its spare.
+        lattice.edges[WIDTH * WIDTH + 4] = 3.5;
+        lattice.edges[(WIDTH + 1) * WIDTH + 9] = 20.0;
+        let guesses = greedy_guesses(&lattice, &[]);
+        let listed = |guess: &Guess| (guess.position, guess.token, guess.spare);
+        let first: Vec<_> = guesses.iter().take(4).map(listed).collect();
+        let want = [(0, 0, false), (0, 1, true), (1, 100, false), (1, 104, true)];
+        assert_eq!(first, want);
+        assert_eq!(guesses.len(), 2 * PROPOSED as usize);
+        let ratio = guesses[3].chance / guesses[2].chance;
+        assert!((ratio - (-0.5f32 / SPREAD).exp()).abs() < 1e-6);
+    }
+
+    #[test]
+    fn nothing_follows_a_stop() {
         assert_eq!(tokens(&lattice(), &[200, 7]), [0, 100]);
         assert!(tokens(&lattice(), &[0]).is_empty());
+        // What may come in place of a stop is still a guess, a stop never.
+        let guesses = greedy_guesses(&lattice(), &[100, 1]);
+        let kept: Vec<_> = guesses.iter().map(|guess| guess.token).collect();
+        assert_eq!(kept, [0, 101]);
     }
 
     #[test]
@@ -157,9 +199,10 @@ mod tests {
         lattice.logits[WIDTH] = 0.0;
         // Position 2: all alike.
         lattice.logits[2 * WIDTH..3 * WIDTH].fill(0.0);
-        let chain = greedy_chain(&lattice, &[]);
-        let chances: Vec<f32> = chain[..3].iter().map(|guess| guess.chance).collect();
-        assert_eq!(chances, [0.5, 0.5, 0.5 / WIDTH as f32]);
+        let guesses = greedy_guesses(&lattice, &[]);
+        let chances: Vec<f32> = guesses[..6].iter().map(|guess| guess.chance).collect();
+        let last = 0.5 / WIDTH as f32;
+        assert_eq!(chances, [0.5, 0.5, 0.5, 0.0, last, last]);
     }
 
     /// How often each place of position `p` is drawn over many noises, when

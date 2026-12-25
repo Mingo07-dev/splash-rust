@@ -10,6 +10,7 @@
 #include "metal/kernels/common/lane_bindings.h"
 #include "metal/kernels/common/sparse_attention_sgf.h"
 #include "metal/kernels/common/sparse_attention_tile.h"
+#include "metal/kernels/common/verify_tree.h"
 using namespace q8sgf;
 
 // The lane that holds elements (fm, fn) and (fm, fn + 1) of a fragment, fn even: lane_map's inverse.
@@ -17,22 +18,24 @@ inline ushort fragment_lane(uint fm, uint fn) {
   return ushort((fm & 4) << 2 | (fm & 3) << 1 | (fn & 4) << 1 | (fn & 2) >> 1);
 }
 
-// Bindings and grid of attention_bf16_sparse_sgf_kv2_g8_vt with 32 threads a threadgroup; the tree (11) and the row
-// masks (15), which rows apart do not have, are not read. A tile writes the first eight fused rows of its slots, the
-// ones the reduce reads of one row.
+// Bindings and grid of attention_bf16_sparse_sgf_kv2_g8_vt with 32 threads a threadgroup; the row masks (15), which
+// rows apart do not have, are not read. A sequence's first position is its row's own: what the row reads of its block
+// are the tokens of its path, each from the slot of its row. A tile writes the first eight fused rows of its slots,
+// the ones the reduce reads of one row.
 kernel void attention_bf16_sparse_row_kv2_g8_vt(
     device bfloat *queries [[buffer(0)]], device float *partials [[buffer(1)]],
     device float *statistics [[buffer(2)]], device const SplashKvPage *page_table0 [[buffer(3)]],
     device const SplashKvPage *page_table1 [[buffer(4)]], device const SplashKvPage *page_table2 [[buffer(5)]],
     device const SplashKvPage *page_table3 [[buffer(6)]], device const SplashKvPage *page_table4 [[buffer(7)]],
     device const SplashKvPage *page_table5 [[buffer(8)]], device const SplashKvPage *page_table6 [[buffer(9)]],
-    device const SplashKvPage *page_table7 [[buffer(10)]], device const SplashLaneRows *layout [[buffer(12)]],
+    device const SplashKvPage *page_table7 [[buffer(10)]], device const SplashTreeRow *tree [[buffer(11)]],
+    device const SplashLaneRows *layout [[buffer(12)]],
     device const uint *lists [[buffer(13)]], device const uint *counts [[buffer(14)]],
     constant SplashAttentionParams &params [[buffer(16)]], uint3 group [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
   constexpr uint KVHeads = 2, Heads = 8, D = SPLASH_KV_HEAD_DIMENSION;
   constexpr uint TileFusedRows = SPLASH_ATTENTION_TILE_ROWS * Heads;
-  constexpr uint BlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS, PageBlocks = SplashKvPageTokens / BlockTokens;
+  constexpr uint BlockTokens = SPLASH_ATTENTION_BLOCK_TOKENS;
   static_assert(D == 256 && BlockTokens == 4, "the fragment maps' dimensions, and two blocks a lane");
 
   const uint s = splash_attention_sequence_of_tile(params, group.y);
@@ -42,6 +45,8 @@ kernel void attention_bf16_sparse_row_kv2_g8_vt(
       params, sequence, splash_attention_rows(layout, params, s), kv_head, tile_index);
   if (!tile.active || tile.active_rows != 1 || split >= tile.splits) return;
 
+  const SplashTreeRow row = tree[layout[params.first_sequence + s].first];
+  const uint path = row.ancestors, block_begin = tile.first_position - row.depth;
   const uint causal_end = tile.first_position + 1;
   const uint history = splash_sparse_history_blocks(tile.first_position, 1);
   const uint stride = sequence.block_stride, list_index = sequence.block_list + tile_index;
@@ -82,14 +87,16 @@ kernel void attention_bf16_sparse_row_kv2_g8_vt(
       const uint entry = stride ? list[index] : index << SPLASH_ATTENTION_BLOCK_ROW_BITS | 1u;
       const uint block = entry >> SPLASH_ATTENTION_BLOCK_ROW_BITS;
       if (!(entry & 1u) || block >= history) continue;
-      const SplashKvPageTensors<bfloat> page = addressing.page(page_table[block / PageBlocks]);
 #pragma unroll
       for (uint i = 2 * h; i < 2 * h + 2; ++i) {
-        const uint token = page_token(fm, i) % BlockTokens;
-        const ulong at = ulong(block % PageBlocks * BlockTokens + token) * D;
+        const uint position = block * BlockTokens + page_token(fm, i) % BlockTokens;
+        allowed[i] = position < causal_end;
+        const bool of_block = allowed[i] && position >= block_begin;
+        const uint slot = of_block ? block_begin + splash_path_row(path, position - block_begin) : position;
+        const SplashKvPageTensors<bfloat> page = addressing.page(page_table[slot / SplashKvPageTokens]);
+        const ulong at = ulong(slot % SplashKvPageTokens) * D;
         keys[i] = page.keys + at;
         values[i] = page.values + at;
-        allowed[i] = block * BlockTokens + token < causal_end;
       }
     }
 

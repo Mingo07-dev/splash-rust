@@ -3,7 +3,7 @@
 use splash_metal::{Buffer, CommandGraph, Device};
 use splash_model::Result;
 use splash_model::ops::{
-    Guesses, LaneRows, MAX_BLOCK_ROWS, PENALTY_PROMPT, SamplingScratch, verify,
+    Guesses, LaneRows, MAX_BLOCK_ROWS, PENALTY_PROMPT, SamplingScratch, Tree, verify,
 };
 use splash_model::sampling::{Random, Sampling};
 
@@ -99,20 +99,22 @@ impl Sampler {
         self.scratch.token(row)
     }
 
-    /// The tokens chosen after rows from the first on that followed `tokens`,
-    /// as far as each next row followed the one chosen. All but the last are
-    /// taken in with it.
-    pub(crate) fn accept(&self, tokens: &[u32]) -> Result<Vec<u32>> {
-        let mut chosen = Vec::with_capacity(tokens.len());
-        for row in 0..tokens.len() {
-            chosen.push(self.token(row as u32)?);
-            // The next row was a guess: is it what was chosen here?
-            if tokens.get(row + 1) != chosen.last() {
-                break;
+    /// The tokens chosen after the rows of `tree`, one of `tokens` each, from
+    /// the first on as long as a row follows with the one chosen, and the path
+    /// of these rows. All but the last are taken in with it.
+    pub(crate) fn accept(&self, tokens: &[u32], tree: &Tree) -> Result<(Vec<u32>, u32)> {
+        let (mut chosen, mut row) = (Vec::with_capacity(tokens.len()), 0);
+        loop {
+            let token = self.token(row)?;
+            chosen.push(token);
+            // The rows after this one were guesses: is one what was chosen?
+            match tree.after_row(row).find(|&r| tokens[r as usize] == token) {
+                Some(right) => row = right,
+                None => break,
             }
         }
         self.count(&chosen[..chosen.len() - 1])?;
-        Ok(chosen)
+        Ok((chosen, tree.path(row)))
     }
 }
 
@@ -122,7 +124,7 @@ mod tests {
     use splash_model::ops::{CANDIDATES, Lattice, PROPOSED};
 
     use super::*;
-    use crate::speculation::Chain;
+    use crate::speculation::Trial;
 
     const VOCABULARY: usize = 5000;
 
@@ -253,23 +255,25 @@ mod tests {
         // The next tokens after `anchor`, in one cycle.
         let mut cycle = |anchor: u32| {
             sampler.follow(&[anchor]).unwrap();
-            let chain = Chain::new(anchor, &lattice(anchor), sampler.draws(), 6);
-            for (row, &token) in chain.tokens.iter().enumerate() {
+            let draws = sampler.draws().unwrap();
+            let trial = Trial::drawn(anchor, &lattice(anchor), 6, draws).unwrap();
+            for (row, &token) in trial.tokens.iter().enumerate() {
                 let live = logits.view(row * VOCABULARY * 4, LIVE * 4).unwrap();
                 live.write(&shares(token, TARGET).map(f32::ln)).unwrap();
             }
-            let rows = chain.tokens.len() as u32;
+            let rows = trial.tokens.len() as u32;
             let rows = LaneRows { first: 0, rows };
             let guesses = Guesses {
-                tokens: &chain.tokens,
-                drawn: &chain.drawn,
+                tokens: &trial.tokens,
+                tree: &trial.tree,
+                drawn: &trial.drawn,
             };
             let mut graph = CommandGraph::new();
             sampler
                 .select(&mut graph, &device, &logits, rows, Some(guesses))
                 .unwrap();
             device.run(&graph).unwrap();
-            sampler.accept(&chain.tokens).unwrap()
+            sampler.accept(&trial.tokens, &trial.tree).unwrap().0
         };
         let (mut counts, mut cycles) = ([0u32; KINDS.pow(LENGTH as u32)], 0);
         for _ in 0..RUNS {
@@ -318,11 +322,16 @@ mod tests {
         };
         let device = Device::new().unwrap();
         let mut sampler = Sampler::new(&device, VOCABULARY as u32, frequency, 0).unwrap();
-        let mut choose = |fed: &[u32], tokens: &[u32]| {
+        let mut choose = |fed: &[u32], tokens: &[u32], parents: &[u32]| {
             let logits = three([4.0, 3.0, 2.2]).repeat(tokens.len());
             let logits = device.buffer_with(&logits).unwrap();
             let rows = tokens.len() as u32;
-            let guesses = Guesses { tokens, drawn: &[] };
+            let tree = &Tree::after(parents).unwrap();
+            let guesses = Guesses {
+                tokens,
+                tree,
+                drawn: &[],
+            };
             let mut graph = CommandGraph::new();
             sampler.follow(fed).unwrap();
             let rows = LaneRows { first: 0, rows };
@@ -330,11 +339,14 @@ mod tests {
                 .select(&mut graph, &device, &logits, rows, Some(guesses))
                 .unwrap();
             device.run(&graph).unwrap();
-            sampler.accept(tokens).unwrap()
+            sampler.accept(tokens, tree).unwrap()
         };
-        assert_eq!(choose(&[9], &[9]), [1]);
+        assert_eq!(choose(&[9], &[9], &[]), (vec![1], 0b1));
         // As one at a time: 1, 1, 2, 1, 2 and then 3, at 2.2 above 1.75 and 1.5.
-        assert_eq!(choose(&[1], &[1, 1, 2, 3, 1]), [1, 2, 1]);
-        assert_eq!(choose(&[1], &[1, 2, 3]), [2, 3, 1]);
+        let accepted = choose(&[1], &[1, 1, 2, 3, 1], &[0, 1, 2, 3]);
+        assert_eq!(accepted, (vec![1, 2, 1], 0b111));
+        // The last two after the 2 alone, not after the 3 beside it.
+        let accepted = choose(&[1], &[1, 3, 2, 1, 3], &[0, 0, 2, 2]);
+        assert_eq!(accepted, (vec![2, 3, 1], 0b10101));
     }
 }
