@@ -13,5 +13,5 @@ Things the user asked to keep for later.
 
 Missing or left-over work noticed by agents, outside the task they were doing.
 
-- [ ] 2026-12-25 — P9 (Muse Glimmer 1.5) is unblocked: splash-m1 1.9.1-m1.1 (353ce8f3) supports it with its DFlash2 draft, 48 tok/s on M1 Max by its release notes. Needs the user's yes: the GGUF, the new splash-m1, the new pins
+- [ ] 2026-12-25 — P9 (Muse Glimmer 1.5): choose the uncensored build first, then port it (`.agents/plans/2026-12-25-uncensored-builds/plan.md`)
 - [ ] 2026-12-25 — Time M6 on splash-m1 1.9.1-m1.1: its notes give 4-10 % faster single decode than 1.8.2-m1.1 on Qwen4, so our lead over 1.8.2-m1 may be gone

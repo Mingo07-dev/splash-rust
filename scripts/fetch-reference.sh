@@ -7,6 +7,7 @@ set -euo pipefail
 PINS=(
   "incoai-splash-1.8.2|https://github.com/incoai/splash.git|1.8.2|dc47951c3e2b778f3acae00dfd598eaa1be59c1b"
   "paperniuk-splash-1.8.2-m1|https://github.com/paperniuk/splash.git|1.8.2-m1|9fbac1eeda90a5836629f0e8c01a4c333bb0d211"
+  "paperniuk-splash-1.9.1-m1.1|https://github.com/paperniuk/splash.git|1.9.1-m1.1|353ce8f38de175534a11f151dcdd633411feaa04"
 )
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
