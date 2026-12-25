@@ -7,7 +7,7 @@
 
 Objective 1 is met but for the 100 tok/s: decode is above splash-m1 (91.7 against 83.6 on the 20 oracle texts) since 2026-12-25. Missing for 100: about 3 ms of a 37.8 ms cycle, or 3.78 tokens a step instead of 3.49. Every lever of `.agents/plans/2026-12-25-cycle-cost/plan.md` is measured (its "Results"); what is left there is better chances of the guesses, not a cheaper rule.
 
-The MTP head as the draft in long contexts was measured offline and dropped at its gate: +2.6 % simulated, +10 % asked (`.agents/plans/2026-12-25-long-draft/plan.md`, "Results"). The dearer cycles of long contexts were then taken apart (same plan, "Cycle in long contexts"): on the one long text timed with a free GPU they cost about 3.3 ms more than on a short one, spread over many kernels (sparse row attention 1.5, MoE 0.7, five others 0.1-0.4 each), and the attention kernel is within about 0.5 ms of its floor. So the simulated 98 tok/s is not in reach by this way. Done from it: a draft head for Latin scripts, +2-3 % on Italian text. The draft head in 4 bits was measured and dropped: +1.3 % on the 20 texts, -0.4 % on real use, +1 % asked on both (same plan). No measured speed lever is left; the open item is the prompt logits that move with the prefill's chunk size (TODO).
+The MTP head as the draft in long contexts was measured offline and dropped at its gate: +2.6 % simulated, +10 % asked (`.agents/plans/2026-12-25-long-draft/plan.md`, "Results"). The dearer cycles of long contexts were then taken apart (same plan, "Cycle in long contexts"): on the one long text timed with a free GPU they cost about 3.3 ms more than on a short one, spread over many kernels (sparse row attention 1.5, MoE 0.7, five others 0.1-0.4 each), and the attention kernel is within about 0.5 ms of its floor. So the simulated 98 tok/s is not in reach by this way. Done from it: a draft head for Latin scripts, +2-3 % on Italian text. The draft head in 4 bits was measured and dropped: +1.3 % on the 20 texts, -0.4 % on real use, +1 % asked on both (same plan). No measured speed lever is left, and the prompt logits that move with the prefill's chunk size are explained (State).
 
 ## State
 
@@ -18,13 +18,14 @@ The MTP head as the draft in long contexts was measured offline and dropped at i
 - Exact mode (`RowMode::Independent`) is the default of `generate` and `serve`: a row's bits do not depend on its step's other rows (`m6_rows`). The oracle tests keep `RowMode::Shared`, equal to upstream.
 - `splash serve` answers one request at a time and goes on from the last prompt's states. LLMBar has not started it yet: its settings are the user's.
 - The whole suite with the ignored tests takes about 95 min; the long ones are `m6_teacher` (31 min), `m6_needle` (29) and `m6_prefill` (10). `Model::load` takes about 27 GB: one model at a time, LLMBar's included.
+- Prompt logits move with the prefill's chunk size because a sum over a projection's inputs is split in a number of parts that depends on the step's rows: in the prefill projections (`selection.rs`, `linear_tile`) and, below 136 rows, in the attention (`ops/attention.rs`, `sequence_splits`). With both fixed, chunks of 1000, 100 and 80 rows give the logits of one whole chunk, bit for bit (2000 tokens). It is rounding: one bf16 ulp in one value a row of the embeddings moves the logits as much (1.03 against 0.9-1.8, 2048 tokens). Left as it is: fixing the projections' splits alone costs 17 % of the GPU time at 40 rows, 7 % at 128, 0.4 % at 1024, and at 2048 rows the logits already equal upstream's.
 
 Not investigated:
 
 - A residual against the tool above 1024 prompt rows (mean about 1e-4, max 8.9e-4); bit-identical at the lengths tried up to 1024.
 - One-row steps drift from the tool, on dense texts too; two lanes in one step have a mean error of 0.22.
 - The 6.4e-3 state error of one head of layer 0 (`tests/m6_gdn.rs`), within its bound.
-- Prompt logits move by about 1-7 with the prefill's chunk size, at any length; at 2048 rows they equal upstream's. The cause is not verified (MoE or int8 passes suspected).
+- Which operation makes a prefill step of up to 64 rows differ from the same rows in a larger one (up to 2.5 on a logit), once the splits above are fixed.
 - Why splash-m1's server parts from upstream's own tool on 4 of 9 long texts.
 
 `blk.40` (the MTP block) is not loaded; it holds Qwen's current weights within Q5_K rounding.
