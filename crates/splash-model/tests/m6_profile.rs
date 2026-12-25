@@ -27,7 +27,7 @@ const STARTS: [usize; 2] = [200, 6000];
 /// Rows of the verify steps, up to a whole chain's, and those a cycle keeps on
 /// average.
 const ROWS: [usize; 3] = [1, 3, 8];
-const KEPT: u32 = 4;
+const KEPT: usize = 4;
 /// Runs of a graph, of which the fastest counts.
 const RUNS: usize = 5;
 /// Kernels a table lists.
@@ -104,13 +104,13 @@ fn a_cycles_time_by_kernel() {
                 profile(device, &name, |g| model.decode(g, &step, &scratch).unwrap());
             }
             if mode == RowMode::Shared {
-                let passes = draft.scratch(device, &model, MAX_PROMPT_ROWS).unwrap();
+                let passes = draft.scratch(device, MAX_PROMPT_ROWS).unwrap();
                 let rows = &scratch.captures().unwrap().rows;
                 profile(device, &format!("draft after {start}"), |g| {
                     let (mut context, at) = (draft.context(device).unwrap(), start as u32);
                     let context = &mut context;
                     draft
-                        .follow(g, device, context, rows, at, KEPT, &passes)
+                        .follow(g, device, context, rows, at, &ids[start..][..KEPT], &passes)
                         .unwrap();
                     draft
                         .propose(g, device, &model, context, ids[start], &passes)

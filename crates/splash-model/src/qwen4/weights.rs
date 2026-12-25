@@ -6,6 +6,8 @@
 //! NOTICE). Changes: only the fused tensors M6 Cyber stores, each loaded into
 //! a buffer of its own instead of a planned layer image.
 
+use std::ops::Range;
+
 use splash_gguf::{GgufFile, TensorType, TensorView, dequantize_to_vec};
 use splash_metal::{Buffer, CommandGraph, Device, Dispatch, Grid, PipelineKey, Size3, Storage};
 
@@ -85,17 +87,19 @@ impl Planes {
         })
     }
 
-    /// The weights of the outputs from `first` on: whole tiles.
-    pub fn rows_from(&self, first: u32) -> Result<Self> {
-        if !first.is_multiple_of(TILE_ROWS) || first >= self.rows {
+    /// The weights of the outputs in `kept`: whole tiles.
+    pub fn rows_in(&self, kept: Range<u32>) -> Result<Self> {
+        let Range { start, end } = kept;
+        let whole = start.is_multiple_of(TILE_ROWS) && end.is_multiple_of(TILE_ROWS);
+        if !whole || start >= end || end > self.rows {
             return Err(ModelError::Unsupported(format!(
-                "outputs from {first} of {}",
+                "outputs {start} to {end} of {}",
                 self.rows
             )));
         }
         // Each plane holds the tiles in turn, all of one size.
-        let rows = self.rows - first;
-        let at = self.format.layout(first, self.columns);
+        let rows = end - start;
+        let at = self.format.layout(start, self.columns);
         let held = self.format.layout(rows, self.columns);
         let plane1 = self.plane1.as_ref();
         Ok(Self {

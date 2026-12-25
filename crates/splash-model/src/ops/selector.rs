@@ -2,9 +2,9 @@
 //! follow each other scores.
 //!
 //! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
-//! runtime/ops/DraftSelector.cpp (Apache-2.0; see NOTICE). Changes: one lane,
-//! a head of the whole vocabulary; the CPU walks the table the kernels leave,
-//! where upstream's next kernel grows a tree from it.
+//! runtime/ops/DraftSelector.cpp (Apache-2.0; see NOTICE). Changes: one lane;
+//! the CPU walks the table the kernels leave, where upstream's next kernel
+//! grows a tree from it.
 
 use splash_metal::{Buffer, CommandGraph, Device, PipelineKey, Size3, Storage};
 
@@ -36,6 +36,32 @@ struct SelectorParams {
     leading: u32,
     trailing: u32,
     shards: u32,
+}
+
+/// The tokens a logits row has a column for: the first ones, then the last.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Columns {
+    /// How many of the first tokens.
+    pub leading: u32,
+    /// The token of the column after theirs.
+    pub trailing: u32,
+    pub count: u32,
+}
+
+impl Columns {
+    /// Of a whole vocabulary.
+    pub fn all(tokens: u32) -> Self {
+        Self {
+            leading: tokens,
+            trailing: tokens,
+            count: tokens,
+        }
+    }
+
+    pub fn has(&self, token: u32) -> bool {
+        let last = self.trailing + (self.count - self.leading);
+        token < self.leading || (self.trailing..last).contains(&token)
+    }
 }
 
 /// Where the kernels leave a proposal's candidates.
@@ -84,27 +110,27 @@ impl SelectorScratch {
 }
 
 /// Scores the candidates that follow `anchor`, the token of the block's first
-/// row, by the f32 `logits` of its rows and their projected `hidden` ones. A
-/// pair's codebooks have a row for each token before, and for each after.
+/// row, by the f32 `logits` of its rows, those of the tokens `columns`, and
+/// their projected `hidden` ones. A pair's codebooks have a row for each token
+/// before, and for each after.
 pub fn draft_select(
     graph: &mut CommandGraph,
-    logits: &Buffer,
+    (logits, columns): (&Buffer, Columns),
     hidden: &Buffer,
     [predecessor, successor]: [&Floats; 2],
     anchor: u32,
     scratch: &SelectorScratch,
 ) {
-    let vocabulary = successor.rows;
     let mut anchors = [0; MAX_LANES];
     anchors[0] = anchor;
     let params = SelectorParams {
         anchor: anchors,
         lanes: 1,
-        vocabulary,
-        columns: vocabulary,
-        stride: vocabulary,
-        leading: vocabulary,
-        trailing: 0,
+        vocabulary: successor.rows,
+        columns: columns.count,
+        stride: columns.count,
+        leading: columns.leading,
+        trailing: columns.trailing,
         shards: SHARDS,
     };
     let SelectorScratch {

@@ -44,7 +44,9 @@ pub use sampling::{
     Drawn, Guesses, LaneRows, MAX_LANES, PENALTY_COUNT, PENALTY_PROMPT, SamplingScratch, select,
     verify,
 };
-pub use selector::{CANDIDATES, Lattice, PROPOSED, SELECTOR_RANK, SelectorScratch, draft_select};
+pub use selector::{
+    CANDIDATES, Columns, Lattice, PROPOSED, SELECTOR_RANK, SelectorScratch, draft_select,
+};
 
 use splash_metal::{Buffer, Dispatch, Grid, PipelineKey, Size3};
 

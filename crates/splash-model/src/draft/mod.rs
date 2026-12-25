@@ -4,6 +4,7 @@
 mod chain;
 pub mod dimensions;
 mod model;
+mod vocabulary;
 pub mod weights;
 
 pub use chain::{Guess, drawn_chain, greedy_chain};

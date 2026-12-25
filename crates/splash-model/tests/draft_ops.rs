@@ -11,9 +11,10 @@ use common::{BF16_ERROR, assert_close, read_bf16, relative_error, to_bf16};
 use splash_gguf::TensorType;
 use splash_metal::{Buffer, CommandGraph, Device};
 use splash_model::ops::{
-    CANDIDATES, ConvStage, DRAFT_HEAD, DRAFT_HEADS, DRAFT_KV_HEADS, DRAFT_PAIRS, DRAFT_ROWS,
-    DRAFT_WINDOW, DraftAttentionScratch, DraftRing, HeadNorms, PROPOSED, Rotation, SELECTOR_RANK,
-    SelectorScratch, draft_attention, draft_context, draft_conv, draft_rope_tables, draft_select,
+    CANDIDATES, Columns, ConvStage, DRAFT_HEAD, DRAFT_HEADS, DRAFT_KV_HEADS, DRAFT_PAIRS,
+    DRAFT_ROWS, DRAFT_WINDOW, DraftAttentionScratch, DraftRing, HeadNorms, PROPOSED, Rotation,
+    SELECTOR_RANK, SelectorScratch, draft_attention, draft_context, draft_conv, draft_rope_tables,
+    draft_select,
 };
 use splash_model::qwen4::weights::Floats;
 use splash_model::reference::{AttentionHistory, DraftConv, DraftLayer};
@@ -179,13 +180,28 @@ fn a_block_attends_the_last_window_and_its_rows_before() {
 
 #[test]
 fn candidates_are_the_best_logits_and_their_pairs_scored() {
+    candidates_of(Columns::all(5000));
+}
+
+#[test]
+fn candidates_of_a_part_of_the_vocabulary_keep_their_tokens() {
+    candidates_of(Columns {
+        leading: 3000,
+        trailing: 4200,
+        count: 3800,
+    });
+}
+
+/// Checks the candidates by logits of these `columns` of 5000 tokens.
+fn candidates_of(columns: Columns) {
     const VOCABULARY: usize = 5000;
     const RANK: usize = SELECTOR_RANK as usize;
     let device = Device::new().unwrap();
-    let mut logits = noise(ROWS * VOCABULARY, 90, 20.0);
+    let row_width = columns.count as usize;
+    let mut logits = noise(ROWS * row_width, 90, 20.0);
     // A tie for the best: the lower id is first.
-    logits[VOCABULARY + 4000] = 30.0;
-    logits[VOCABULARY + 77] = 30.0;
+    logits[row_width + 3500] = 30.0;
+    logits[row_width + 77] = 30.0;
     let hidden = noise(ROWS * RANK, 91, 1.0);
     let before = noise(VOCABULARY * RANK, 92, 1.0);
     let after = noise(VOCABULARY * RANK, 93, 1.0);
@@ -196,20 +212,26 @@ fn candidates_are_the_best_logits_and_their_pairs_scored() {
     let anchor = 1234;
     run(&device, |g| {
         let codebooks = codebooks.each_ref();
-        draft_select(g, &rows, &projected, codebooks, anchor, &scratch);
+        let rows = (&rows, columns);
+        draft_select(g, rows, &projected, codebooks, anchor, &scratch);
     });
     let lattice = scratch.read().unwrap();
 
+    let token_of = |column: usize| match column as u32 {
+        column if column < columns.leading => column,
+        column => column - columns.leading + columns.trailing,
+    };
     let width = CANDIDATES as usize;
     let mut previous = vec![anchor; width];
     for position in 0..PROPOSED as usize {
-        let row = &logits[(position + 1) * VOCABULARY..][..VOCABULARY];
-        let mut best: Vec<u32> = (0..VOCABULARY as u32).collect();
-        best.sort_by(|&a, &b| row[b as usize].total_cmp(&row[a as usize]).then(a.cmp(&b)));
+        let row = &logits[(position + 1) * row_width..][..row_width];
+        let mut best: Vec<usize> = (0..row_width).collect();
+        best.sort_by(|&a, &b| row[b].total_cmp(&row[a]).then(a.cmp(&b)));
         best.truncate(width);
+        let want: Vec<f32> = best.iter().map(|&column| row[column]).collect();
+        let best: Vec<u32> = best.into_iter().map(token_of).collect();
         let tokens = &lattice.tokens[position * width..][..width];
         assert_eq!(tokens, best, "position {position}");
-        let want: Vec<f32> = best.iter().map(|&t| row[t as usize]).collect();
         assert_eq!(lattice.logits[position * width..][..width], want);
         let hidden = &hidden[(position + 1) * RANK..][..RANK];
         let row = |book: &[f32], token: u32| book[token as usize * RANK..][..RANK].to_vec();

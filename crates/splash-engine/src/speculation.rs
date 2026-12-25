@@ -27,17 +27,12 @@ pub(crate) struct Speculation<'a> {
 }
 
 impl<'a> Speculation<'a> {
-    /// Nothing read yet, for steps of up to `rows` rows of `model`.
-    pub(crate) fn new(
-        device: &Device,
-        model: &Model<'_>,
-        draft: &'a Draft,
-        rows: u32,
-    ) -> Result<Self> {
+    /// Nothing read yet, for steps of up to `rows` rows.
+    pub(crate) fn new(device: &Device, draft: &'a Draft, rows: u32) -> Result<Self> {
         Ok(Self {
             draft,
             context: draft.context(device)?,
-            scratch: draft.scratch(device, model, rows)?,
+            scratch: draft.scratch(device, rows)?,
         })
     }
 
@@ -51,21 +46,28 @@ impl<'a> Speculation<'a> {
         self.context.restore(checkpoint)
     }
 
-    /// Reads the first `rows` rows of `step`, which `scratch` captured.
+    /// Reads the first rows of `step`, those of `tokens`, which `scratch` captured.
     pub(crate) fn follow(
         &mut self,
         graph: &mut CommandGraph,
         device: &Device,
         scratch: &Scratch,
         step: &Step,
-        rows: u32,
+        tokens: &[u32],
     ) -> Result<()> {
         let captures = scratch.captures();
         let captures = captures.ok_or(ModelError::Unsupported("a draft without rows".into()))?;
         let start = step.kv.lanes[0].committed;
         let (context, captured) = (&mut self.context, &captures.rows);
-        self.draft
-            .follow(graph, device, context, captured, start, rows, &self.scratch)
+        self.draft.follow(
+            graph,
+            device,
+            context,
+            captured,
+            start,
+            tokens,
+            &self.scratch,
+        )
     }
 
     /// The candidates to come after `anchor`, itself after all that was read.

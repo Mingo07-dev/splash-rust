@@ -39,9 +39,9 @@ pub struct Sequence<'a> {
     sampler: Sampler,
     /// Tokens it has room for.
     room: u32,
-    /// The last decode step and how many of its rows count: the next graph
-    /// puts them in the states.
-    stepped: Option<(Step, u32)>,
+    /// The last decode step and the tokens of its first rows, those that count:
+    /// the next graph puts them in the states.
+    stepped: Option<(Step, Vec<u32>)>,
     /// The draft of every prompt's speculation.
     draft: Option<&'a Draft>,
     speculation: Option<Speculation<'a>>,
@@ -90,7 +90,7 @@ impl<'a> Sequence<'a> {
             .model
             .capturing(self.device, self.scratch, layers, rows)?;
         self.draft = Some(draft);
-        self.speculation = Some(Speculation::new(self.device, self.model, draft, rows)?);
+        self.speculation = Some(Speculation::new(self.device, draft, rows)?);
         Ok(self)
     }
 
@@ -112,7 +112,7 @@ impl<'a> Sequence<'a> {
         let Some((tokens, copy)) = self.prefix.resume(prompt) else {
             self.states.reset()?;
             let rows = step_rows(self.room);
-            let speculation = |draft| Speculation::new(device, model, draft, rows);
+            let speculation = |draft| Speculation::new(device, draft, rows);
             self.speculation = self.draft.map(speculation).transpose()?;
             return Ok(0);
         };
@@ -231,8 +231,7 @@ impl<'a> Sequence<'a> {
         self.model.decode(&mut graph, &step, &self.scratch)?;
         // The draft reads every row: any of them may be in a copy's window.
         if let Some(speculation) = &mut self.speculation {
-            let rows = tokens.len() as u32;
-            speculation.follow(&mut graph, device, &self.scratch, &step, rows)?;
+            speculation.follow(&mut graph, device, &self.scratch, &step, tokens)?;
         }
         if left == 0 {
             let row = LaneRows { first: 0, rows: 1 };
@@ -264,20 +263,20 @@ impl<'a> Sequence<'a> {
                 .select(&mut graph, device, &self.scratch.logits, rows, guesses)?;
         }
         device.run(&graph)?;
-        self.stepped = Some((step, tokens.len() as u32));
+        self.stepped = Some((step, tokens.to_vec()));
         Ok(())
     }
 
     /// Puts what counts of the last decode step in the states, and in what the
     /// draft reads.
     fn commit(&mut self, graph: &mut CommandGraph) -> Result<()> {
-        let Some((step, rows)) = self.stepped.take() else {
+        let Some((step, tokens)) = self.stepped.take() else {
             return Ok(());
         };
-        let path = (1 << rows) - 1;
+        let path = (1 << tokens.len()) - 1;
         self.states.accept(self.device, graph, &step, &[path])?;
         match &mut self.speculation {
-            Some(draft) => draft.follow(graph, self.device, &self.scratch, &step, rows),
+            Some(draft) => draft.follow(graph, self.device, &self.scratch, &step, &tokens),
             None => Ok(()),
         }
     }
@@ -304,8 +303,8 @@ impl<'a> Sequence<'a> {
             Some(guesses),
         )?;
         let chosen = self.sampler.accept(&chain.tokens)?;
-        if let Some((_, rows)) = &mut self.stepped {
-            *rows = chosen.len() as u32;
+        if let Some((_, tokens)) = &mut self.stepped {
+            tokens.truncate(chosen.len());
         }
         Ok(chosen)
     }

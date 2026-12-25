@@ -9,6 +9,7 @@ use std::path::Path;
 use splash_metal::{Buffer, CommandGraph, Device};
 
 use super::DraftDimensions;
+use super::vocabulary::{DraftHead, WINDOW, narrowest};
 use super::weights::{ConvWeights, DraftLayerWeights, DraftWeights};
 use crate::ops::{
     ConvStage, DRAFT_PAIRS, DRAFT_ROWS, DRAFT_WINDOW, DraftAttentionScratch, DraftRing, HeadNorms,
@@ -27,6 +28,8 @@ pub struct Draft {
     pub weights: DraftWeights,
     /// The key and value rows of each layer's packed projection.
     context_kv: Vec<Planes>,
+    /// The target's head over parts of the vocabulary, the smallest first.
+    heads: Vec<DraftHead>,
     inverse_frequencies: Buffer,
     linear: LinearOps,
 }
@@ -37,12 +40,14 @@ pub struct DraftContext {
     pub rings: Vec<DraftRing>,
     /// Tokens before the next proposal's first row.
     length: u32,
+    /// The last of them, as many as choose its vocabulary.
+    recent: Vec<u32>,
 }
 
 /// What the passes of one graph share, and the candidates it leaves.
 pub struct DraftScratch {
     pub selector: SelectorScratch,
-    /// f32 logits of a proposal's rows.
+    /// f32 logits of a proposal's rows, of the tokens it was made from.
     pub logits: Buffer,
     /// Rows of the target its passes take at once.
     context_rows: u32,
@@ -86,6 +91,7 @@ pub struct DraftCheckpoint {
     /// Keys and values by layer.
     rings: Vec<[Vec<u8>; 2]>,
     length: u32,
+    recent: Vec<u32>,
 }
 
 impl DraftContext {
@@ -100,6 +106,7 @@ impl DraftContext {
         Ok(DraftCheckpoint {
             rings: self.rings.iter().map(copy).collect::<Result<_>>()?,
             length: self.length,
+            recent: self.recent.clone(),
         })
     }
 
@@ -109,6 +116,7 @@ impl DraftContext {
             ring.values.write(values)?;
         }
         self.length = checkpoint.length;
+        self.recent.clone_from(&checkpoint.recent);
         Ok(())
     }
 }
@@ -122,8 +130,9 @@ impl Draft {
         let layers = weights.layers.iter();
         Ok(Self {
             context_kv: layers
-                .map(|l| l.qkv.rows_from(queries))
+                .map(|l| l.qkv.rows_in(queries..l.qkv.rows))
                 .collect::<Result<_>>()?,
+            heads: DraftHead::of(&target.head.output)?,
             inverse_frequencies: device.buffer_with(&dims.inverse_frequencies())?,
             linear: LinearOps {
                 cores: device.capabilities().gpu_cores,
@@ -140,12 +149,13 @@ impl Draft {
         Ok(DraftContext {
             rings: rings.collect::<Result<_>>()?,
             length: 0,
+            recent: Vec::new(),
         })
     }
 
     /// Scratch for proposals, and for passes of up to `rows` of the target's
     /// rows.
-    pub fn scratch(&self, device: &Device, target: &Model<'_>, rows: u32) -> Result<DraftScratch> {
+    pub fn scratch(&self, device: &Device, rows: u32) -> Result<DraftScratch> {
         let d = &self.dims;
         let held = Rows { device, rows };
         let block = Rows {
@@ -156,15 +166,16 @@ impl Draft {
         let kv = |planes| (self.linear, vec![planes], 2 * self.kv_width());
         let context = context.into_iter().chain(self.context_kv.iter().map(kv));
         let context_linear = linear_scratch(device, context, rows)?;
-        let head = [&target.head.output, &self.weights.selector.hidden];
         let layers = self.weights.layers.iter().flat_map(|l| {
             let (attention, mlp) = (&l.attention_conv.kernel, &l.mlp_conv.kernel);
             let MlpWeights { gate, up, down } = &l.mlp;
             [attention, &l.qkv, &l.output, mlp, gate, up, down]
         });
         let proposal = layers
-            .chain(head)
+            .chain([&self.weights.selector.hidden])
             .map(|planes| (self.linear, vec![planes], planes.rows));
+        let heads = self.heads.iter();
+        let heads = heads.map(|h| (self.linear, h.segments(), h.columns.count));
         Ok(DraftScratch {
             selector: SelectorScratch::new(device)?,
             logits: block.f32(d.vocabulary)?,
@@ -183,7 +194,7 @@ impl Draft {
             branch: block.bf16(d.hidden)?,
             selected: block.bf16(d.selector_rank)?,
             context_linear,
-            linear: linear_scratch(device, proposal, DRAFT_ROWS)?,
+            linear: linear_scratch(device, proposal.chain(heads), DRAFT_ROWS)?,
         })
     }
 
@@ -191,8 +202,8 @@ impl Draft {
         self.dims.kv_heads * self.dims.head
     }
 
-    /// Takes in the target's `rows` first captured rows, those of the tokens
-    /// from `start` on. A proposal reads the last [`DRAFT_WINDOW`] tokens
+    /// Takes in the target's first `captured` rows, those of `tokens`, the first
+    /// of them at `start`. A proposal reads the last [`DRAFT_WINDOW`] tokens
     /// before it: these must have been taken in, older ones need not.
     #[allow(clippy::too_many_arguments)]
     pub fn follow(
@@ -202,9 +213,10 @@ impl Draft {
         context: &mut DraftContext,
         captured: &Buffer,
         start: u32,
-        rows: u32,
+        tokens: &[u32],
         scratch: &DraftScratch,
     ) -> Result<()> {
+        let rows = tokens.len() as u32;
         if rows > scratch.context_rows.min(DRAFT_WINDOW) {
             let pass = format!("a draft's pass of {rows} rows over its scratch's");
             return Err(ModelError::Unsupported(pass));
@@ -237,6 +249,9 @@ impl Draft {
             draft_context(graph, packed, norm, rotation, ring, start, rows);
         }
         context.length = start + rows;
+        context.recent.extend_from_slice(tokens);
+        let old = context.recent.len().saturating_sub(WINDOW - 1);
+        context.recent.drain(..old);
         Ok(())
     }
 
@@ -270,10 +285,19 @@ impl Draft {
         } = scratch;
         let selector = &self.weights.selector;
         rms_norm(graph, hidden, &self.weights.norm, normed, DRAFT_ROWS);
-        let head = &target.head.output;
-        self.project(graph, head, normed, Target::f32(logits, head.rows), scratch)?;
+        let head = narrowest(&self.heads, &context.recent, anchor);
+        let head = head.ok_or_else(|| ModelError::Unsupported(format!("the token {anchor}")))?;
+        head.project(
+            graph,
+            self.linear,
+            normed,
+            logits,
+            DRAFT_ROWS,
+            &scratch.linear,
+        )?;
         self.project_rows(graph, &selector.hidden, normed, selected, scratch)?;
         let pairs = [&selector.predecessor, &selector.successor];
+        let logits = (logits, head.columns);
         draft_select(graph, logits, selected, pairs, anchor, &scratch.selector);
         Ok(())
     }

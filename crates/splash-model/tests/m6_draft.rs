@@ -182,7 +182,7 @@ fn propose(
     m6: &M6,
     (model, draft): (&Model, &Draft),
     captured: &Buffer,
-    rows: usize,
+    tokens: &[u32],
     anchor: u32,
     scratch: &DraftScratch,
 ) -> Lattice {
@@ -190,15 +190,7 @@ fn propose(
     let mut context = draft.context(device).unwrap();
     m6.run(|graph| {
         draft
-            .follow(
-                graph,
-                device,
-                &mut context,
-                captured,
-                0,
-                rows as u32,
-                scratch,
-            )
+            .follow(graph, device, &mut context, captured, 0, tokens, scratch)
             .unwrap();
         draft
             .propose(graph, device, model, &context, anchor, scratch)
@@ -221,7 +213,7 @@ fn the_draft_proposes_upstreams_tokens() {
     let scratch = model
         .capturing(device, scratch, &dims.captured_layers, MAX_PROMPT_ROWS)
         .unwrap();
-    let passes = draft.scratch(device, &model, MAX_PROMPT_ROWS).unwrap();
+    let passes = draft.scratch(device, MAX_PROMPT_ROWS).unwrap();
     let ids = words("long/ids.u32", u32::from_le_bytes);
     let width = dims.captured_layers.len() * dims.hidden as usize;
     for start in STARTS {
@@ -244,14 +236,14 @@ fn the_draft_proposes_upstreams_tokens() {
         assert_eq!(anchor, ids[start]);
         let both = (&model, &draft);
         let theirs = device.buffer_with(&theirs).unwrap();
-        let proposed = propose(&m6, both, &theirs, start, anchor, &passes);
+        let proposed = propose(&m6, both, &theirs, &ids[..start], anchor, &passes);
         assert_agrees(
             &format!("after {start}, its rows"),
             &proposed,
             &lattice,
             0.0,
         );
-        let own = propose(&m6, both, ours, start, anchor, &passes);
+        let own = propose(&m6, both, ours, &ids[..start], anchor, &passes);
         assert_agrees(&format!("after {start}, our rows"), &own, &lattice, 0.0);
 
         if start == REFERENCE_START {
