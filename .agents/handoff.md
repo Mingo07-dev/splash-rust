@@ -32,6 +32,5 @@ Not investigated:
 .:
 - Branch: `dev` and `main` at the same commit, both ahead of GitHub (400cacc): pushing is left to the user
 - Uncommitted: nothing
-- 3.3 GB of scratch dumps in the gitignored `target/exp/use/mtp`, no longer needed
 
 reference/ clones: untouched, clean.
