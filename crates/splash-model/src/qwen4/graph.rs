@@ -17,8 +17,8 @@ use super::ple::{PleCheckpoint, PleStates, PleStep, PleTable};
 use super::state::{GdnPrefill, GdnStates, GdnStep};
 use super::weights::{HeadWeights, HyperWeights, LayerWeights, MixerWeights, WeightLoader};
 use crate::ops::{
-    Block, HyperOps, Input, LinearOps, LinearScratch, MAX_BLOCK_ROWS, MoeScratch, RowsAt, Target,
-    Tree, copy_rows, embed_iq4_nl,
+    Block, HyperOps, Input, InputTable, LinearOps, LinearScratch, MAX_BLOCK_ROWS, MoeScratch,
+    RowsAt, Target, Tree, copy_rows, embed_iq4_nl,
 };
 use crate::selection::RowMode;
 use crate::{ModelError, Result};
@@ -410,7 +410,7 @@ impl<'a> Model<'a> {
         }
         let combines = index > 0 && self.defers_combine(index - 1);
         // The rows the mixer reads, and its first projection's table of them.
-        let mix = |graph: &mut CommandGraph, table: Option<&LinearScratch>| {
+        let mix = |graph: &mut CommandGraph, table: Option<InputTable<'_>>| {
             let mix = self.mix(&layer.mixer_hyper);
             mix.decode(graph, rows, residual, combines, mixed, table, &scratch.mix)?;
             if let Some(captures) = scratch.captures.as_ref().filter(|_| step.captured) {
@@ -527,8 +527,7 @@ impl<'a> Model<'a> {
         };
         let combines = self.defers_combine(self.layers.len() - 1);
         let (linear, output) = (self.linear(), [&self.head.output]);
-        let tabulated = linear.takes_table(&output, rows)?;
-        let table = tabulated.then_some(&scratch.head);
+        let table = linear.input_table(&output, rows, &scratch.head)?;
         self.mix(&self.head.hyper).decode(
             graph,
             rows,
@@ -541,7 +540,7 @@ impl<'a> Model<'a> {
         linear.project(
             graph,
             &output,
-            Input::tabulated_or(tabulated, mixed),
+            Input::tabulated_or(table.is_some(), mixed),
             Target::f32(&scratch.logits, self.dims.vocabulary),
             rows,
             &scratch.head,

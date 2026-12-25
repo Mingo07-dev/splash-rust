@@ -32,12 +32,14 @@ pub use draft::{
 };
 pub use embedding::embed_iq4_nl;
 pub use gdn::{GdnPrefillScratch, PACKED_STRIDE, gdn_decode, gdn_prefill};
-pub use hyper::{HyperMix, HyperOps, HyperScratch};
+pub use hyper::{FusedScratch, HyperMix, HyperOps, HyperScratch};
 pub use indexer::{
     SelectionScratch, indexer_commit, indexer_pool, indexer_project, indexer_project_pool,
     indexer_prompt, indexer_select, indexer_select_rows, prompt_score_rows,
 };
-pub use linear::{Input, LinearOps, LinearScratch, ScratchSize, Target, float_projection};
+pub use linear::{
+    Input, InputTable, LinearOps, LinearScratch, ScratchSize, Target, float_projection,
+};
 pub use moe::{MoePlan, MoeScratch, moe_combine, moe_experts, moe_route};
 pub use ngram::{ngram_commit, ngram_convolution, ngram_gate};
 pub use normalization::rms_norm;

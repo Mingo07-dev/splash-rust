@@ -89,10 +89,21 @@ impl M6 {
         dtype: TensorType,
         stride: u32,
     ) -> Vec<f32> {
-        let ops = LinearOps {
-            cores: self.device.capabilities().gpu_cores,
-            mode: RowMode::Shared,
-        };
+        self.project_in(RowMode::Shared, segments, input, rows, dtype, stride)
+    }
+
+    /// [`Self::project_apart`] on the tiles of `mode`.
+    pub fn project_in(
+        &self,
+        mode: RowMode,
+        segments: &[&Planes],
+        input: &[f32],
+        rows: u32,
+        dtype: TensorType,
+        stride: u32,
+    ) -> Vec<f32> {
+        let cores = self.device.capabilities().gpu_cores;
+        let ops = LinearOps { cores, mode };
         let outputs: usize = segments.iter().map(|s| s.rows as usize).sum();
         let lanes = rows.next_multiple_of(8) as usize;
         let mut padded = input.to_vec();

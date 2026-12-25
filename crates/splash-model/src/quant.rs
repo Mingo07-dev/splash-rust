@@ -29,17 +29,21 @@ pub struct QuantFormat {
     pub meta_groups: u32,
     /// Whether the register decode tile takes the format.
     pub register: bool,
+    /// Whether that tile reads sums of its inputs, for a zero point or a bias.
+    pub sums: bool,
+    /// Whether the wide decode tile takes the format.
+    pub wide: bool,
 }
 
 #[rustfmt::skip]
 const FORMATS: [QuantFormat; 7] = [
-    QuantFormat { id: 0,  dtype: Some(TensorType::Q4_K),   name: "q4k",   plane0: 16, plane1: 0, meta: 16, meta_groups: 8, register: true },
-    QuantFormat { id: 2,  dtype: Some(TensorType::IQ4_NL), name: "iq4nl", plane0: 16, plane1: 0, meta: 2,  meta_groups: 1, register: true },
-    QuantFormat { id: 3,  dtype: Some(TensorType::Q5_K),   name: "q5k",   plane0: 16, plane1: 4, meta: 16, meta_groups: 8, register: true },
-    QuantFormat { id: 4,  dtype: Some(TensorType::Q6_K),   name: "q6k",   plane0: 16, plane1: 8, meta: 20, meta_groups: 8, register: true },
-    QuantFormat { id: 6,  dtype: Some(TensorType::Q8_0),   name: "q80",   plane0: 32, plane1: 0, meta: 2,  meta_groups: 1, register: true },
-    QuantFormat { id: 41, dtype: Some(TensorType::BF16),   name: "bf16",  plane0: 64, plane1: 0, meta: 4,  meta_groups: 8, register: true },
-    QuantFormat { id: 42, dtype: Some(TensorType::F16),    name: "f16",   plane0: 64, plane1: 0, meta: 4,  meta_groups: 8, register: false },
+    QuantFormat { id: 0,  dtype: Some(TensorType::Q4_K),   name: "q4k",   plane0: 16, plane1: 0, meta: 16, meta_groups: 8, register: true, sums: true, wide: false },
+    QuantFormat { id: 2,  dtype: Some(TensorType::IQ4_NL), name: "iq4nl", plane0: 16, plane1: 0, meta: 2,  meta_groups: 1, register: true, sums: false, wide: false },
+    QuantFormat { id: 3,  dtype: Some(TensorType::Q5_K),   name: "q5k",   plane0: 16, plane1: 4, meta: 16, meta_groups: 8, register: true, sums: true, wide: false },
+    QuantFormat { id: 4,  dtype: Some(TensorType::Q6_K),   name: "q6k",   plane0: 16, plane1: 8, meta: 20, meta_groups: 8, register: true, sums: true, wide: false },
+    QuantFormat { id: 6,  dtype: Some(TensorType::Q8_0),   name: "q80",   plane0: 32, plane1: 0, meta: 2,  meta_groups: 1, register: true, sums: false, wide: true },
+    QuantFormat { id: 41, dtype: Some(TensorType::BF16),   name: "bf16",  plane0: 64, plane1: 0, meta: 4,  meta_groups: 8, register: true, sums: false, wide: false },
+    QuantFormat { id: 42, dtype: Some(TensorType::F16),    name: "f16",   plane0: 64, plane1: 0, meta: 4,  meta_groups: 8, register: false, sums: false, wide: true },
 ];
 
 /// Groups of 64 weights in 4-bit steps of a scale over a bias, both bf16
@@ -53,6 +57,8 @@ pub static AFFINE4: QuantFormat = QuantFormat {
     meta: 4,
     meta_groups: 2,
     register: true,
+    sums: true,
+    wide: false,
 };
 
 /// Byte lengths of an image's sections.

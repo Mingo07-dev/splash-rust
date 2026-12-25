@@ -9,7 +9,7 @@ mod common;
 
 use common::*;
 use splash_gguf::TensorType;
-use splash_metal::{CommandGraph, Device, Storage};
+use splash_metal::{Buffer, CommandGraph, Device, Storage};
 use splash_model::float::bf16_round;
 use splash_model::ops::{
     HyperMix, HyperOps, HyperScratch, Input, LinearOps, LinearScratch, PACKED_STRIDE, TARGET_PAIRS,
@@ -17,13 +17,15 @@ use splash_model::ops::{
 };
 use splash_model::qwen4::Dimensions;
 use splash_model::qwen4::dimensions::QWEN4_35B;
+use splash_model::qwen4::layers::{MixLayer, Residual};
 use splash_model::qwen4::weights::{Floats, HyperWeights, MixerWeights, Planes};
 use splash_model::reference;
 use splash_model::selection::RowMode;
 
 const STREAMS: usize = 4;
 
-/// Projects 1 to 130 rows through every tile and checks some of the outputs.
+/// Projects 1 to 130 rows through every tile and checks some of the outputs,
+/// and that of independent rows none depends on how many there are.
 fn check_planes(m6: &M6, name: &str, weights: &Planes, stored_row: impl Fn(usize) -> usize) {
     let (outputs, columns) = (weights.rows as usize, weights.columns as usize);
     let checked: Vec<usize> = (0..outputs).step_by((outputs / 300).max(1) | 1).collect();
@@ -41,6 +43,18 @@ fn check_planes(m6: &M6, name: &str, weights: &Planes, stored_row: impl Fn(usize
             );
             let got = m6.project(&[weights], &input, rows, dtype);
             assert_projects(&label, &got, &input, dense, outputs, &checked, rounding);
+            if rows > 32 {
+                continue;
+            }
+            let mode = RowMode::Independent;
+            let own = |input: &[f32], rows| {
+                m6.project_in(mode, &[weights], input, rows, dtype, weights.rows)
+            };
+            let got = own(&input, rows);
+            let label = format!("{label}, independent");
+            assert_projects(&label, &got, &input, dense, outputs, &checked, rounding);
+            let last = own(&input[input.len() - columns..], 1);
+            assert!(got.ends_with(&last), "{label}: the last row by itself");
         }
     }
 }
@@ -121,8 +135,23 @@ fn segments_of_one_input_are_written_side_by_side() {
         // Other K splits round otherwise.
         assert_close(&format!("{rows} rows"), &fused, &want, 1e-3, 1e-3);
         // The distance between the rows changes no bit.
-        let apart = m6.project_apart(&segments, &input, rows, TensorType::F32, PACKED_STRIDE);
+        let project =
+            |mode, stride| m6.project_in(mode, &segments, &input, rows, TensorType::F32, stride);
+        let apart = project(RowMode::Shared, PACKED_STRIDE);
         assert!(apart == fused, "{rows} rows, {PACKED_STRIDE} apart");
+        let fused = project(RowMode::Independent, segments.iter().map(|s| s.rows).sum());
+        assert_close(
+            &format!("{rows} independent rows"),
+            &fused,
+            &want,
+            1e-3,
+            1e-3,
+        );
+        let apart = project(RowMode::Independent, PACKED_STRIDE);
+        assert!(
+            apart == fused,
+            "{rows} independent rows, {PACKED_STRIDE} apart"
+        );
     }
 }
 
@@ -368,6 +397,109 @@ fn hyper_connections_match_the_reference_step_by_step() {
         ("output_hc_down.weight", &head.hyper.down),
     ] {
         check_planes(&m6, name, weights, |r| r);
+    }
+}
+
+/// A mix's last weights, streams and output, in bits.
+#[derive(Debug, PartialEq)]
+struct Mixed {
+    weights: Vec<f32>,
+    streams: Vec<f32>,
+    output: Vec<f32>,
+}
+
+/// Runs a mix of `rows` rows with its combine. Also projects its output by
+/// `next`, from the table the mix filled, against the projection of the rows.
+fn mix(m6: &M6, mode: RowMode, weights: &HyperWeights, next: &Planes, rows: usize) -> Mixed {
+    let width = STREAMS * HIDDEN;
+    let cores = m6.device.capabilities().gpu_cores;
+    let layer = MixLayer {
+        weights,
+        hyper: HyperOps {
+            rank: QWEN4_35B.hyper_rank,
+            cores,
+        },
+        linear: LinearOps { cores, mode },
+    };
+    let held = rows.next_multiple_of(8);
+    let last: Vec<f32> = (0..held * STREAMS)
+        .map(|i| 0.3 + 0.1 * (i % 7) as f32)
+        .collect();
+    let residual = Residual {
+        streams: m6.device.buffer_with(&sample(held, width, 2.0)).unwrap(),
+        weights: m6.device.buffer_with(&last).unwrap(),
+        branch: m6
+            .device
+            .buffer_with(&to_bf16(&sample(held, HIDDEN, 1.0)))
+            .unwrap(),
+    };
+    let count = rows as u32;
+    let scratch = MixLayer::scratch(&[layer], &m6.device, count).unwrap();
+    let size = layer.linear.scratch_size(&[next], next.rows, count);
+    let linear = LinearScratch::new(&m6.device, size.unwrap()).unwrap();
+    let table = layer.linear.input_table(&[next], count, &linear).unwrap();
+    let output = m6.bf16(held * HIDDEN);
+    let projected = [(); 2].map(|()| m6.bf16(held * next.rows as usize));
+    m6.run(|g| {
+        layer
+            .decode(g, count, &residual, true, &output, table, &scratch)
+            .unwrap();
+        let inputs = [
+            Input::tabulated_or(table.is_some(), &output),
+            Input::Rows(&output),
+        ];
+        for (input, projected) in inputs.into_iter().zip(&projected) {
+            let target = Target::bf16(projected, next.rows);
+            layer
+                .linear
+                .project(g, &[next], input, target, count, &linear)
+                .unwrap();
+        }
+    });
+    let [tabulated, plain] = projected.map(|p| read_bf16(&p)[..rows * next.rows as usize].to_vec());
+    assert_eq!(tabulated, plain, "{rows} rows: the next projection's table");
+    let first = |buffer: &Buffer, columns: usize| {
+        let mut values: Vec<f32> = buffer.read().unwrap();
+        values.truncate(rows * columns);
+        values
+    };
+    Mixed {
+        weights: first(&residual.weights, STREAMS),
+        streams: first(&residual.streams, width),
+        output: read_bf16(&output)[..rows * HIDDEN].to_vec(),
+    }
+}
+
+#[test]
+#[ignore = "needs the M6 GGUF (SPLASH_RUST_M6_GGUF)"]
+fn fused_mixes_agree_with_the_separate_kernels_whatever_their_rows() {
+    let m6 = M6::open();
+    let layer = m6.loader().layer(1).unwrap();
+    let head = m6.loader().head().unwrap();
+    let MixerWeights::Gdn(gdn) = &layer.mixer else {
+        panic!("layer 1 is a GDN layer")
+    };
+    for (stem, weights, next) in [
+        ("blk.1.hc_attn", &layer.mixer_hyper, &gdn.qkv),
+        ("blk.1.hc_ffn", &layer.moe_hyper, &gdn.qkv),
+        ("output_hc", &head.hyper, &head.output),
+    ] {
+        assert!(HyperOps::fuses(weights, 32), "{stem}");
+        let all = mix(&m6, RowMode::Independent, weights, next, 32);
+        let want = mix(&m6, RowMode::Shared, weights, next, 32);
+        assert_eq!(all.streams, want.streams, "{stem}");
+        assert_close(stem, &all.weights, &want.weights, 1e-4, 1e-5);
+        // The separate kernels round the normalized streams, the low rank and
+        // the gates as these do: only the order of the sums differs.
+        assert_close(stem, &all.output, &want.output, 3.0 * BF16_ERROR, 1e-3);
+        for rows in [1, 2, 3, 8, 9, 17] {
+            let some = mix(&m6, RowMode::Independent, weights, next, rows);
+            let label = format!("{stem}, {rows} rows");
+            assert_eq!(some.weights, all.weights[..rows * STREAMS], "{label}");
+            let width = STREAMS * HIDDEN;
+            assert_eq!(some.streams, all.streams[..rows * width], "{label}");
+            assert_eq!(some.output, all.output[..rows * HIDDEN], "{label}");
+        }
     }
 }
 

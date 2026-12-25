@@ -4,7 +4,7 @@
 //! runtime/ops/KernelSelection.cpp (Apache-2.0; see NOTICE). Changes: only the
 //! Apple7/8 choices, and past 32 rows only the one for prompts.
 
-use crate::quant::{QuantFormat, TILE_ROWS};
+use crate::quant::{GROUP, QuantFormat, TILE_ROWS};
 
 /// Rows the column tile takes.
 pub const COLUMN_ROWS: u32 = 2;
@@ -16,6 +16,10 @@ pub const LANE_ROWS: u32 = 8;
 pub const PREFILL_ROWS: u32 = 64;
 /// The inputs a K split of the MMA tile must keep whole.
 const MMA_UNIT: u32 = 32;
+/// The fewest outputs and inputs of the wide tile, and the bytes of weights an
+/// input is read by where it is fastest (measured on an M1 Max).
+const WIDE_LEAST: u32 = 2048;
+const WIDE_SPREAD: u32 = 16_384;
 
 /// Whether the rows of a step may sum in an order that depends on how many they
 /// are.
@@ -75,8 +79,18 @@ pub enum LinearTile {
     Register { lanes: u32, splits: u32 },
     /// `gguf_decode_mma_*`: the same, for the formats the register tile refuses.
     Mma { lanes: u32, splits: u32 },
+    /// Four fragments of eight columns a simdgroup, on the register tile's
+    /// table: of our own, so only where rows are independent.
+    Wide { lanes: u32, splits: u32 },
     /// `gguf_prefill_mma_*`: a prompt's rows in `tiles` of [`PREFILL_ROWS`].
     Prefill { tiles: u32, splits: u32 },
+}
+
+impl LinearTile {
+    /// Whether the tile reads its input from the F32 table.
+    pub fn reads_table(self) -> bool {
+        matches!(self, Self::Register { .. } | Self::Wide { .. })
+    }
 }
 
 /// K partitions of an affine projection keep this many inputs, and are this many
@@ -107,6 +121,10 @@ pub fn linear_tile(
                 splits: k_splits(grid, inputs, cores, MMA_UNIT, &PREFILL_TIERS),
             })
         }
+        _ if mode == RowMode::Independent && takes_wide(formats, outputs, inputs) => {
+            let splits = wide_splits(formats, outputs);
+            Some(LinearTile::Wide { lanes, splits })
+        }
         _ if formats.iter().all(|f| f.register_takes(inputs)) => {
             let unit = formats.iter().map(|f| f.register_unit()).max()?;
             let splits = if formats.iter().all(|f| f.is_affine()) {
@@ -122,6 +140,30 @@ pub fn linear_tile(
             splits: splits(MMA_UNIT, &MMA_TIERS),
         }),
     }
+}
+
+/// Whether the wide tile takes the projection: it is the fastest where both
+/// sides are long.
+fn takes_wide(formats: &[&QuantFormat], outputs: u32, inputs: u32) -> bool {
+    formats.iter().all(|f| f.wide)
+        && outputs >= WIDE_LEAST
+        && inputs >= WIDE_LEAST
+        && inputs.is_multiple_of(WIDE_LEAST)
+}
+
+/// Whether a segment of `outputs` columns of a projection on the wide tile
+/// takes the register tile, faster for a narrow one, on the same table and
+/// splits.
+pub fn is_narrow_segment(format: &QuantFormat, outputs: u32) -> bool {
+    format.register && outputs < WIDE_LEAST
+}
+
+/// The K splits of the wide tile: as few as have it read [`WIDE_SPREAD`] bytes
+/// an input.
+fn wide_splits(formats: &[&QuantFormat], outputs: u32) -> u32 {
+    let bytes = |f: &&QuantFormat| outputs * f.plane0 / GROUP;
+    let bytes = formats.iter().map(bytes).min().unwrap_or(outputs);
+    WIDE_SPREAD.div_ceil(bytes).next_power_of_two()
 }
 
 /// Rows of the MMA tiles of an expert pass over `routes` routed rows: small
@@ -278,6 +320,34 @@ mod tests {
             linear_tile(RowMode::Shared, &formats, 16, 12_544, 2048, 32),
             Some(LinearTile::Mma { lanes: 2, .. })
         ));
+    }
+
+    #[test]
+    fn independent_rows_take_the_wide_tile_where_both_sides_are_long() {
+        let tile = |t, n, k| {
+            let format = QuantFormat::of(t).unwrap();
+            linear_tile(RowMode::Independent, &[format], 9, n, k, 32)
+        };
+        for (t, n, k, splits) in [
+            (TensorType::Q8_0, 12_288, 2048, 2),
+            (TensorType::Q8_0, 8192, 2048, 2),
+            (TensorType::Q8_0, 2048, 4096, 8),
+            (TensorType::F16, 2048, 4096, 4),
+        ] {
+            let wide = LinearTile::Wide { lanes: 2, splits };
+            assert_eq!(tile(t, n, k), Some(wide), "{n} x {k}");
+        }
+        for (t, n, k) in [
+            (TensorType::Q8_0, 512, 2048),
+            (TensorType::Q8_0, 2048, 512),
+            (TensorType::Q6_K, 248_320, 2048),
+        ] {
+            let tile = tile(t, n, k);
+            assert!(
+                matches!(tile, Some(LinearTile::Register { .. })),
+                "{n} x {k}"
+            );
+        }
     }
 
     #[test]

@@ -8,7 +8,10 @@
 
 use splash_metal::{Buffer, CommandGraph, Device, PipelineKey, Size3, Storage};
 
-use super::{GROUP_THREADS, LinearScratch, dispatch};
+use super::{GROUP_THREADS, InputTable, LinearScratch, dispatch};
+use crate::quant::TILE_ROWS;
+use crate::qwen4::weights::{HyperWeights, Planes};
+use crate::selection::LANE_ROWS;
 use crate::{ModelError, Result};
 
 /// The hidden width the norm kernels are built for.
@@ -18,6 +21,17 @@ const STREAMS: u32 = 4;
 /// The most rows normalized with a threadgroup for each stream; the kernel for
 /// more (a prompt's) sums the injection logits in another order.
 const STREAM_ROWS: u32 = 64;
+/// The most rows of a fused mix: a decode step's.
+const FUSED_ROWS: u32 = 32;
+/// The low rank the fused kernels are built for, and the format of their
+/// projections' weights.
+const FUSED_RANK: u32 = 256;
+const FUSED_FORMAT: &str = "q80";
+/// Splits of the fused down projection's inputs.
+const FUSED_SPLITS: u32 = 16;
+/// Hidden values a threadgroup of the fused up projection computes.
+const FUSED_VALUES: u32 = 16;
+const FUSED_THREADS: u32 = 128;
 
 /// `HyperConnectionParams`.
 #[repr(C)]
@@ -65,6 +79,39 @@ impl HyperScratch {
     }
 }
 
+/// What the three dispatches of a fused mix hand on, for whole lanes of
+/// [`LANE_ROWS`] rows.
+#[derive(Clone, Debug)]
+pub struct FusedScratch {
+    rows: u32,
+    /// The down projection's input table: the normalized streams.
+    normalized: Buffer,
+    /// The up projection's: the activated low rank.
+    low: Buffer,
+    partials: Buffer,
+    /// Zero between dispatches.
+    counters: Buffer,
+}
+
+impl FusedScratch {
+    /// Scratch for fused mixes of up to `rows` rows, of those they take.
+    pub fn new(device: &Device, rows: u32) -> Result<Self> {
+        let lanes = rows.min(FUSED_ROWS).div_ceil(LANE_ROWS);
+        let floats = |columns: u32| {
+            let values = (lanes * LANE_ROWS * columns) as usize;
+            device.buffer(values * size_of::<f32>(), Storage::Private)
+        };
+        let counters = (lanes * FUSED_RANK / TILE_ROWS) as usize * size_of::<u32>();
+        Ok(Self {
+            rows: lanes * LANE_ROWS,
+            normalized: floats(STREAMS * HIDDEN)?,
+            low: floats(FUSED_RANK)?,
+            partials: floats(FUSED_SPLITS * FUSED_RANK)?,
+            counters: device.buffer(counters, Storage::Shared)?,
+        })
+    }
+}
+
 /// The buffers of one normalization of the streams.
 pub struct HyperMix<'a> {
     /// `rows` x (streams x hidden) f32.
@@ -90,6 +137,109 @@ pub struct HyperOps {
 }
 
 impl HyperOps {
+    /// Whether [`Self::fused`] takes `rows` rows of these weights.
+    pub fn fuses(weights: &HyperWeights, rows: u32) -> bool {
+        let takes = |planes: &Planes, outputs, inputs| {
+            planes.format.name == FUSED_FORMAT && (planes.rows, planes.columns) == (outputs, inputs)
+        };
+        let width = STREAMS * HIDDEN;
+        rows <= FUSED_ROWS
+            && takes(&weights.down, FUSED_RANK, width)
+            && takes(&weights.up, width, FUSED_RANK)
+    }
+
+    /// The whole mix in three dispatches: [`Self::normalize`], which leaves
+    /// `mix.normalized` as it is, the low rank's projections and [`Self::mix`]
+    /// into `mixed` and the `table` of the projection that reads it first, if
+    /// any. A row's bits do not depend on how many rows there are, but are not
+    /// those of the separate kernels.
+    #[allow(clippy::too_many_arguments)]
+    pub fn fused(
+        &self,
+        graph: &mut CommandGraph,
+        weights: &HyperWeights,
+        mix: &HyperMix<'_>,
+        mixed: &Buffer,
+        table: Option<InputTable<'_>>,
+        scratch: (&HyperScratch, &FusedScratch),
+        rows: u32,
+    ) -> Result<()> {
+        let (sums, fused) = scratch;
+        if rows > fused.rows || !Self::fuses(weights, rows) {
+            return Err(ModelError::Unsupported(format!(
+                "a fused mix of {rows} rows"
+            )));
+        }
+        let params = self.params(rows, mix.inject.is_some());
+        let lanes = rows.div_ceil(LANE_ROWS);
+        // The kernels read nothing from the arguments a mix lacks.
+        let unused = mix.norm;
+        let (partials, counters) = match mix.inject {
+            Some(_) => (&sums.partials, &sums.counters),
+            None => (unused, unused),
+        };
+        let combine = if mix.branch.is_some() { "combine_" } else { "" };
+        graph.push(dispatch(
+            PipelineKey::new(format!("hyper_fused_{combine}norm")),
+            [
+                mix.streams,
+                mix.norm,
+                mix.inject.unwrap_or(unused),
+                &fused.normalized,
+                mix.weights.unwrap_or(unused),
+                mix.branch.unwrap_or(unused),
+                partials,
+                counters,
+            ]
+            .map(Buffer::clone)
+            .to_vec(),
+            &params,
+            Size3::new(STREAMS, rows, 1),
+            GROUP_THREADS,
+        ));
+        let HyperWeights { down, up, .. } = weights;
+        graph.push(dispatch(
+            PipelineKey::new("hyper_fused_down"),
+            [
+                &fused.normalized,
+                &down.plane0,
+                &down.meta,
+                &fused.low,
+                &fused.partials,
+                &fused.counters,
+            ]
+            .map(Buffer::clone)
+            .to_vec(),
+            &params,
+            Size3::new(FUSED_RANK / TILE_ROWS, FUSED_SPLITS, lanes),
+            FUSED_THREADS,
+        ));
+        let (suffix, next) = match table.as_ref().and_then(InputTable::values) {
+            Some(values) => ("_table", values),
+            None => ("", mixed),
+        };
+        graph.push(dispatch(
+            PipelineKey::new(format!("hyper_fused_up{suffix}")),
+            [
+                &fused.low,
+                &up.plane0,
+                &up.meta,
+                &fused.normalized,
+                mixed,
+                next,
+            ]
+            .map(Buffer::clone)
+            .to_vec(),
+            &params,
+            Size3::new(HIDDEN / FUSED_VALUES, lanes, 1),
+            FUSED_THREADS,
+        ));
+        if let Some(table) = table.filter(|t| t.values().is_none()) {
+            table.fill(graph, mixed, HIDDEN, rows);
+        }
+        Ok(())
+    }
+
     /// Copies bf16 `embedding` rows into every f32 stream.
     pub fn init(&self, graph: &mut CommandGraph, embedding: &Buffer, streams: &Buffer, rows: u32) {
         let buffers = vec![embedding.clone(), streams.clone()];

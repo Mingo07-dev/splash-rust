@@ -9,8 +9,8 @@ use splash_metal::{Buffer, CommandGraph, Device};
 
 use super::{MixerInput, Rows, linear_scratch, over_scratch};
 use crate::ops::{
-    ATTENTION_PACKED, AttentionScratch, BlockLists, Input, LinearOps, LinearScratch, MAX_LANES,
-    SelectionScratch, Target, attention_block_lists, attention_rows, float_projection,
+    ATTENTION_PACKED, AttentionScratch, BlockLists, Input, InputTable, LinearOps, LinearScratch,
+    MAX_LANES, SelectionScratch, Target, attention_block_lists, attention_rows, float_projection,
     indexer_pool, indexer_project, indexer_project_pool, indexer_prompt, indexer_select,
     indexer_select_rows, prompt_score_rows,
 };
@@ -102,9 +102,9 @@ impl AttentionLayer<'_> {
         &self,
         rows: u32,
         scratch: &'s AttentionLayerScratch,
-    ) -> Result<Option<&'s LinearScratch>> {
-        let tabulated = self.linear.takes_table(&self.packed(), rows)?;
-        Ok(tabulated.then_some(&scratch.linear))
+    ) -> Result<Option<InputTable<'s>>> {
+        self.linear
+            .input_table(&self.packed(), rows, &scratch.linear)
     }
 
     /// `output = mixer(input)` for the step's bf16 rows, after the step's

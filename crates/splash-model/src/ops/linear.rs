@@ -13,7 +13,9 @@ use splash_metal::{Buffer, CommandGraph, Device, Dispatch, PipelineKey, Size3, S
 use super::{GROUP_THREADS, dispatch};
 use crate::quant::TILE_ROWS;
 use crate::qwen4::weights::{Floats, Planes};
-use crate::selection::{LANE_ROWS, LinearTile, PREFILL_ROWS, RowMode, linear_tile};
+use crate::selection::{
+    LANE_ROWS, LinearTile, PREFILL_ROWS, RowMode, is_narrow_segment, linear_tile,
+};
 use crate::{ModelError, Result};
 
 /// Outputs a column tile's threadgroup computes.
@@ -22,6 +24,7 @@ const COLUMN_OUTPUTS: u32 = 32;
 const PREPARE_INPUTS: u32 = 32;
 const REGISTER_THREADS: u32 = 128;
 const MMA_THREADS: u32 = 64;
+const WIDE_THREADS: u32 = 64;
 const PREFILL_THREADS: u32 = 128;
 /// Outputs and rows a float projection's threadgroup computes.
 const FLOAT_OUTPUTS: u32 = 8;
@@ -39,7 +42,7 @@ struct ColumnParams {
     splits: u32,
 }
 
-/// `GgufDecodeParams`, of the register and MMA tiles.
+/// `GgufDecodeParams`, of the register, MMA and wide tiles.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct DecodeParams {
@@ -187,6 +190,32 @@ impl LinearScratch {
     }
 }
 
+/// The table a projection reads in place of its input's rows, for the kernel
+/// before it to fill.
+#[derive(Clone, Copy, Debug)]
+pub struct InputTable<'a> {
+    scratch: &'a LinearScratch,
+    /// Whether the projection reads the table's sums too.
+    sums: bool,
+}
+
+impl<'a> InputTable<'a> {
+    pub fn scratch(&self) -> &'a LinearScratch {
+        self.scratch
+    }
+
+    /// The table's values, where nothing reads its sums.
+    pub(super) fn values(&self) -> Option<&Buffer> {
+        (!self.sums).then_some(&self.scratch.table)
+    }
+
+    /// Fills the table from `rows` bf16 rows of `columns` values.
+    pub fn fill(&self, graph: &mut CommandGraph, input: &Buffer, columns: u32, rows: u32) {
+        let lanes = rows.div_ceil(LANE_ROWS);
+        graph.push(prepare(input, columns, lanes, self.scratch));
+    }
+}
+
 /// Dispatches quantized projections on the tile their shape selects.
 #[derive(Clone, Copy, Debug)]
 pub struct LinearOps {
@@ -229,6 +258,21 @@ impl LinearOps {
                 ..split(lanes, splits)
             },
             LinearTile::Mma { lanes, splits } => split(lanes, splits),
+            LinearTile::Wide { lanes, splits } => {
+                let split = split(lanes, splits);
+                ScratchSize {
+                    table: floats(lanes * LANE_ROWS * shape.inputs),
+                    // The table's kernel leaves them.
+                    sums: floats(lanes * LANE_ROWS * (shape.inputs / 16 + shape.inputs / 32)),
+                    // Each lane reduces its own splits.
+                    counters: floats(if splits > 1 {
+                        lanes * columns / TILE_ROWS
+                    } else {
+                        0
+                    }),
+                    ..split
+                }
+            }
             LinearTile::Prefill { splits: 1, .. } => ScratchSize::default(),
             LinearTile::Prefill { tiles, splits } => ScratchSize {
                 partials: floats(splits * tiles * PREFILL_ROWS * columns),
@@ -241,7 +285,19 @@ impl LinearOps {
     /// Whether `rows` rows of the projection read the scratch's table.
     pub fn takes_table(&self, segments: &[&Planes], rows: u32) -> Result<bool> {
         let tile = self.tile(segments, Shape::of(segments)?, rows)?;
-        Ok(matches!(tile, LinearTile::Register { .. }))
+        Ok(tile.reads_table())
+    }
+
+    /// The table `rows` rows of the projection read from `scratch`, if they do.
+    pub fn input_table<'a>(
+        &self,
+        segments: &[&Planes],
+        rows: u32,
+        scratch: &'a LinearScratch,
+    ) -> Result<Option<InputTable<'a>>> {
+        let sums = segments.iter().any(|s| s.format.sums);
+        let tabulated = self.takes_table(segments, rows)?;
+        Ok(tabulated.then_some(InputTable { scratch, sums }))
     }
 
     /// `target = input * weights` for `rows` rows, where each target row holds
@@ -284,7 +340,9 @@ impl LinearOps {
         let tile = self.tile(segments, shape, rows)?;
         let held_rows = match tile {
             LinearTile::Column | LinearTile::Prefill { .. } => rows,
-            LinearTile::Register { lanes, .. } | LinearTile::Mma { lanes, .. } => lanes * LANE_ROWS,
+            LinearTile::Register { lanes, .. }
+            | LinearTile::Mma { lanes, .. }
+            | LinearTile::Wide { lanes, .. } => lanes * LANE_ROWS,
         };
         let ending = match (gates, target.is_f32()?) {
             (None, false) => "a",
@@ -313,12 +371,13 @@ impl LinearOps {
                 return Err(ModelError::Unsupported("an input of partial lanes".into()));
             }
             Input::Rows(buffer) => Some(buffer),
-            Input::Table if !matches!(tile, LinearTile::Register { .. }) => {
+            Input::Table if !tile.reads_table() => {
                 return Err(ModelError::Unsupported("a table without its tile".into()));
             }
             Input::Table => None,
         };
-        if let (LinearTile::Register { lanes, .. }, Some(input)) = (tile, input) {
+        if let Some(input) = input.filter(|_| tile.reads_table()) {
+            let lanes = rows.div_ceil(LANE_ROWS);
             graph.push(prepare(input, shape.inputs, lanes, scratch));
         }
         let mut out_offset = 0;
@@ -342,7 +401,14 @@ impl LinearOps {
                     segment.prefill(input, rows, tiles, splits)
                 }
                 (LinearTile::Register { lanes, splits }, _) => segment.register(lanes, splits),
-                (_, None) => unreachable!("only the register tile reads the table"),
+                // The two tiles lay out their partials alike.
+                (LinearTile::Wide { lanes, splits }, _)
+                    if is_narrow_segment(weights.format, weights.rows) =>
+                {
+                    segment.register(lanes, splits)
+                }
+                (LinearTile::Wide { lanes, splits }, _) => segment.wide(lanes, splits),
+                (_, None) => unreachable!("only these tiles read the table"),
             });
             out_offset += weights.rows;
         }
@@ -436,6 +502,26 @@ impl Segment<'_> {
         self.decode(&kernel, &self.scratch.table(), splits, REGISTER_THREADS)
     }
 
+    fn wide(&self, lanes: u32, splits: u32) -> Dispatch {
+        let format = self.weights.format.name;
+        dispatch(
+            PipelineKey::new(format!("gguf_decode_wide_{format}_{}", self.ending)),
+            [
+                &self.scratch.table,
+                &self.weights.plane0,
+                &self.weights.meta,
+                self.target,
+                &self.scratch.partials,
+                &self.scratch.counters,
+            ]
+            .map(Buffer::clone)
+            .to_vec(),
+            &self.decode_params(splits),
+            Size3::new(self.weights.rows / TILE_ROWS, splits, lanes),
+            WIDE_THREADS,
+        )
+    }
+
     fn mma(&self, input: &Buffer, lanes: u32, splits: u32) -> Dispatch {
         let kernel = format!("mma_{}_m{}", self.weights.format.name, lanes * LANE_ROWS);
         self.decode(&kernel, &[input], splits, MMA_THREADS)
@@ -473,19 +559,23 @@ impl Segment<'_> {
         dispatch(
             PipelineKey::new(format!("gguf_decode_{kernel}_{}", self.ending)),
             buffers,
-            &DecodeParams {
-                input_size: self.weights.columns,
-                splits,
-                out_stride: self.out_stride,
-                out_offset: self.out_offset,
-                spread: 0,
-            },
+            &self.decode_params(splits),
             Size3::new(self.weights.rows / TILE_ROWS, splits, 1),
             threads,
         )
     }
 
-    /// The bindings every tile has after its input.
+    fn decode_params(&self, splits: u32) -> DecodeParams {
+        DecodeParams {
+            input_size: self.weights.columns,
+            splits,
+            out_stride: self.out_stride,
+            out_offset: self.out_offset,
+            spread: 0,
+        }
+    }
+
+    /// The bindings every other tile has after its input.
     fn weights_to_counters(&self) -> [Buffer; 6] {
         [
             self.weights.plane0.clone(),

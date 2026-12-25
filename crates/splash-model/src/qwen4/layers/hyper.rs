@@ -10,8 +10,12 @@ use splash_metal::{Buffer, CommandGraph, Device};
 
 use super::{Rows, linear_scratch, over_scratch};
 use crate::Result;
-use crate::ops::{HyperMix, HyperOps, HyperScratch, Input, LinearOps, LinearScratch, Target};
+use crate::ops::{
+    FusedScratch, HyperMix, HyperOps, HyperScratch, Input, InputTable, LinearOps, LinearScratch,
+    Target,
+};
 use crate::qwen4::weights::{HyperWeights, Planes};
+use crate::selection::RowMode;
 
 /// What the mixes of one command graph share.
 #[derive(Clone, Debug)]
@@ -21,6 +25,7 @@ pub struct MixScratch {
     low: Buffer,
     gate: Buffer,
     hyper: HyperScratch,
+    fused: FusedScratch,
     linear: LinearScratch,
 }
 
@@ -57,6 +62,7 @@ impl<'l> MixLayer<'l> {
             low: held.bf16(first.down.rows)?,
             gate: held.bf16(first.up.rows)?,
             hyper: HyperScratch::new(device, rows)?,
+            fused: FusedScratch::new(device, rows)?,
             linear: linear_scratch(device, projections, rows)?,
         })
     }
@@ -73,7 +79,7 @@ impl<'l> MixLayer<'l> {
         residual: &Residual,
         combines: bool,
         output: &Buffer,
-        table: Option<&LinearScratch>,
+        table: Option<InputTable<'_>>,
         scratch: &MixScratch,
     ) -> Result<()> {
         over_scratch("a mix", rows, scratch.rows)?;
@@ -86,6 +92,12 @@ impl<'l> MixLayer<'l> {
             weights: (combines || inject.is_some()).then_some(&residual.weights),
             branch: combines.then_some(&residual.branch),
         };
+        if self.linear.mode == RowMode::Independent && HyperOps::fuses(self.weights, rows) {
+            let scratch = (&scratch.hyper, &scratch.fused);
+            return self
+                .hyper
+                .fused(graph, self.weights, &mix, output, table, scratch, rows);
+        }
         self.hyper.normalize(graph, &mix, &scratch.hyper, rows)?;
         let HyperWeights { down, up, .. } = self.weights;
         let linear = &scratch.linear;
@@ -104,7 +116,7 @@ impl<'l> MixLayer<'l> {
             &scratch.normalized,
             &scratch.gate,
             output,
-            table,
+            table.map(|t| t.scratch()),
             rows,
         );
         Ok(())

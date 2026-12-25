@@ -9,8 +9,8 @@ use splash_metal::{Buffer, CommandGraph, Device};
 use super::{MixerInput, Rows, linear_scratch, over_scratch};
 use crate::Result;
 use crate::ops::{
-    GdnPrefillScratch, Input, LinearOps, LinearScratch, PACKED_STRIDE, Target, gdn_decode,
-    gdn_prefill,
+    GdnPrefillScratch, Input, InputTable, LinearOps, LinearScratch, PACKED_STRIDE, Target,
+    gdn_decode, gdn_prefill,
 };
 use crate::qwen4::state::{GdnPrefill, GdnStep};
 use crate::qwen4::weights::{GdnWeights, Planes};
@@ -62,9 +62,9 @@ impl GdnLayer<'_> {
         &self,
         rows: u32,
         scratch: &'s GdnScratch,
-    ) -> Result<Option<&'s LinearScratch>> {
-        let tabulated = self.linear.takes_table(&self.packed(), rows)?;
-        Ok(tabulated.then_some(&scratch.linear))
+    ) -> Result<Option<InputTable<'s>>> {
+        self.linear
+            .input_table(&self.packed(), rows, &scratch.linear)
     }
 
     /// `output = mixer(input)` for the step's bf16 rows. From three rows on
