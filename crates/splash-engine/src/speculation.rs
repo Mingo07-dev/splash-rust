@@ -11,7 +11,7 @@ use splash_model::{ModelError, Result};
 
 /// Milliseconds of a cycle that tries 0, 1, ... guesses, on an M1 Max after a
 /// few hundred tokens.
-const CYCLE_COSTS: [f32; DRAFT_ROWS as usize] = [30.4, 33.6, 36.4, 38.5, 40.5, 42.4, 43.9, 45.2];
+const CYCLE_COSTS: [f32; DRAFT_ROWS as usize] = [27.4, 29.7, 32.1, 34.3, 36.3, 38.1, 39.7, 41.2];
 
 /// The logistic fit of how often a drawn token is kept by the logit of its
 /// share: 9948 tokens after the oracle's 20 prompts, by the model's default
@@ -308,7 +308,7 @@ mod tests {
     #[test]
     fn a_poor_guess_is_tried_for_the_good_ones_after_it() {
         // Alone the first would not pay for its row.
-        let chances = [0.09; 7];
+        let chances = [0.08; 7];
         assert_eq!(tried(&chances[..1]), 0);
         assert_eq!(tried(&chances), 7);
     }

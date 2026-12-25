@@ -25,6 +25,13 @@ const GATE_UP_COLUMNS: u32 = 32;
 /// How many times its columns a gate/up grid holds when K is split.
 const COLUMN_SPLITS: u32 = 2;
 const EXPERT_THREADS: u32 = 64;
+/// The exact route's experts, a thread each, and the experts of a row and the
+/// rows it takes at most.
+const EXACT_EXPERTS: u32 = 256;
+const EXACT_TOP_K: u32 = 8;
+const EXACT_ROWS: u32 = 32;
+/// Experts one of its threadgroups scores.
+const SCORED_EXPERTS: u32 = 8;
 /// Rows from which the combine runs a simdgroup for 256 columns.
 const VECTOR_COMBINE_ROWS: u32 = 64;
 const VECTOR_COMBINE_THREADS: u32 = 32;
@@ -45,6 +52,18 @@ struct RouteParams {
     input_size: u32,
     experts: u32,
     top_k: u32,
+}
+
+/// `MoeExactRouteParams`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ExactRouteParams {
+    rows: u32,
+    input_size: u32,
+    experts: u32,
+    top_k: u32,
+    gate_up_columns: u32,
+    down_columns: u32,
 }
 
 /// `MoeGroupParams`.
@@ -143,6 +162,14 @@ impl MoePlan {
         self.mode == RowMode::Independent && self.tile_rows == LANE_ROWS
     }
 
+    /// Whether one kernel scores, selects and groups its routes.
+    fn routes_at_once(&self) -> bool {
+        self.exact()
+            && self.experts == EXACT_EXPERTS
+            && self.top_k <= EXACT_TOP_K
+            && self.rows <= EXACT_ROWS
+    }
+
     /// Routes of a row: its experts, then the shared one.
     pub fn routes_per_row(&self) -> u32 {
         self.top_k + SHARED
@@ -180,10 +207,13 @@ pub struct MoeScratch {
     tiles: Buffer,
     tile_count: Buffer,
     expert_slots: Buffer,
-    /// The router's scores, until the gather writes the experts' inputs over
+    /// The router's scores, until a gather writes the experts' inputs over
     /// them.
     grouped_input: Buffer,
     intermediate: Buffer,
+    /// Zero between dispatches: the threadgroups of the exact route count up
+    /// and reset.
+    route_counter: Buffer,
     /// The slot of each expert: its own id, since all stay in memory.
     slot_table: Buffer,
     /// A factor for each expert's gate, up and down: 1, M6 stores none.
@@ -220,6 +250,7 @@ impl MoeScratch {
             expert_slots: private(experts * size_of::<u32>())?,
             grouped_input: private((tiled * row_bytes).max(scores))?,
             intermediate: private(tiled * dims.expert_width as usize * size_of::<u16>())?,
+            route_counter: device.buffer_with(&[0u32; 4])?,
             slot_table: device.buffer_with(&identity)?,
             scales: device.buffer_with(&vec![1f32; 3 * experts])?,
             zeros: device.buffer_with(&vec![0u16; rows as usize * hidden])?,
@@ -248,6 +279,10 @@ pub fn moe_route(
     if weights.shared_gate.dtype != TensorType::F32 {
         return Err(ModelError::Unsupported("a shared gate not in F32".into()));
     }
+    if plan.routes_at_once() {
+        graph.push(exact_route(plan, weights, input, scratch)?);
+        return Ok(());
+    }
     let scores = Target {
         buffer: &scratch.grouped_input,
         dtype: TensorType::F32,
@@ -275,6 +310,56 @@ pub fn moe_route(
     Ok(())
 }
 
+/// The routes of a step of exact passes, scored, selected and grouped.
+fn exact_route(
+    plan: &MoePlan,
+    weights: &MoeWeights,
+    input: &Buffer,
+    scratch: &MoeScratch,
+) -> Result<Dispatch> {
+    let router = &weights.router;
+    let from = match router.dtype {
+        TensorType::F32 => "f32",
+        TensorType::BF16 => "bf16",
+        other => {
+            let message = format!("a router in {}", other.name());
+            return Err(ModelError::Unsupported(message));
+        }
+    };
+    Ok(dispatch(
+        PipelineKey::new(format!("moe_exact_route_{from}")),
+        [
+            input,
+            &router.buffer,
+            &weights.shared_gate.buffer,
+            &scratch.grouped_input,
+            &scratch.route_counter,
+            &scratch.selected,
+            &scratch.weights,
+            &scratch.tiles,
+            &scratch.tile_count,
+            &scratch.grouped_routes,
+            &scratch.route_rows,
+        ]
+        .map(Buffer::clone)
+        .to_vec(),
+        &ExactRouteParams {
+            rows: plan.rows,
+            input_size: plan.hidden,
+            experts: plan.experts,
+            top_k: plan.top_k,
+            gate_up_columns: plan.expert_width / GATE_UP_COLUMNS,
+            down_columns: plan.hidden / TILE_ROWS,
+        },
+        Size3::new(
+            plan.experts / SCORED_EXPERTS,
+            plan.rows.div_ceil(LANE_ROWS),
+            1,
+        ),
+        EXACT_EXPERTS,
+    ))
+}
+
 /// Every selected expert's output for the rows that chose it.
 pub fn moe_experts(
     graph: &mut CommandGraph,
@@ -284,7 +369,9 @@ pub fn moe_experts(
     scratch: &MoeScratch,
 ) -> Result<()> {
     scratch.check(plan)?;
-    group(graph, plan, weights, scratch);
+    if !plan.routes_at_once() {
+        group(graph, plan, weights, scratch);
+    }
     if !plan.exact() {
         gather(graph, plan, input, scratch);
     }
