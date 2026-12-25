@@ -5,7 +5,7 @@
 
 ## Goal
 
-Objective 1 is met but for its decode speed. The bar stays: 100 tok/s, and above splash-m1's 83.6 (user, 2026-12-25). Next, once the user says go: the cost of a cycle, "Later levers" of `.agents/plans/2026-12-25-exact-tree/plan.md`.
+Objective 1 is met but for its decode speed. The bar stays: 100 tok/s, and above splash-m1's 83.6 (user, 2026-12-25). Next (the user said go, 2026-12-25, in a new session on autopilot): first `m6_needle`, not run since the tree changed the sparse attention's row kernel; then the cost of a cycle, from the Q8_0 projections: "Later levers" of `.agents/plans/2026-12-25-exact-tree/plan.md`. About 43 ms a cycle for 3.46 tokens today; 83.6 needs under 41, 100 needs under 35.
 
 ## State
 
