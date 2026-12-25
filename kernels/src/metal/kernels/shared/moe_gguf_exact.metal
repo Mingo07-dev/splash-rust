@@ -3,7 +3,8 @@
 //
 // The expert passes of moe_gguf_mma.metal (bindings, grids and outputs of its 8-row passes), with a row's bits
 // independent of the rows that share its tile: a tile of few rows takes the chain tile (gguf_chain_tile.h) and
-// another the 8-row MMA, and both give a row the same bits.
+// another the 8-row MMA, and both give a row the same bits. The gate and up read their rows in place, through the
+// grouped routes.
 #pragma clang fp reassociate(off)
 #include "metal/kernels/common/gguf_chain_tile.h"
 #include "metal/kernels/common/gguf_mma_tile.h"
@@ -11,6 +12,20 @@
 #include "metal/kernels/common/moe_expert_slab.h"
 
 using namespace gguf_mma;
+
+namespace gguf_mma {
+// The two rows a lane multiplies, wherever they lie.
+struct RowPair {
+  device const bfloat *rows[2];
+};
+template <uint FM>
+inline void load_inputs(RowPair x, uint, uint k0, sgmatrix::Lane l, thread uint2 (&v)[FM][2]) {
+  static_assert(FM == 1, "a tile of eight rows");
+  const uint k = k0 + 4 * (l.fm >> 1) + 16 * (l.fm & 1);
+#pragma unroll
+  for (uint e = 0; e < 2; ++e) v[0][e] = *reinterpret_cast<device const uint2 *>(x.rows[e] + k);
+}
+} // namespace gguf_mma
 
 // The formats of a pass: the routed then the shared experts' (down: 0 and 1; gate and up: 0-3), each once in ascending
 // order, the last repeated.
@@ -32,10 +47,9 @@ template <uint Count, class Body> inline void exact_format(uint format, Body bod
 }
 
 // The sums of one column of `segment` over a tile's one or two rows.
-template <class F>
-inline void exact_chain(device const bfloat *x, uint rows, uint K, MoeGgufSegment segment, uint column,
+template <class F, class RowAt>
+inline void exact_chain(RowAt row_at, uint rows, uint K, MoeGgufSegment segment, uint column,
                         threadgroup half2 *table, thread float (&sums)[kChainRows]) {
-  const auto row_at = [&](uint r) { return x + ulong(r) * K; };
   if (rows == 1) {
     float one[1];
     chain_rows<F, 1>(row_at, 1, K, segment.w0, segment.w1, segment.meta, column, table, one);
@@ -75,7 +89,7 @@ kernel void moe_expert_gguf_exact_down(device bfloat *input [[buffer(0)]],
     quant_pair_table<F>(table, thread_index, GGUF_STAGED_THREADS);
     if (rows <= kChainRows) {
       float sums[kChainRows];
-      exact_chain<F>(x, rows, K, s, origin + lane, table, sums);
+      exact_chain<F>([&](uint r) { return x + ulong(r) * K; }, rows, K, s, origin + lane, table, sums);
       for (uint row = 0; row < rows; ++row) out[ulong(row) * N + origin + lane] = bfloat(sums[row] * scale);
       return;
     }
@@ -97,8 +111,8 @@ kernel void moe_expert_gguf_exact_gate_up(
     device const uint *tile_count [[buffer(2)]], device uchar *gsw0 [[buffer(3)]], device uchar *gsw1 [[buffer(4)]],
     device uchar *gsmeta [[buffer(5)]], device uchar *usw0 [[buffer(6)]], device uchar *usw1 [[buffer(7)]],
     device uchar *usmeta [[buffer(8)]], device bfloat *output [[buffer(9)]], device const uint *slots [[buffer(10)]],
-    device const float *expert_scales [[buffer(11)]], constant MoeGgufGateUpParams &p [[buffer(12)]],
-    constant ulong *chunks [[buffer(13)]], uint2 group [[threadgroup_position_in_grid]],
+    device const float *expert_scales [[buffer(11)]], device const uint *grouped_routes [[buffer(12)]],
+    constant MoeGgufGateUpParams &p [[buffer(13)]], constant ulong *chunks [[buffer(14)]], uint2 group [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]], uint simd_group [[simdgroup_index_in_threadgroup]]) {
   threadgroup half stage[GGUF_TILE_COLUMNS * kStride];
   threadgroup half2 pairs[Tables * kQuantPairTableEntries];
@@ -112,7 +126,9 @@ kernel void moe_expert_gguf_exact_gate_up(
       moe_gguf_segment<1>(tile.expert, p.experts, p.input_size, p.output_size, p.up_routed_format, p.up_shared_format,
                           slots, chunks, p.floor_slots, p.chunk_slots, 1, usw0, usw1, usmeta);
   const uint K = p.input_size, N = p.output_size, rows = tile.rows;
-  device const bfloat *x = input + ulong(tile.first_row) * K;
+  const auto row_at = [&](uint row) {
+    return input + ulong(grouped_routes[tile.first_row + min(row, rows - 1)] / p.routes_per_row) * K;
+  };
   device bfloat *out = output + ulong(tile.first_row) * N;
   const uint origin = group.x * kColumns, thread_index = simd_group * 32 + lane;
   const bool ups = simd_group == 1;
@@ -136,8 +152,10 @@ kernel void moe_expert_gguf_exact_gate_up(
 
   if (rows <= kChainRows) {
     float sums[kChainRows];
-    exact_format<4>(s.format,
-                    [&](auto f) { exact_chain<decltype(f)>(x, rows, K, s, origin + lane, table, sums); });
+    device const bfloat *at[kChainRows] = {row_at(0), row_at(1)};
+    exact_format<4>(s.format, [&](auto f) {
+      exact_chain<decltype(f)>([&](uint r) { return at[r]; }, rows, K, s, origin + lane, table, sums);
+    });
     if (!ups)
       for (uint row = 0; row < rows; ++row) parked[row * kColumns + lane] = bfloat(sums[row] * scale);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -147,6 +165,7 @@ kernel void moe_expert_gguf_exact_gate_up(
     return;
   }
   const sgmatrix::Lane l = sgmatrix::lane_map(lane);
+  const RowPair x = {{row_at(l.fn), row_at(l.fn + 1)}};
   float2 acc[FN][1];
   zero(acc);
   exact_format<4>(s.format, [&](auto f) {

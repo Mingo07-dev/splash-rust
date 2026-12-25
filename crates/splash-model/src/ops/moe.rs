@@ -137,6 +137,12 @@ impl MoePlan {
         }
     }
 
+    /// Whether the exact kernels run its passes. They have tiles of eight rows
+    /// only and read their rows in place.
+    fn exact(&self) -> bool {
+        self.mode == RowMode::Independent && self.tile_rows == LANE_ROWS
+    }
+
     /// Routes of a row: its experts, then the shared one.
     pub fn routes_per_row(&self) -> u32 {
         self.top_k + SHARED
@@ -279,8 +285,10 @@ pub fn moe_experts(
 ) -> Result<()> {
     scratch.check(plan)?;
     group(graph, plan, weights, scratch);
-    gather(graph, plan, input, scratch);
-    gate_up(graph, plan, weights, scratch);
+    if !plan.exact() {
+        gather(graph, plan, input, scratch);
+    }
+    gate_up(graph, plan, weights, input, scratch);
     down(graph, plan, weights, scratch);
     Ok(())
 }
@@ -341,13 +349,25 @@ fn gather(graph: &mut CommandGraph, plan: &MoePlan, input: &Buffer, scratch: &Mo
 }
 
 /// `up(x) * silu(gate(x))`, bf16.
-fn gate_up(graph: &mut CommandGraph, plan: &MoePlan, weights: &MoeWeights, scratch: &MoeScratch) {
+fn gate_up(
+    graph: &mut CommandGraph,
+    plan: &MoePlan,
+    weights: &MoeWeights,
+    input: &Buffer,
+    scratch: &MoeScratch,
+) {
+    let in_place = plan.exact();
     let formats = gate_up_formats(weights);
     let [gate_routed, gate_shared, up_routed, up_shared] = formats.map(|f| f.id);
     let mixed = (gate_routed, gate_shared) != (up_routed, up_shared);
     let suffix = if mixed { "_mixed" } else { "" };
+    let rows = if in_place {
+        input
+    } else {
+        &scratch.grouped_input
+    };
     let mut buffers = vec![
-        scratch.grouped_input.clone(),
+        rows.clone(),
         scratch.tiles.clone(),
         scratch.tile_count.clone(),
     ];
@@ -358,6 +378,9 @@ fn gate_up(graph: &mut CommandGraph, plan: &MoePlan, weights: &MoeWeights, scrat
         scratch.slot_table.clone(),
         scratch.scales.clone(),
     ]);
+    if in_place {
+        buffers.push(scratch.grouped_routes.clone());
+    }
     graph.push(expert_pass(
         format!("{}_gate_up{suffix}", kernels(plan)),
         &formats,
@@ -478,9 +501,10 @@ fn expert_pass<P: Copy>(
 /// expert's last tile of one or two rows on a tile of its own; only the exact
 /// ones, whose tiles have eight rows, give it the bits of a full one.
 fn kernels(plan: &MoePlan) -> String {
-    match (plan.mode, plan.tile_rows) {
-        (RowMode::Independent, LANE_ROWS) => "moe_expert_gguf_exact".into(),
-        (_, rows) => format!("moe_expert_gguf_mma_m{rows}"),
+    if plan.exact() {
+        "moe_expert_gguf_exact".into()
+    } else {
+        format!("moe_expert_gguf_mma_m{}", plan.tile_rows)
     }
 }
 
