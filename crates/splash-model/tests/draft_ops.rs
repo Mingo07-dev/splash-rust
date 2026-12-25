@@ -180,24 +180,22 @@ fn a_block_attends_the_last_window_and_its_rows_before() {
 
 #[test]
 fn candidates_are_the_best_logits_and_their_pairs_scored() {
-    candidates_of(Columns::all(5000));
+    candidates_of(&(0..5000).collect::<Vec<_>>());
 }
 
 #[test]
 fn candidates_of_a_part_of_the_vocabulary_keep_their_tokens() {
-    candidates_of(Columns {
-        leading: 3000,
-        trailing: 4200,
-        count: 3800,
-    });
+    let tokens = (0..3000).chain((3000..4200).step_by(3)).chain(4200..5000);
+    candidates_of(&tokens.collect::<Vec<_>>());
 }
 
-/// Checks the candidates by logits of these `columns` of 5000 tokens.
-fn candidates_of(columns: Columns) {
+/// Checks the candidates by logits of these `tokens` of 5000.
+fn candidates_of(tokens: &[u32]) {
     const VOCABULARY: usize = 5000;
     const RANK: usize = SELECTOR_RANK as usize;
     let device = Device::new().unwrap();
-    let row_width = columns.count as usize;
+    let columns = Columns::new(&device, tokens).unwrap();
+    let row_width = tokens.len();
     let mut logits = noise(ROWS * row_width, 90, 20.0);
     // A tie for the best: the lower id is first.
     logits[row_width + 3500] = 30.0;
@@ -212,15 +210,11 @@ fn candidates_of(columns: Columns) {
     let anchor = 1234;
     run(&device, |g| {
         let codebooks = codebooks.each_ref();
-        let rows = (&rows, columns);
+        let rows = (&rows, &columns);
         draft_select(g, rows, &projected, codebooks, anchor, &scratch);
     });
     let lattice = scratch.read().unwrap();
 
-    let token_of = |column: usize| match column as u32 {
-        column if column < columns.leading => column,
-        column => column - columns.leading + columns.trailing,
-    };
     let width = CANDIDATES as usize;
     let mut previous = vec![anchor; width];
     for position in 0..PROPOSED as usize {
@@ -229,7 +223,7 @@ fn candidates_of(columns: Columns) {
         best.sort_by(|&a, &b| row[b].total_cmp(&row[a]).then(a.cmp(&b)));
         best.truncate(width);
         let want: Vec<f32> = best.iter().map(|&column| row[column]).collect();
-        let best: Vec<u32> = best.into_iter().map(token_of).collect();
+        let best: Vec<u32> = best.into_iter().map(|column| tokens[column]).collect();
         let tokens = &lattice.tokens[position * width..][..width];
         assert_eq!(tokens, best, "position {position}");
         assert_eq!(lattice.logits[position * width..][..width], want);

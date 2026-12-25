@@ -307,6 +307,13 @@ impl<'a> WeightLoader<'a> {
         })
     }
 
+    /// The head over these `tokens` alone, in their order: whole tiles.
+    pub fn head_of(&self, tokens: &[u32]) -> Result<Planes> {
+        let rows = |&token| RowRange::part("output.weight", self.dims.vocabulary, token, 1);
+        let rows: Vec<_> = tokens.iter().map(rows).collect();
+        self.plane_parts(&rows, self.dims.hidden)
+    }
+
     pub fn layer(&self, layer: u32) -> Result<LayerWeights> {
         let p = format!("blk.{layer}.");
         Ok(LayerWeights {

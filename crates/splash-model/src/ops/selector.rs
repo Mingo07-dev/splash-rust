@@ -33,34 +33,23 @@ struct SelectorParams {
     vocabulary: u32,
     columns: u32,
     stride: u32,
-    leading: u32,
-    trailing: u32,
     shards: u32,
 }
 
-/// The tokens a logits row has a column for: the first ones, then the last.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The tokens a logits row has a column for.
+#[derive(Clone, Debug)]
 pub struct Columns {
-    /// How many of the first tokens.
-    pub leading: u32,
-    /// The token of the column after theirs.
-    pub trailing: u32,
+    /// Each column's token.
+    tokens: Buffer,
     pub count: u32,
 }
 
 impl Columns {
-    /// Of a whole vocabulary.
-    pub fn all(tokens: u32) -> Self {
-        Self {
-            leading: tokens,
-            trailing: tokens,
-            count: tokens,
-        }
-    }
-
-    pub fn has(&self, token: u32) -> bool {
-        let last = self.trailing + (self.count - self.leading);
-        token < self.leading || (self.trailing..last).contains(&token)
+    pub fn new(device: &Device, tokens: &[u32]) -> Result<Self> {
+        Ok(Self {
+            tokens: device.buffer_with(tokens)?,
+            count: tokens.len() as u32,
+        })
     }
 }
 
@@ -115,7 +104,7 @@ impl SelectorScratch {
 /// before, and for each after.
 pub fn draft_select(
     graph: &mut CommandGraph,
-    (logits, columns): (&Buffer, Columns),
+    (logits, columns): (&Buffer, &Columns),
     hidden: &Buffer,
     [predecessor, successor]: [&Floats; 2],
     anchor: u32,
@@ -129,8 +118,6 @@ pub fn draft_select(
         vocabulary: successor.rows,
         columns: columns.count,
         stride: columns.count,
-        leading: columns.leading,
-        trailing: columns.trailing,
         shards: SHARDS,
     };
     let SelectorScratch {
@@ -141,7 +128,7 @@ pub fn draft_select(
     } = scratch;
     graph.push(dispatch(
         PipelineKey::new("draft_select_top16_sharded"),
-        [logits, partial_ids, partial_values]
+        [logits, partial_ids, partial_values, &columns.tokens]
             .map(Buffer::clone)
             .to_vec(),
         &params,

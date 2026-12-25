@@ -79,7 +79,7 @@ fn a_cycles_time_by_kernel() {
     let device = &m6.device;
     let folder = PathBuf::from(std::env::var("SPLASH_RUST_DRAFT").expect("set SPLASH_RUST_DRAFT"));
     let mut model = Model::load(device, &m6.file).unwrap();
-    let draft = Draft::load(device, &folder, &model).unwrap();
+    let draft = Draft::load(device, &folder, &m6.file, &model).unwrap();
     let most = ROWS[ROWS.len() - 1];
     let ids = oracle_ids(STARTS[1] + most);
     for start in STARTS {

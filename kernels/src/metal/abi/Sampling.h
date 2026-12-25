@@ -1,5 +1,7 @@
-// splash-rust: copied unchanged from paperniuk/splash tag 1.8.2-m1
-// (9fbac1ee), runtime/metal/abi/Sampling.h. Apache-2.0; see NOTICE.
+// splash-rust: from paperniuk/splash tag 1.8.2-m1 (9fbac1ee),
+// runtime/metal/abi/Sampling.h. Apache-2.0; see NOTICE. Changes: a table
+// names the tokens of the draft's logits columns, not two ranges in
+// SelectorBatchParams.
 #pragma once
 
 // Parameter layouts shared by host dispatch code and Metal kernels.
@@ -193,8 +195,7 @@ static_assert(sizeof(ExcludedTokenParams) == 4 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
 // dispatch's lanes: per-lane arrays hold those lanes, and entries past them
 // are zero and unread. The draft's logits rows, `stride` floats apart (the
 // head's outputs, whole tiles of a padded head's rows), hold `columns`
-// tokens of the vocabulary's (ops::DraftVocabulary) first: column c is token
-// c below `leading` and token c - leading + trailing from there. A row's
+// tokens of the vocabulary's first: a table has each column's. A row's
 // columns past them are a padded head's rows of no token, which the selector
 // never reads. The codebooks hold a row of each of the `vocabulary` tokens.
 // Each proposal row's top-16 takes `shards` shards of its columns, a power of
@@ -206,12 +207,10 @@ struct SelectorBatchParams {
   uint32_t vocabulary;
   uint32_t columns;
   uint32_t stride;
-  uint32_t leading;
-  uint32_t trailing;
   uint32_t shards;
 };
 
-static_assert(sizeof(SelectorBatchParams) == 28 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
+static_assert(sizeof(SelectorBatchParams) == 20 + 4 * SPLASH_MAXIMUM_BATCH_WIDTH,
               "Draft selector parameters are the same size on both sides");
 
 // The most tokens a host chain proposes: a verify block's rows after its

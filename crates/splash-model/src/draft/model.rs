@@ -6,6 +6,7 @@
 
 use std::path::Path;
 
+use splash_gguf::GgufFile;
 use splash_metal::{Buffer, CommandGraph, Device};
 
 use super::DraftDimensions;
@@ -122,8 +123,14 @@ impl DraftContext {
 }
 
 impl Draft {
-    /// The draft in `folder`, which must have been made for `target`.
-    pub fn load(device: &Device, folder: &Path, target: &Model<'_>) -> Result<Self> {
+    /// The draft in `folder`, which must have been made for `target`, the
+    /// model in `file`.
+    pub fn load(
+        device: &Device,
+        folder: &Path,
+        file: &GgufFile,
+        target: &Model<'_>,
+    ) -> Result<Self> {
         let dims = DraftDimensions::read(folder, &target.dims)?;
         let weights = DraftWeights::load(device, folder, &dims)?;
         let queries = dims.heads * dims.head;
@@ -132,7 +139,7 @@ impl Draft {
             context_kv: layers
                 .map(|l| l.qkv.rows_in(queries..l.qkv.rows))
                 .collect::<Result<_>>()?,
-            heads: DraftHead::of(&target.head.output)?,
+            heads: DraftHead::of(device, file, target)?,
             inverse_frequencies: device.buffer_with(&dims.inverse_frequencies())?,
             linear: LinearOps {
                 cores: device.capabilities().gpu_cores,
@@ -297,7 +304,7 @@ impl Draft {
         )?;
         self.project_rows(graph, &selector.hidden, normed, selected, scratch)?;
         let pairs = [&selector.predecessor, &selector.successor];
-        let logits = (logits, head.columns);
+        let logits = (logits, &head.columns);
         draft_select(graph, logits, selected, pairs, anchor, &scratch.selector);
         Ok(())
     }

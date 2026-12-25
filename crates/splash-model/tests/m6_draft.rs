@@ -206,7 +206,7 @@ fn the_draft_proposes_upstreams_tokens() {
     let device = &m6.device;
     let folder = PathBuf::from(std::env::var("SPLASH_RUST_DRAFT").expect("set SPLASH_RUST_DRAFT"));
     let model = Model::load(device, &m6.file).unwrap();
-    let draft = Draft::load(device, &folder, &model).unwrap();
+    let draft = Draft::load(device, &folder, &m6.file, &model).unwrap();
     let dims = &draft.dims;
     let tokens = STARTS[2] as u32;
     let scratch = model.scratch(device, 1, MAX_PROMPT_ROWS, tokens).unwrap();

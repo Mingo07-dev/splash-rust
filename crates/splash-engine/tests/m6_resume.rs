@@ -73,7 +73,7 @@ fn a_used_sequence_chooses_a_new_ones_tokens() {
     let device = Device::new().unwrap();
     let mut model = Model::load(&device, &file).unwrap();
     model.mode = RowMode::Independent;
-    let draft = Draft::load(&device, Path::new(&folder), &model).unwrap();
+    let draft = Draft::load(&device, Path::new(&folder), &file, &model).unwrap();
 
     for drafted in [false, true] {
         println!("draft {drafted}");

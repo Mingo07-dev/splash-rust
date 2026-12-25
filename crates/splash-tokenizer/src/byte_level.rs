@@ -57,27 +57,25 @@ impl ByteLevel {
         out
     }
 
-    /// Appends the bytes of `token` when every char is in the reverse table.
-    ///
-    /// Returns `false` when some char is not a byte char.
-    pub(crate) fn try_decode_into(&self, token: &str, out: &mut Vec<u8>) -> bool {
-        let start = out.len();
-        for c in token.chars() {
-            match self.reverse.get(c as usize).copied().flatten() {
-                Some(byte) => out.push(byte),
-                None => {
-                    out.truncate(start);
-                    return false;
-                }
-            }
-        }
-        true
+    /// The bytes `token` stands for: its own when some char of it is not a
+    /// byte char.
+    pub(crate) fn decode(&self, token: &str) -> Vec<u8> {
+        let byte_of = |c| self.reverse.get(c as usize).copied().flatten();
+        let bytes: Option<Vec<u8>> = token.chars().map(byte_of).collect();
+        bytes.unwrap_or_else(|| token.as_bytes().to_vec())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_token_that_spells_no_bytes_is_its_own_text() {
+        let bytes = ByteLevel::build();
+        assert_eq!(bytes.decode("Ġperò"), b" per\xf2");
+        assert_eq!(bytes.decode("però ｜"), "però ｜".as_bytes());
+    }
 
     #[test]
     fn tables_match_gpt2() {

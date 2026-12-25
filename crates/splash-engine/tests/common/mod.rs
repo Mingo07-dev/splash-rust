@@ -132,7 +132,7 @@ pub fn load<'a>(device: &Device, file: &'a GgufFile) -> (Model<'a>, Draft) {
     let folder = std::env::var("SPLASH_RUST_DRAFT").expect("set SPLASH_RUST_DRAFT");
     let mut model = Model::load(device, file).unwrap();
     model.mode = RowMode::Independent;
-    let draft = Draft::load(device, Path::new(&folder), &model).unwrap();
+    let draft = Draft::load(device, Path::new(&folder), file, &model).unwrap();
     (model, draft)
 }
 

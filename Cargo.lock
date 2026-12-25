@@ -318,6 +318,7 @@ dependencies = [
  "serde_json",
  "splash-gguf",
  "splash-metal",
+ "splash-tokenizer",
  "thiserror",
 ]
 

@@ -1,5 +1,7 @@
-// splash-rust: copied unchanged from paperniuk/splash tag 1.8.2-m1
-// (9fbac1ee), runtime/metal/kernels/decode/sampling.metal. Apache-2.0; see NOTICE.
+// splash-rust: from paperniuk/splash tag 1.8.2-m1 (9fbac1ee),
+// runtime/metal/kernels/decode/sampling.metal. Apache-2.0; see NOTICE.
+// Change: draft_select_top16_sharded reads the tokens of its columns from a
+// table.
 #include "metal/abi/KernelABI.h"
 #include "metal/kernels/common/split_reduce.h"
 
@@ -1120,7 +1122,8 @@ kernel void draft_select_top16_sharded(
     device const float *logits [[buffer(0)]],
     device uint *partial_ids [[buffer(1)]],
     device float *partial_values [[buffer(2)]],
-    constant SelectorBatchParams &params [[buffer(3)]],
+    device const uint *column_tokens [[buffer(3)]],
+    constant SelectorBatchParams &params [[buffer(4)]],
     uint group [[threadgroup_position_in_grid]],
     uint thread_index [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
@@ -1235,9 +1238,7 @@ kernel void draft_select_top16_sharded(
     }
     if (thread_index == rank) {
       // The empty sentinel stays one.
-      partial_ids[group * K + rank] = best_id < params.leading || best_id == 0xffffffffu
-                                          ? best_id
-                                          : best_id - params.leading + params.trailing;
+      partial_ids[group * K + rank] = best_id == 0xffffffffu ? best_id : column_tokens[best_id];
       partial_values[group * K + rank] = best;
     }
     if (head_value == best && head_id == best_id)

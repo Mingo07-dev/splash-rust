@@ -20,7 +20,7 @@ pub fn model<'a>(
     let mut model = Model::load(device, file)?;
     model.mode = RowMode::Independent;
     let draft = match draft {
-        Some(folder) => Some(Draft::load(device, Path::new(folder), &model)?),
+        Some(folder) => Some(Draft::load(device, Path::new(folder), file, &model)?),
         None => None,
     };
     Ok((model, draft))

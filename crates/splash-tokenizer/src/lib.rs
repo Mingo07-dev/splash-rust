@@ -112,6 +112,13 @@ impl Tokenizer {
         Self::new(tokens, token_types, &merges, eos_id, pad_id, bos_id)
     }
 
+    /// The bytes each token stands for, without building the rest.
+    pub fn vocabulary_bytes(md: &Metadata) -> Result<Vec<Vec<u8>>, TokenizerError> {
+        let bytes = ByteLevel::build();
+        let tokens = str_array(KEY_TOKENS, md)?.into_iter();
+        Ok(tokens.map(|token| bytes.decode(token)).collect())
+    }
+
     /// Encodes `text` into token ids.
     ///
     /// When `parse_special` is true the text is first split at the added
@@ -189,9 +196,7 @@ impl Tokenizer {
         let Some(token) = self.id_to_token(id) else {
             return false;
         };
-        if !self.bytes.try_decode_into(token, bytes) {
-            bytes.extend_from_slice(token.as_bytes());
-        }
+        bytes.extend(self.bytes.decode(token));
         true
     }
 
