@@ -8,73 +8,96 @@
 // a row gets the bits it has in a chain of its path's tokens.
 #include "metal/kernels/common/gdn_decode.h"
 
-// State rows a SIMD group advances at a time, as upstream's kernels for Apple7/8.
-constant uint kSpineRowsInFlight = 4;
+// SIMD groups of a threadgroup: twice upstream's, so that each has eight of the head's state rows and advances them
+// together. On an M1 Max the layers of an 8-row step take 2.2 ms instead of 2.8.
+constant uint kSpineSimdgroups = 16;
 
-// gdn_decode_scan over a spine with leaves. The pending rows advance the state to the committed one, which goes to
-// state_out. A block row's output reads the state after its token, which stays only when the row after it follows it.
+// gdn_decode_scan over a spine with leaves, its state rows in fours. The pending rows advance the state to the
+// committed one, which goes to state_out. A block row's output reads the state after its token, which stays only when
+// the row after it follows it. The operations and their order are gdn_fold_rows' and gdn_decode_scan's.
 template <uint HeadDim, uint Rows, uint Simdgroups>
 inline void gdn_spine_scan(device const float *state_in, device float *state_out,
                            threadgroup GdnDecodeShared<HeadDim, Rows> &shared, uint pending, uint rows,
                            uint value_head, uint lane, uint simd_group) {
 #pragma clang fp reassociate(off) contract(off)
-  constexpr uint InFlight = kSpineRowsInFlight, Batches = HeadDim / Simdgroups;
-  static_assert(Batches % InFlight == 0, "rows in flight tile the head");
-  const auto base = [&](uint batch, uint r) {
-    const uint value_dim = (batch + r) * Simdgroups + simd_group;
+  constexpr uint Fours = HeadDim / Simdgroups / 4;
+  static_assert(Fours * 4 * Simdgroups == HeadDim, "a SIMD group's state rows are whole fours");
+  const auto cells = [&](uint four, uint r) {
+    const uint value_dim = (4 * four + r) * Simdgroups + simd_group;
     return (ulong(value_head) * HeadDim + value_dim) * HeadDim + lane * 4;
   };
-  float state[InFlight][4];
-  for (uint r = 0; r < InFlight; ++r)
-    for (uint i = 0; i < 4; ++i)
-      state[r][i] = state_in[base(0, r) + i];
-  for (uint batch = 0; batch < Batches; batch += InFlight) {
-    uint value_dim[InFlight];
-    for (uint r = 0; r < InFlight; ++r)
-      value_dim[r] = (batch + r) * Simdgroups + simd_group;
-    gdn_fold_rows<HeadDim, Rows, InFlight>(state, shared.pending, pending, value_dim, lane);
-    float upcoming[InFlight][4] = {};
-    if (batch + InFlight < Batches) {
-      for (uint r = 0; r < InFlight; ++r)
-        for (uint i = 0; i < 4; ++i)
-          upcoming[r][i] = state_in[base(batch + InFlight, r) + i];
+  const auto values = [&](threadgroup const bfloat *of, uint four, uint stride) {
+    of += (4 * four * Simdgroups + simd_group) * stride;
+    stride *= Simdgroups;
+    return float4(of[0], of[stride], of[2 * stride], of[3 * stride]);
+  };
+  const auto columns = [&](threadgroup const bfloat *of, uint token) {
+    return float4(*reinterpret_cast<threadgroup const bfloat4 *>(of + token * HeadDim + lane * 4));
+  };
+
+  // By column, then state row.
+  float4x4 state[Fours];
+  for (uint f = 0; f < Fours; ++f) {
+    float4x4 loaded;
+    for (uint r = 0; r < 4; ++r)
+      loaded[r] = *reinterpret_cast<device const float4 *>(state_in + cells(f, r));
+    state[f] = transpose(loaded);
+  }
+
+  for (uint token = 0; token < pending; ++token) {
+    const float d = shared.pending.decay[token], b = float(shared.pending.beta[token]);
+    const float4 key = columns(shared.pending.keys, token);
+    float4 memory[Fours];
+    for (uint f = 0; f < Fours; ++f) {
+      memory[f] = 0.0f;
+      for (uint i = 0; i < 4; ++i) {
+        state[f][i] *= d;
+        memory[f] = fma(state[f][i], float4(key[i]), memory[f]);
+      }
+      memory[f] = simd_sum(memory[f]);
     }
-    for (uint r = 0; r < InFlight; ++r)
+    for (uint f = 0; f < Fours; ++f) {
+      const float4 delta = (values(shared.pending.values + token * HeadDim, f, 1) - memory[f]) * b;
       for (uint i = 0; i < 4; ++i)
-        state_out[base(batch, r) + i] = state[r][i];
-    for (uint token = 0; token < Rows; ++token) {
-      if (token == rows)
-        break;
-      const bool stays = token + 1 < rows && (shared.paths[token + 1] >> token & 1);
-      const float d = shared.decay[token];
-      const float b = float(shared.beta[token]);
-      threadgroup const bfloat *key = shared.keys + token * HeadDim + lane * 4;
-      threadgroup const bfloat *query = shared.queries + token * HeadDim + lane * 4;
-      float memory[InFlight], result[InFlight];
-      for (uint r = 0; r < InFlight; ++r) {
-        memory[r] = 0.0f;
-        for (uint i = 0; i < 4; ++i)
-          memory[r] = fma(state[r][i] * d, float(key[i]), memory[r]);
-        memory[r] = simd_sum(memory[r]);
-      }
-      for (uint r = 0; r < InFlight; ++r) {
-        const float delta = (float(shared.values[value_dim[r] * Rows + token]) - memory[r]) * b;
-        result[r] = 0.0f;
-        for (uint i = 0; i < 4; ++i) {
-          const float after = fma(float(key[i]), delta, state[r][i] * d);
-          result[r] = fma(after, float(query[i]), result[r]);
-          state[r][i] = select(state[r][i], after, stays);
-        }
-        result[r] = simd_sum(result[r]);
-      }
-      if (lane == 0) {
-        for (uint r = 0; r < InFlight; ++r)
-          shared.rows[token * HeadDim + value_dim[r]] = bfloat(result[r]);
-      }
+        state[f][i] = fma(float4(key[i]), delta, state[f][i]);
     }
-    for (uint r = 0; r < InFlight; ++r)
+  }
+  for (uint f = 0; f < Fours; ++f) {
+    const float4x4 stored = transpose(state[f]);
+    for (uint r = 0; r < 4; ++r)
+      *reinterpret_cast<device float4 *>(state_out + cells(f, r)) = stored[r];
+  }
+
+  // The rows the next one follows, a bit each: read once, not in the rows' loop.
+  uint followed = 0;
+  for (uint token = 0; token + 1 < rows; ++token)
+    followed |= shared.paths[token + 1] & 1u << token;
+  for (uint token = 0; token < rows; ++token) {
+    const bool stays = followed >> token & 1;
+    const float d = shared.decay[token], b = float(shared.beta[token]);
+    const float4 key = columns(shared.keys, token), query = columns(shared.queries, token);
+    float4 memory[Fours], result[Fours];
+    for (uint f = 0; f < Fours; ++f) {
+      memory[f] = 0.0f;
       for (uint i = 0; i < 4; ++i)
-        state[r][i] = upcoming[r][i];
+        memory[f] = fma(state[f][i] * d, float4(key[i]), memory[f]);
+      memory[f] = simd_sum(memory[f]);
+    }
+    for (uint f = 0; f < Fours; ++f) {
+      const float4 delta = (values(shared.values + token, f, Rows) - memory[f]) * b;
+      result[f] = 0.0f;
+      for (uint i = 0; i < 4; ++i) {
+        const float4 after = fma(float4(key[i]), delta, state[f][i] * d);
+        result[f] = fma(after, float4(query[i]), result[f]);
+        state[f][i] = select(state[f][i], after, bool4(stays));
+      }
+      result[f] = simd_sum(result[f]);
+    }
+    if (lane == 0) {
+      for (uint f = 0; f < Fours; ++f)
+        for (uint r = 0; r < 4; ++r)
+          shared.rows[token * HeadDim + (4 * f + r) * Simdgroups + simd_group] = bfloat(result[f][r]);
+    }
   }
 }
 
@@ -130,12 +153,12 @@ inline void gdn_spine_phase(device const bfloat *packed, device const bfloat *co
   }
 }
 
-// Bindings and grid of upstream's verify_gdn_fused kernels of the same shape: 32 value heads, fp32 states and norms,
-// eight SIMD groups; with a table, Apple7/8's.
+// Bindings and grid of upstream's verify_gdn_fused kernels of the same shape: 32 value heads, fp32 states and norms;
+// with a table, Apple7/8's.
 #define GDN_SPINE_BODY(Rows, table, sums) \
   threadgroup GdnDecodeShared<128, Rows> shared; \
   const uint batch = group.y; \
-  gdn_spine_phase<16, 32, 128, 8192, 12544, Rows, gguf_sg::Table16F, kDecodeSimdgroups>( \
+  gdn_spine_phase<16, 32, 128, 8192, 12544, Rows, gguf_sg::Table16F, kSpineSimdgroups>( \
       packed, conv_weights, \
       SPLASH_LANE_BINDING(batch, current0, current1, current2, current3, current4, current5, current6, current7), \
       SPLASH_LANE_BINDING(batch, next0, next1, next2, next3, next4, next5, next6, next7), tape, a_scale, dt_bias, \

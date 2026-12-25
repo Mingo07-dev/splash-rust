@@ -10,13 +10,15 @@
 use splash_gguf::TensorType;
 use splash_metal::{Buffer, CommandGraph, Device, PipelineKey, Size3, Storage};
 
-use super::{GROUP_THREADS, LinearScratch, MAX_LANES, dispatch};
+use super::{LinearScratch, MAX_LANES, dispatch};
 use crate::qwen4::state::{GdnLayout, GdnPrefill, GdnStep};
 use crate::qwen4::weights::GdnWeights;
 use crate::{ModelError, Result};
 
 /// Rows, a lane's own or its pending ones, the narrow kernels hold.
 const NARROW_ROWS: u32 = 8;
+/// Threads of a value head's group: 16 SIMD groups (`kSpineSimdgroups`).
+const SPINE_THREADS: u32 = 512;
 /// The one shape compiled here: value heads, their joint width, and the
 /// queries, keys and values.
 const VALUE_HEADS: u32 = 32;
@@ -113,7 +115,7 @@ pub fn gdn_decode(
         buffers,
         &params,
         Size3::new(VALUE_HEADS, step.lanes.len() as u32, 1),
-        GROUP_THREADS,
+        SPINE_THREADS,
     ));
     Ok(())
 }
