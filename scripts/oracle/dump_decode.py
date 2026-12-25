@@ -52,6 +52,8 @@ def _prompt(port: int, key: str, case: dict) -> str:
         "add_generation_prompt": True,
         "chat_template_kwargs": {"enable_thinking": case["enable_thinking"]},
     }
+    if "tools" in case:
+        body["tools"] = case["tools"]
     return _post(port, key, "/apply-template", body)["prompt"]
 
 
@@ -78,22 +80,9 @@ def _complete(
     )
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--port", type=int, default=8080)
-    parser.add_argument("--model", type=str, default="local/qwen4-m6")
-    parser.add_argument("--max-tokens", type=int, default=257)
-    parser.add_argument("--runs", type=int, default=2)
-    args = parser.parse_args()
-    if args.runs < 1:
-        parser.error("--runs must be at least 1")
+def dump(args: argparse.Namespace, cases: list[dict], output: Path) -> None:
+    """Asks for the stream of each case and writes them all to ``output``."""
     key = _api_key()
-    prompts = json.loads(PROMPTS.read_text())
-    cases: list[dict] = (
-        [{"kind": "chat", **case} for case in prompts["chats"]]
-        + [{"kind": "text", **case} for case in prompts["texts"]]
-    )
-
     entries: list[dict] = []
     for case in cases:
         prompt = _prompt(args.port, key, case)
@@ -130,8 +119,8 @@ def main() -> None:
     matching = sum(
         1 for entry in entries if entry["completion_tokens"] == len(entry["tokens"])
     )
-    OUTPUT.parent.mkdir(parents=True, exist_ok=True)
-    OUTPUT.write_text(
+    output.parent.mkdir(parents=True, exist_ok=True)
+    output.write_text(
         json.dumps(
             {
                 "model": args.model,
@@ -145,8 +134,25 @@ def main() -> None:
     )
     print(
         f"{len(entries)} streams, {repeating} repeat, "
-        f"{matching} retokenize to the server's count -> {OUTPUT.relative_to(ROOT)}"
+        f"{matching} retokenize to the server's count -> {output.relative_to(ROOT)}"
     )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--port", type=int, default=8080)
+    parser.add_argument("--model", type=str, default="local/qwen4-m6")
+    parser.add_argument("--max-tokens", type=int, default=257)
+    parser.add_argument("--runs", type=int, default=2)
+    args = parser.parse_args()
+    if args.runs < 1:
+        parser.error("--runs must be at least 1")
+    prompts = json.loads(PROMPTS.read_text())
+    cases: list[dict] = (
+        [{"kind": "chat", **case} for case in prompts["chats"]]
+        + [{"kind": "text", **case} for case in prompts["texts"]]
+    )
+    dump(args, cases, OUTPUT)
 
 
 if __name__ == "__main__":

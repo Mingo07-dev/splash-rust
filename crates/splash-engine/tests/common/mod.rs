@@ -2,9 +2,22 @@
 
 #![allow(dead_code, reason = "each test file uses a part of this")]
 
+use std::ops::ControlFlow;
+use std::path::Path;
+use std::time::Instant;
+
 use serde_json::Value;
+use splash_engine::decode::{Sequence, generate};
+use splash_gguf::GgufFile;
+use splash_metal::Device;
+use splash_model::draft::Draft;
+use splash_model::qwen4::graph::Model;
+use splash_model::selection::RowMode;
 
 const FOLDER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/oracle");
+
+/// Tokens after each prompt whose decoding is timed.
+pub const COUNT: usize = 257;
 
 /// A prompt, and the tokens splash-m1 served after it.
 pub struct Text {
@@ -41,11 +54,21 @@ pub fn teacher() -> Vec<(Text, Value)> {
 /// The texts of `scripts/oracle/dump_long.py`, whose rows all select their
 /// blocks.
 pub fn long() -> Vec<Text> {
-    let path = format!("{FOLDER}/long/streams.json");
-    let text = std::fs::read_to_string(path).expect("the long streams");
+    streams("long")
+}
+
+/// The texts of `scripts/oracle/dump_use.py`: 4K to 16K tokens like those of
+/// real use.
+pub fn in_use() -> Vec<Text> {
+    streams("use")
+}
+
+fn streams(set: &str) -> Vec<Text> {
+    let path = format!("{FOLDER}/{set}/streams.json");
+    let text = std::fs::read_to_string(path).expect("the oracle's streams");
     let value: Value = serde_json::from_str(&text).unwrap();
     let streams = value["streams"].as_array().unwrap();
-    assert!(!streams.is_empty(), "no long streams");
+    assert!(!streams.is_empty(), "no streams of {set}");
     let text = |stream: &Value| Text {
         name: stream["name"].as_str().unwrap().to_owned(),
         prompt: ids(&stream["prompt_tokens"]),
@@ -61,4 +84,86 @@ fn ids(list: &Value) -> Vec<u32> {
 /// How many tokens two streams share before they part.
 pub fn shared(got: &[u32], want: &[u32]) -> usize {
     got.iter().zip(want).take_while(|(g, w)| g == w).count()
+}
+
+/// What a run left.
+pub struct Run {
+    pub tokens: Vec<u32>,
+    /// Tokens a second after the first.
+    pub speed: f64,
+    /// Tokens a step after the prompt.
+    pub a_step: f64,
+}
+
+pub fn run(mut sequence: Sequence<'_>, prompt: &[u32]) -> Run {
+    let (mut tokens, mut steps, mut first) = (Vec::new(), 0, None);
+    let feed = |tokens: &[u32]| {
+        steps += 1;
+        sequence.feed(tokens)
+    };
+    let emit = |token| {
+        first.get_or_insert_with(Instant::now);
+        tokens.push(token);
+        ControlFlow::Continue(())
+    };
+    generate(prompt, COUNT, &[], feed, emit).unwrap();
+    let later = (tokens.len() - 1) as f64;
+    Run {
+        speed: later / first.unwrap().elapsed().as_secs_f64(),
+        a_step: later / f64::from(steps - 1),
+        tokens,
+    }
+}
+
+/// The mean speed of `runs`, to print.
+pub fn mean(runs: &[Run]) -> String {
+    let mean = |of: fn(&Run) -> f64| runs.iter().map(of).sum::<f64>() / runs.len() as f64;
+    let (speed, a_step) = (mean(|run| run.speed), mean(|run| run.a_step));
+    format!("{speed:.1} tokens/s, {a_step:.2} a step")
+}
+
+pub fn m6() -> GgufFile {
+    let path = std::env::var("SPLASH_RUST_M6_GGUF").expect("set SPLASH_RUST_M6_GGUF");
+    GgufFile::open(&path).expect("the M6 GGUF opens")
+}
+
+/// M6 and its draft, as they decode one sequence.
+pub fn load<'a>(device: &Device, file: &'a GgufFile) -> (Model<'a>, Draft) {
+    let folder = std::env::var("SPLASH_RUST_DRAFT").expect("set SPLASH_RUST_DRAFT");
+    let mut model = Model::load(device, file).unwrap();
+    model.mode = RowMode::Independent;
+    let draft = Draft::load(device, Path::new(&folder), &model).unwrap();
+    (model, draft)
+}
+
+/// Decodes after a text with the draft and without, prints how fast, and says
+/// where the two part if they do. splash-m1's stream may part from both at near
+/// ties, as its rows round with their neighbours: that is only printed.
+pub fn compare(
+    device: &Device,
+    model: &Model<'_>,
+    draft: &Draft,
+    text: &Text,
+) -> (Run, Option<String>) {
+    let Text {
+        name,
+        prompt,
+        after,
+    } = text;
+    let room = (prompt.len() + COUNT) as u32;
+    let sequence = || Sequence::new(device, model, room).unwrap();
+    let plain = run(sequence(), prompt);
+    let drafted = run(sequence().with_draft(draft).unwrap(), prompt);
+    println!(
+        "{name} ({}): {:.1} tokens/s, {:.2} a step (without {:.1}); splash-m1's first {} of {}",
+        prompt.len(),
+        drafted.speed,
+        drafted.a_step,
+        plain.speed,
+        shared(&drafted.tokens, after),
+        after.len().min(COUNT),
+    );
+    let same = shared(&drafted.tokens, &plain.tokens);
+    let parts = (same < COUNT).then(|| format!("{name} after {same} tokens"));
+    (drafted, parts)
 }

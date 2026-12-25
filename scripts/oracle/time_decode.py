@@ -8,7 +8,10 @@ text to the last. A short request goes first: it starts LLMBar's model. The
 ``m6_speculate`` test times ours without a server on the same prompts. The LLMBar API key is
 read from its settings at run time and never printed or stored. Needs only the standard library.
 
+``--long`` times the prompts of ``dump_long.py`` and ``dump_use.py`` instead.
+
 Usage: python3 -I scripts/oracle/time_decode.py [--port 8080] [--model local/qwen4-m6] [--eos]
+       [--long]
 """
 
 from __future__ import annotations
@@ -22,7 +25,9 @@ import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-PROMPTS = ROOT / "testdata" / "oracle" / "decode" / "teacher"
+ORACLE = ROOT / "testdata" / "oracle"
+PROMPTS = ORACLE / "decode" / "teacher"
+LONG = [ORACLE / "long" / "streams.json", ORACLE / "use" / "streams.json"]
 SETTINGS = Path.home() / "Library" / "Application Support" / "LLMBar" / "settings.json"
 TOKENS = 257
 TIMEOUT_S = 600
@@ -66,24 +71,33 @@ def _speed(args: argparse.Namespace, key: str, tokens: list[int], count: int) ->
     return (written - 1) / (times[-1] - times[0])
 
 
+def _short() -> list[tuple[str, list[int]]]:
+    files = sorted(file for file in PROMPTS.glob("*.json") if file.name != "summary.json")
+    prompts = [(file.stem, json.loads(file.read_text())) for file in files]
+    return [(name, prompt["ids"][: prompt["prompt_len"]]) for name, prompt in prompts]
+
+
+def _long() -> list[tuple[str, list[int]]]:
+    streams = [json.loads(file.read_text())["streams"] for file in LONG if file.exists()]
+    return [(one["name"], one["prompt_tokens"]) for some in streams for one in some]
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--port", type=int, default=8080)
     parser.add_argument("--model", type=str, default="local/qwen4-m6")
     parser.add_argument("--eos", action="store_true", help="stop at an end of text")
+    parser.add_argument("--long", action="store_true", help="the long prompts")
     args = parser.parse_args()
-    files = sorted(file for file in PROMPTS.glob("*.json") if file.name != "summary.json")
-    if not files:
-        parser.error(f"no prompts, run dump_teacher_logits.py first: {PROMPTS}")
+    prompts = _long() if args.long else _short()
+    if not prompts:
+        parser.error("no prompts, run dump_teacher_logits.py, dump_long.py or dump_use.py first")
     key = json.loads(SETTINGS.read_text())["apiKey"]
+    _speed(args, key, prompts[0][1], 16)
     speeds = []
-    for file in files:
-        prompt = json.loads(file.read_text())
-        ids = prompt["ids"][: prompt["prompt_len"]]
-        if not speeds:
-            _speed(args, key, ids, 16)
+    for name, ids in prompts:
         speeds.append(_speed(args, key, ids, TOKENS))
-        print(f"{file.stem}: {speeds[-1]:.1f} tok/s", flush=True)
+        print(f"{name} ({len(ids)}): {speeds[-1]:.1f} tok/s", flush=True)
     print(f"mean of {len(speeds)}: {sum(speeds) / len(speeds):.1f} tok/s")
 
 
