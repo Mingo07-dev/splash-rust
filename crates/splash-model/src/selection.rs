@@ -14,8 +14,8 @@ pub const DECODE_ROWS: u32 = 32;
 pub const LANE_ROWS: u32 = 8;
 /// Rows of one tile of a prompt's projections.
 pub const PREFILL_ROWS: u32 = 64;
-/// The inputs a K split of the MMA tile must keep whole.
-const MMA_UNIT: u32 = 32;
+/// K splits only where its blocks of this many inputs divide by the splits.
+const SPLIT_UNIT: u32 = 32;
 /// The fewest outputs and inputs of the wide tile, and the bytes of weights an
 /// input is read by where it is fastest (measured on an M1 Max).
 const WIDE_LEAST: u32 = 2048;
@@ -109,7 +109,7 @@ pub fn linear_tile(
     cores: u32,
 ) -> Option<LinearTile> {
     let lanes = rows.div_ceil(LANE_ROWS);
-    let splits = |unit, tiers| k_splits(outputs / TILE_ROWS, inputs, cores, unit, tiers);
+    let splits = |tiers| k_splits(outputs / TILE_ROWS, inputs, cores, tiers);
     match rows {
         0 => None,
         1..=COLUMN_ROWS if mode == RowMode::Shared => Some(LinearTile::Column),
@@ -118,7 +118,7 @@ pub fn linear_tile(
             let grid = tiles * (outputs / TILE_ROWS);
             Some(LinearTile::Prefill {
                 tiles,
-                splits: k_splits(grid, inputs, cores, MMA_UNIT, &PREFILL_TIERS),
+                splits: k_splits(grid, inputs, cores, &PREFILL_TIERS),
             })
         }
         _ if mode == RowMode::Independent && takes_wide(formats, outputs, inputs) => {
@@ -126,18 +126,17 @@ pub fn linear_tile(
             Some(LinearTile::Wide { lanes, splits })
         }
         _ if formats.iter().all(|f| f.register_takes(inputs)) => {
-            let unit = formats.iter().map(|f| f.register_unit()).max()?;
             let splits = if formats.iter().all(|f| f.is_affine()) {
                 let bits16 = formats.iter().map(|f| f.bits16()).max()?;
                 affine_splits(outputs, inputs, bits16, cores)
             } else {
-                splits(unit, &REGISTER_TIERS)
+                splits(&REGISTER_TIERS)
             };
             Some(LinearTile::Register { lanes, splits })
         }
         _ => Some(LinearTile::Mma {
             lanes,
-            splits: splits(MMA_UNIT, &MMA_TIERS),
+            splits: splits(&MMA_TIERS),
         }),
     }
 }
@@ -173,9 +172,9 @@ pub fn expert_tile_rows(routes: u32, experts: u32) -> u32 {
 }
 
 /// K partitions of a grid of `grid` threadgroups.
-fn k_splits(grid: u32, inputs: u32, cores: u32, unit: u32, tiers: &[SplitTier]) -> u32 {
+fn k_splits(grid: u32, inputs: u32, cores: u32, tiers: &[SplitTier]) -> u32 {
     let mut splits = 1;
-    while (inputs / unit).is_multiple_of(2 * splits)
+    while (inputs / SPLIT_UNIT).is_multiple_of(2 * splits)
         && tiers.iter().any(|t| {
             splits < t.splits
                 && grid * splits < t.groups_per_core * cores
@@ -282,6 +281,61 @@ mod tests {
                 splits: 2
             })
         );
+    }
+
+    /// The splits of the register tile's `outputs` x `inputs` projections.
+    fn register_splits(t: TensorType, outputs: u32, inputs: u32) -> u32 {
+        match tile(t, 3, outputs, inputs) {
+            Some(LinearTile::Register { splits, .. }) => splits,
+            other => panic!("{outputs} x {inputs} on {other:?}"),
+        }
+    }
+
+    #[test]
+    fn m6_shapes_keep_their_register_splits() {
+        for (n, k, splits) in [
+            (256, 8192, 16),
+            (512, 2048, 8),
+            (2048, 512, 2),
+            (2048, 2048, 4),
+            (2048, 4096, 4),
+            (8192, 256, 1),
+            (8192, 2048, 2),
+            (9216, 2048, 2),
+            (12_352, 2048, 2),
+            (248_320, 2048, 1),
+        ] {
+            for t in [TensorType::Q8_0, TensorType::Q6_K] {
+                assert_eq!(register_splits(t, n, k), splits, "{n} x {k} {}", t.name());
+            }
+        }
+    }
+
+    #[test]
+    fn glimmer_shapes_split_as_upstream() {
+        for (n, k, splits) in [
+            (8704, 6656, 4),
+            (6656, 4096, 4),
+            (19_968, 6656, 4),
+            (6656, 19_968, 8),
+            (202_048, 6656, 1),
+        ] {
+            let got = register_splits(TensorType::Q4_K, n, k);
+            assert_eq!(got, splits, "{n} x {k}");
+        }
+        // A prompt's grid grows with its tiles of rows.
+        for (n, k, splits) in [
+            (8704, 6656, [2, 1, 1]),
+            (6656, 4096, [4, 2, 1]),
+            (19_968, 6656, [1, 1, 1]),
+            (6656, 19_968, [4, 2, 1]),
+        ] {
+            let got = [64, 128, 192].map(|rows| match tile(TensorType::Q4_K, rows, n, k) {
+                Some(LinearTile::Prefill { splits, .. }) => splits,
+                other => panic!("{n} x {k} on {other:?}"),
+            });
+            assert_eq!(got, splits, "{n} x {k}");
+        }
     }
 
     #[test]

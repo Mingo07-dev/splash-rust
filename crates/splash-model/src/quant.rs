@@ -113,8 +113,8 @@ impl QuantFormat {
             )
     }
 
-    /// The inputs a K split of the register tile must keep whole.
-    pub fn register_unit(&self) -> u32 {
+    /// The inputs the register tile reads at a time.
+    fn register_unit(&self) -> u32 {
         if self.meta_groups > 1 { 256 } else { 64 }
     }
 }
