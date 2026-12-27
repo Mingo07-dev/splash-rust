@@ -5,7 +5,7 @@ use splash_metal::{Buffer, CommandGraph, Device};
 use super::dimensions::{DEFAULT_SAMPLING, STOP_TOKENS, inverse_frequencies};
 use super::graph::{Captures, Model, Scratch, Step};
 use super::kv::{KvCheckpoint, KvStates, MOST_TOKENS};
-use crate::ops::{Block, Tree};
+use crate::ops::{Block, DRAFT_ROWS, Tree};
 use crate::planes::Planes;
 use crate::sampling::Sampling;
 use crate::scratch::Rows;
@@ -15,9 +15,10 @@ use crate::target::{
 };
 use crate::{ModelError, Result};
 
-/// Of the 30B in Q4_K on an M1 Max after 300 tokens: its step alone, as it has
-/// no draft yet whose passes would count too.
-const CYCLE_COSTS: [f32; 8] = [112.2, 112.9, 113.6, 115.1, 114.8, 115.2, 116.1, 118.0];
+/// Of the 30B in Q4_K on an M1 Max after 300 tokens, for as many guesses as its
+/// draft makes.
+const CYCLE_COSTS: [f32; DRAFT_ROWS as usize] =
+    [128.8, 129.0, 129.5, 130.5, 130.9, 131.3, 132.8, 133.8];
 
 /// Layers of a step the GPU starts on while the others are put together.
 const FIRST_LAYERS: usize = 2;
