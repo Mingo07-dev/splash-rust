@@ -6,8 +6,8 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::ops::{
-    CANDIDATES, CONV_GROUP, CONV_TAPS, DRAFT_HEAD, DRAFT_HEADS, DRAFT_KV_HEADS, DRAFT_ROWS,
-    DRAFT_WINDOW, SELECTOR_RANK,
+    CANDIDATES, CONV_GROUP, CONV_TAPS, DRAFT_HEAD, DRAFT_ROWS, DRAFT_WINDOW, DraftHeads,
+    NormEpsilon, SELECTOR_RANK,
 };
 use crate::target::TargetSizes;
 use crate::{ModelError, Result};
@@ -23,11 +23,14 @@ pub struct DraftDimensions {
     pub kv_heads: u32,
     pub head: u32,
     pub mlp_width: u32,
-    pub norm_epsilon: f32,
+    pub norm_epsilon: NormEpsilon,
     pub rope_theta: f32,
     /// Tokens the attention looks back on.
     pub window: u32,
-    /// Rows of a proposal: the last token and those proposed after it.
+    /// Whether a row of a proposal attends only those of it up to its own.
+    pub causal: bool,
+    /// The rows of a proposal the draft was trained on, the last token and those
+    /// proposed after it: [`DRAFT_ROWS`] of them are run.
     pub block: u32,
     /// Target layers whose output the draft reads, in order.
     pub captured_layers: Vec<u32>,
@@ -58,6 +61,15 @@ impl DraftDimensions {
         (0..pairs).map(frequency).collect()
     }
 
+    pub fn attention(&self) -> DraftHeads {
+        DraftHeads {
+            query: self.heads,
+            kv: self.kv_heads,
+            causal: self.causal,
+            epsilon: self.norm_epsilon,
+        }
+    }
+
     fn from_config(config: &Value, target: TargetSizes) -> Result<Self> {
         let draft = &config["dflash_config"];
         let dims = Self {
@@ -68,9 +80,10 @@ impl DraftDimensions {
             kv_heads: number(config, "num_key_value_heads")?,
             head: number(config, "head_dim")?,
             mlp_width: number(config, "intermediate_size")?,
-            norm_epsilon: real(config, "rms_norm_eps")?,
-            rope_theta: real(config, "rope_theta")?,
+            norm_epsilon: norm_epsilon(config)?,
+            rope_theta: rope_theta(config)?,
             window: number(config, "sliding_window")?,
+            causal: flag(config, "is_causal")?,
             block: number(draft, "block_size")?,
             captured_layers: captured_layers(draft)?,
             mask_token: number(draft, "mask_token_id")?,
@@ -79,39 +92,30 @@ impl DraftDimensions {
             selector_rank: number(draft, "selector_rank")?,
             selector_tokens: number(draft, "selector_top_k")?,
         };
-        let expect = |key: &str, holds: bool, found: &Value| {
-            let error = || unexpected(key, "what the kernels compute", found);
-            holds.then_some(()).ok_or_else(error)
+        expect(config, "architectures", |v| v[0] == ARCHITECTURE)?;
+        expect(config, "hidden_act", |v| v == "silu")?;
+        expect(config, "attention_bias", |v| v == false)?;
+        // Not every config has these.
+        let stated = |fields: &Value, key, holds: &dyn Fn(&Value) -> bool| {
+            expect(fields, key, |v| v.is_null() || holds(v))
         };
-        let architectures = &config["architectures"];
-        expect(
-            "architectures",
-            architectures[0] == ARCHITECTURE,
-            architectures,
-        )?;
-        for (key, wanted) in [
-            ("hidden_act", Value::from("silu")),
-            ("attention_bias", Value::from(false)),
-            ("is_causal", Value::from(true)),
-        ] {
-            expect(key, config[key] == wanted, &config[key])?;
-        }
-        let multiplier = &draft["output_multiplier"];
-        expect("output_multiplier", *multiplier == 1.0, multiplier)?;
-        let capping = &draft["final_logit_softcapping"];
-        expect("final_logit_softcapping", capping.is_null(), capping)?;
+        stated(config, "num_target_layers", &|v| *v == target.layers)?;
+        stated(config, "tie_word_embeddings", &|v| v == false)?;
+        stated(config, "use_sliding_window", &|v| v == true)?;
+        stated(config, "layer_types", &all_sliding)?;
+        stated(draft, "output_multiplier", &|v| *v == 1.0)?;
+        stated(draft, "final_logit_softcapping", &Value::is_null)?;
         dims.fits(target)?;
         dims.fits_kernels()?;
         Ok(dims)
     }
 
     fn fits_kernels(&self) -> Result<()> {
+        self.attention().check()?;
         for (what, value, wanted) in [
-            ("heads", self.heads, DRAFT_HEADS),
-            ("KV heads", self.kv_heads, DRAFT_KV_HEADS),
             ("head width", self.head, DRAFT_HEAD),
             ("window", self.window, DRAFT_WINDOW),
-            ("block", self.block, DRAFT_ROWS),
+            ("block", self.block.min(DRAFT_ROWS), DRAFT_ROWS),
             ("convolution taps", self.conv_taps, CONV_TAPS),
             ("convolution group", self.conv_group, CONV_GROUP),
             ("selector rank", self.selector_rank, SELECTOR_RANK),
@@ -137,12 +141,47 @@ impl DraftDimensions {
     }
 }
 
+/// Whether every layer of `types` attends the window alone.
+fn all_sliding(types: &Value) -> bool {
+    let types = types.as_array();
+    types.is_some_and(|types| types.iter().all(|t| t == "sliding_attention"))
+}
+
+fn norm_epsilon(config: &Value) -> Result<NormEpsilon> {
+    let key = "rms_norm_eps";
+    let epsilon = config[key].as_f64().and_then(NormEpsilon::of);
+    epsilon.ok_or_else(|| unexpected(key, "1e-6 or 1e-5", &config[key]))
+}
+
+/// The base of the rotary frequencies, which newer configs hold among others of
+/// the rotation.
+fn rope_theta(config: &Value) -> Result<f32> {
+    let rope = &config["rope_parameters"];
+    if rope.is_null() {
+        return real(config, "rope_theta");
+    }
+    expect(rope, "rope_type", |v| v == "default")?;
+    real(rope, "rope_theta")
+}
+
 fn captured_layers(draft: &Value) -> Result<Vec<u32>> {
     let key = "target_layer_ids";
     let layers = draft[key].as_array().filter(|layers| !layers.is_empty());
     layers
         .and_then(|layers| layers.iter().map(small).collect())
         .ok_or_else(|| unexpected(key, "a list of layers", &draft[key]))
+}
+
+/// Refuses a config whose `key` is not what the kernels compute.
+fn expect(fields: &Value, key: &str, holds: impl Fn(&Value) -> bool) -> Result<()> {
+    let found = &fields[key];
+    let error = || unexpected(key, "what the kernels compute", found);
+    holds(found).then_some(()).ok_or_else(error)
+}
+
+fn flag(fields: &Value, key: &str) -> Result<bool> {
+    let error = || unexpected(key, "true or false", &fields[key]);
+    fields[key].as_bool().ok_or_else(error)
 }
 
 fn number(fields: &Value, key: &str) -> Result<u32> {
@@ -175,6 +214,7 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::glimmer::dimensions::GLIMMER_30B;
     use crate::qwen4::dimensions::QWEN4_35B;
 
     fn config() -> Value {
@@ -194,12 +234,40 @@ mod tests {
         })
     }
 
+    fn glimmer_config() -> Value {
+        json!({
+            "architectures": ["DFlash2DraftModel"],
+            "hidden_size": 6656, "vocab_size": 202_048, "num_hidden_layers": 5,
+            "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128,
+            "intermediate_size": 19968, "rms_norm_eps": 1e-5,
+            "rope_parameters": {"rope_theta": 500_000.0, "rope_type": "default"},
+            "sliding_window": 2048, "use_sliding_window": true, "hidden_act": "silu",
+            "attention_bias": false, "is_causal": false, "tie_word_embeddings": false,
+            "num_target_layers": 52, "layer_types": vec!["sliding_attention"; 5],
+            "dflash_config": {
+                "block_size": 16, "target_layer_ids": [1, 13, 25, 37, 49],
+                "mask_token_id": 201_818, "conv_kernel_size": 2, "conv_group_size": 16,
+                "selector_rank": 256, "selector_top_k": 16,
+            },
+        })
+    }
+
     #[test]
     fn a_config_gives_the_dimensions() {
         let dims = DraftDimensions::from_config(&config(), QWEN4_35B.sizes()).unwrap();
         assert_eq!((dims.layers, dims.block, dims.window), (5, 8, 2048));
         assert_eq!(dims.captured_layers, [19, 23, 27, 31, 35]);
-        assert_eq!((dims.rope_theta, dims.norm_epsilon), (1e7, 1e-6));
+        assert_eq!((dims.rope_theta, dims.norm_epsilon), (1e7, NormEpsilon::E6));
+        assert!(dims.causal);
+
+        let dims = DraftDimensions::from_config(&glimmer_config(), GLIMMER_30B.sizes()).unwrap();
+        assert_eq!((dims.layers, dims.block, dims.window), (5, 16, 2048));
+        assert_eq!(
+            (dims.heads, dims.kv_heads, dims.mask_token),
+            (32, 8, 201_818)
+        );
+        assert_eq!((dims.rope_theta, dims.norm_epsilon), (5e5, NormEpsilon::E5));
+        assert!(!dims.causal);
     }
 
     #[test]
@@ -210,12 +278,15 @@ mod tests {
             ("/vocab_size", json!(151_936)),
             ("/num_hidden_layers", json!(0)),
             ("/hidden_act", json!("gelu")),
-            ("/is_causal", json!(false)),
+            ("/is_causal", Value::Null),
             ("/rms_norm_eps", Value::Null),
+            ("/rms_norm_eps", json!(1e-5)),
+            ("/rms_norm_eps", json!(1e-8)),
+            ("/rope_theta", json!(0)),
             ("/num_attention_heads", json!(32)),
             ("/sliding_window", json!(4096)),
             ("/dflash_config/block_size", json!("8")),
-            ("/dflash_config/block_size", json!(16)),
+            ("/dflash_config/block_size", json!(7)),
             ("/dflash_config/conv_group_size", json!(32)),
             ("/dflash_config/target_layer_ids", json!([19, 23, 40])),
             ("/dflash_config/target_layer_ids", json!([23, 19])),
@@ -224,10 +295,34 @@ mod tests {
             ("/dflash_config/output_multiplier", json!(0.5)),
             ("/dflash_config/final_logit_softcapping", json!(30.0)),
         ] {
-            let mut config = config();
-            *config.pointer_mut(at).expect(at) = value;
-            let read = DraftDimensions::from_config(&config, QWEN4_35B.sizes());
-            assert!(read.is_err(), "{at}");
+            assert!(
+                changed(config(), at, value, QWEN4_35B.sizes()).is_err(),
+                "{at}"
+            );
         }
+        for (at, value) in [
+            ("/num_target_layers", json!(40)),
+            ("/tie_word_embeddings", json!(true)),
+            ("/use_sliding_window", json!(false)),
+            ("/layer_types/3", json!("full_attention")),
+            ("/layer_types", json!("sliding_attention")),
+            ("/rope_parameters/rope_type", json!("yarn")),
+            ("/rope_parameters/rope_theta", Value::Null),
+            ("/num_key_value_heads", json!(4)),
+        ] {
+            let sizes = GLIMMER_30B.sizes();
+            assert!(changed(glimmer_config(), at, value, sizes).is_err(), "{at}");
+        }
+    }
+
+    /// The dimensions of a `config` with another `value` at one place.
+    fn changed(
+        mut config: Value,
+        at: &str,
+        value: Value,
+        target: TargetSizes,
+    ) -> Result<DraftDimensions> {
+        *config.pointer_mut(at).expect(at) = value;
+        DraftDimensions::from_config(&config, target)
     }
 }

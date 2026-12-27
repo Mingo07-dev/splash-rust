@@ -31,9 +31,8 @@ pub use copy::{RowsAt, copy_rows, copy_stream_rows};
 pub(crate) use dense_attention::dense_attention_commit;
 pub use dense_attention::{DENSE_ATTENTION_PACKED, DenseAttentionScratch, dense_attention};
 pub use draft::{
-    CONV_GROUP, CONV_STAGES, CONV_TAPS, ConvStage, DRAFT_HEAD, DRAFT_HEADS, DRAFT_KV_HEADS,
-    DRAFT_ROWS, DRAFT_WINDOW, DraftAttentionScratch, DraftRing, HeadNorms, Rotation,
-    draft_attention, draft_context, draft_conv,
+    CONV_GROUP, CONV_STAGES, CONV_TAPS, ConvStage, DRAFT_HEAD, DRAFT_ROWS, DRAFT_WINDOW,
+    DraftAttention, DraftAttentionScratch, DraftHeads, DraftRing, HeadNorms, Rotation, draft_conv,
 };
 pub use embedding::{embed_iq4_nl, embed_q4_k, embed_q4_k_f32};
 pub use gdn::{GdnPrefillScratch, PACKED_STRIDE, gdn_decode, gdn_prefill};
@@ -48,7 +47,7 @@ pub use linear::{
 pub use logits::{LogitFinish, finish_logits};
 pub use moe::{MoePlan, MoeScratch, moe_combine, moe_experts, moe_route};
 pub use ngram::{ngram_commit, ngram_convolution, ngram_gate};
-pub use normalization::rms_norm;
+pub use normalization::{NormEpsilon, rms_norm, rms_norm_with};
 pub use rope::{DRAFT_PAIRS, TARGET_PAIRS, draft_rope_tables, target_rope_tables};
 pub use sampling::{
     Drawn, Guesses, LaneRows, MAX_LANES, PENALTY_COUNT, PENALTY_PROMPT, SamplingScratch, select,

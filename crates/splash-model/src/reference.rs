@@ -11,7 +11,7 @@ mod sampling;
 mod selection;
 
 pub use attention::{Attention, AttentionHistory};
-pub use draft::{Draft, DraftConv, DraftLayer};
+pub use draft::{Draft, DraftConv, DraftLayer, DraftRules};
 pub use gdn::{Gdn, GdnState};
 pub use glimmer::{GlimmerAttention, softcap};
 pub use moe::{Expert, moe_routes};

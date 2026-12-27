@@ -7,30 +7,21 @@
 
 mod common;
 
+use common::rows::{self, run};
 use common::{BF16_ERROR, assert_close, read_bf16, relative_error, to_bf16};
 use splash_gguf::TensorType;
 use splash_metal::{Buffer, CommandGraph, Device};
 use splash_model::ops::{
-    CANDIDATES, Columns, ConvStage, DRAFT_HEAD, DRAFT_HEADS, DRAFT_KV_HEADS, DRAFT_PAIRS,
-    DRAFT_ROWS, DRAFT_WINDOW, DraftAttentionScratch, DraftRing, HeadNorms, PROPOSED, Rotation,
-    SELECTOR_RANK, SelectorScratch, draft_attention, draft_context, draft_conv, draft_rope_tables,
-    draft_select,
+    CANDIDATES, Columns, ConvStage, DRAFT_HEAD, DRAFT_PAIRS, DRAFT_ROWS, DRAFT_WINDOW,
+    DraftAttention, DraftHeads, HeadNorms, NormEpsilon, PROPOSED, Rotation, SELECTOR_RANK,
+    SelectorScratch, draft_conv, draft_rope_tables, draft_select, rms_norm_with,
 };
 use splash_model::planes::Floats;
-use splash_model::reference::{AttentionHistory, DraftConv, DraftLayer};
+use splash_model::reference::{AttentionHistory, DraftConv, DraftLayer, DraftRules, rms_norm};
 
 const ROWS: usize = DRAFT_ROWS as usize;
 const HIDDEN: usize = 2048;
 const HEAD: usize = DRAFT_HEAD as usize;
-const QUERIES: usize = DRAFT_HEADS as usize * HEAD;
-/// Keys and values of a row.
-const KEY_VALUES: usize = 2 * DRAFT_KV_HEADS as usize * HEAD;
-
-fn run(device: &Device, build: impl FnOnce(&mut CommandGraph)) {
-    let mut graph = CommandGraph::new();
-    build(&mut graph);
-    device.run(&graph).unwrap();
-}
 
 fn bf16(device: &Device, values: &[f32]) -> Buffer {
     device.buffer_with(&to_bf16(values)).unwrap()
@@ -45,17 +36,9 @@ fn floats(device: &Device, values: &[f32], columns: usize) -> Floats {
     }
 }
 
-/// Values of no regular pattern in about [-scale, scale].
+/// Values of no regular pattern in about [-scale, scale], as bf16 holds them.
 fn noise(count: usize, seed: u64, scale: f32) -> Vec<f32> {
-    let mut state = seed;
-    let value = || {
-        state = state
-            .wrapping_mul(6_364_136_223_846_793_005)
-            .wrapping_add(1);
-        ((state >> 40) as f32 / (1u32 << 23) as f32 - 1.0) * scale
-    };
-    let values: Vec<f32> = std::iter::repeat_with(value).take(count).collect();
-    read_back(&values)
+    read_back(&rows::noise(count, seed, scale))
 }
 
 /// The values as bf16 holds them.
@@ -94,19 +77,38 @@ fn convolutions_mix_a_row_with_the_one_before() {
     assert_close("after", &read_bf16(&output), &want, BF16_ERROR, 1e-5);
 }
 
-/// A layer that only its head norms and its ring's rows make.
-fn attention_layer() -> DraftLayer {
+/// M6's draft and Muse Glimmer's.
+const M6: DraftHeads = DraftHeads {
+    query: 16,
+    kv: 2,
+    causal: true,
+    epsilon: NormEpsilon::E6,
+};
+const GLIMMER: DraftHeads = DraftHeads {
+    query: 32,
+    kv: 8,
+    causal: false,
+    epsilon: NormEpsilon::E5,
+};
+
+/// A layer that only its head norms and its ring's rows, of as many
+/// `key_values`, make.
+fn attention_layer(key_values: usize) -> DraftLayer {
     let none = || DraftConv {
         base: Vec::new(),
         kernel: Vec::new(),
+    };
+    let norm = |seed| {
+        let norm: Vec<f32> = noise(HEAD, seed, 0.4).iter().map(|x| x + 1.0).collect();
+        read_back(&norm)
     };
     DraftLayer {
         attention_norm: vec![1.0; HIDDEN],
         attention_conv: none(),
         query: Vec::new(),
-        key_value: vec![0.0; KEY_VALUES * HIDDEN],
-        query_norm: noise(HEAD, 5, 0.4).iter().map(|x| x + 1.0).collect(),
-        key_norm: noise(HEAD, 6, 0.4).iter().map(|x| x + 1.0).collect(),
+        key_value: vec![0.0; key_values * HIDDEN],
+        query_norm: norm(5),
+        key_norm: norm(6),
         output: Vec::new(),
         mlp_norm: Vec::new(),
         mlp_conv: none(),
@@ -116,24 +118,46 @@ fn attention_layer() -> DraftLayer {
     }
 }
 
-fn frequencies() -> Vec<f32> {
+fn rules(heads: DraftHeads) -> DraftRules {
     let pairs = DRAFT_PAIRS as f32;
-    (0..DRAFT_PAIRS)
-        .map(|pair| 1e7f32.powf(-(pair as f32) / pairs))
-        .collect()
+    let frequency = |pair| 1e7f32.powf(-(pair as f32) / pairs);
+    DraftRules {
+        inverse_frequencies: (0..DRAFT_PAIRS).map(frequency).collect(),
+        window: DRAFT_WINDOW as usize,
+        causal: heads.causal,
+        epsilon: heads.epsilon.value(),
+    }
+}
+
+#[test]
+fn a_block_attends_the_last_window_and_its_rows_before() {
+    check_attention(M6, 1.0);
+}
+
+#[test]
+fn a_block_that_is_not_causal_attends_all_its_rows() {
+    check_attention(GLIMMER, 1.0);
+}
+
+/// Mean squares near 1e-6: the epsilon is most of what a norm divides by.
+#[test]
+fn heads_as_small_as_the_epsilon_are_normed_by_it() {
+    check_attention(M6, 2e-3);
+    check_attention(GLIMMER, 2e-3);
 }
 
 /// The context goes into the ring in uneven parts, and a block after each is
-/// checked: the ring part empty, full, and past its end.
-#[test]
-fn a_block_attends_the_last_window_and_its_rows_before() {
+/// checked: the ring part empty, full, and past its end. The queries and keys
+/// are in about [-scale, scale].
+fn check_attention(heads: DraftHeads, scale: f32) {
     let device = Device::new().unwrap();
-    let mut layer = attention_layer();
-    layer.query_norm = read_back(&layer.query_norm);
-    layer.key_norm = read_back(&layer.key_norm);
+    let cores = device.capabilities().gpu_cores;
+    let attention = DraftAttention::new(heads, cores).unwrap();
+    let (query_width, kv_width) = (heads.query as usize * HEAD, heads.kv as usize * HEAD);
+    let width = query_width + 2 * kv_width;
+    let (layer, rules) = (attention_layer(2 * kv_width), rules(heads));
     let norms = [&layer.query_norm, &layer.key_norm].map(|n| floats(&device, n, HEAD));
-    let frequencies = frequencies();
-    let inverse = device.buffer_with(&frequencies).unwrap();
+    let inverse = device.buffer_with(&rules.inverse_frequencies).unwrap();
     let tables = |graph: &mut CommandGraph, start: u32, rows: u32| {
         let positions: Vec<u32> = (start..start + rows).collect();
         let positions = device.buffer_with(&positions).unwrap();
@@ -142,39 +166,61 @@ fn a_block_attends_the_last_window_and_its_rows_before() {
         draft_rope_tables(graph, &positions, &inverse, &cosine, &sine, rows);
         [cosine, sine]
     };
-    let ring = DraftRing::new(&device).unwrap();
-    let scratch = DraftAttentionScratch::new(&device).unwrap();
+    let ring = attention.ring(&device).unwrap();
+    let scratch = attention.scratch(&device).unwrap();
     let mut history = AttentionHistory::default();
     let mut length = 0;
     for (part, rows) in [0, 1, 7, 1500, 540, 3, 2048, 8].into_iter().enumerate() {
-        let context = noise(rows as usize * KEY_VALUES, 7 + part as u64, 1.0);
-        let packed = noise(ROWS * (QUERIES + KEY_VALUES), 70 + part as u64, 1.0);
-        for row in context.as_chunks::<KEY_VALUES>().0 {
-            layer.push(&mut history, row, &frequencies);
+        let context = noise(rows as usize * 2 * kv_width, 7 + part as u64, scale);
+        let packed = noise(ROWS * width, 70 + part as u64, scale);
+        for row in context.chunks_exact(2 * kv_width) {
+            layer.push(&mut history, row, &rules);
         }
         run(&device, |g| {
             if rows > 0 {
                 let [cosine, sine] = &tables(g, length, rows);
                 let packed = bf16(&device, &context);
                 let rotation = Rotation { cosine, sine };
-                draft_context(g, &packed, &norms[1], rotation, &ring, length, rows);
+                attention.follow(g, &packed, &norms[1], rotation, &ring, length, rows);
             }
             length += rows;
             let [cosine, sine] = &tables(g, length, DRAFT_ROWS);
             let (rotation, [query, key]) = (Rotation { cosine, sine }, &norms);
             let norms = HeadNorms { query, key };
             let packed = bf16(&device, &packed);
-            draft_attention(g, &packed, norms, rotation, &ring, length, &scratch);
+            attention.attend(g, &packed, norms, rotation, &ring, length, &scratch);
         });
-        let got = &read_bf16(&scratch.queries)[..ROWS * QUERIES];
-        let rows = packed.chunks(QUERIES + KEY_VALUES);
-        let (queries, key_values): (Vec<_>, Vec<_>) = rows.map(|r| r.split_at(QUERIES)).unzip();
-        let window = DRAFT_WINDOW as usize;
-        let (queries, key_values) = (queries.concat(), key_values.concat());
-        let want = layer.attend(&history, &queries, &key_values, &frequencies, window);
+        let got = &read_bf16(&scratch.queries)[..ROWS * query_width];
+        let rows = packed.chunks(width);
+        let (queries, key_values): (Vec<_>, Vec<_>) = rows.map(|r| r.split_at(query_width)).unzip();
+        let want = layer.attend(&history, &queries.concat(), &key_values.concat(), &rules);
         let error = relative_error(got, &want, HEAD);
-        println!("after {length} tokens: off by {error:.1e}");
+        println!("{heads:?} after {length} tokens: off by {error:.1e}");
         assert!(error < 0.01, "after {length} tokens: off by {error}");
+    }
+}
+
+/// Rows of both models' widths, of ordinary values and as small as the epsilons.
+#[test]
+fn rows_are_normed_by_either_epsilon() {
+    let device = Device::new().unwrap();
+    for (epsilon, width) in [(NormEpsilon::E6, HIDDEN), (NormEpsilon::E5, 6656)] {
+        let weight = noise(width, 8, 0.4)
+            .iter()
+            .map(|x| x + 1.0)
+            .collect::<Vec<_>>();
+        let weight = read_back(&weight);
+        let bound = floats(&device, &weight, width);
+        for (rows, scale) in [(1, 1.0), (8, 40.0), (300, 1.0), (8, 1e-3)] {
+            let input = noise(rows * width, 9, scale);
+            let (from, to) = (bf16(&device, &input), bf16(&device, &input));
+            run(&device, |g| {
+                rms_norm_with(g, epsilon, &from, &bound, &to, rows as u32);
+            });
+            let want = rms_norm(&input, &weight, epsilon.value());
+            let label = format!("{rows} rows of {width} of {scale}");
+            assert_close(&label, &read_bf16(&to), &want, BF16_ERROR, 0.0);
+        }
     }
 }
 

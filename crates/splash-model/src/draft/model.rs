@@ -13,11 +13,11 @@ use super::DraftDimensions;
 use super::vocabulary::{DraftHead, WINDOW, narrowest};
 use super::weights::{ConvWeights, DraftLayerWeights, DraftWeights};
 use crate::ops::{
-    ConvStage, DRAFT_PAIRS, DRAFT_ROWS, DRAFT_WINDOW, DraftAttentionScratch, DraftRing, HeadNorms,
-    Input, Lattice, LinearOps, LinearScratch, Rotation, SelectorScratch, Target, draft_attention,
-    draft_context, draft_conv, draft_rope_tables, draft_select, rms_norm,
+    ConvStage, DRAFT_PAIRS, DRAFT_ROWS, DRAFT_WINDOW, DraftAttention, DraftAttentionScratch,
+    DraftRing, HeadNorms, Input, Lattice, LinearOps, LinearScratch, Rotation, SelectorScratch,
+    Target, draft_conv, draft_rope_tables, draft_select, rms_norm_with,
 };
-use crate::planes::{MlpWeights, Planes};
+use crate::planes::{Floats, MlpWeights, Planes};
 use crate::qwen4::graph::Model;
 use crate::scratch::{Rows, linear_scratch};
 use crate::selection::RowMode;
@@ -33,6 +33,7 @@ pub struct Draft {
     /// The target's head over parts of the vocabulary, the smallest first.
     heads: Vec<DraftHead>,
     inverse_frequencies: Buffer,
+    attention: DraftAttention,
     linear: LinearOps,
 }
 
@@ -87,7 +88,7 @@ impl Tables {
     }
 }
 
-/// A copy of a [`DraftContext`], 10 MiB.
+/// A copy of a [`DraftContext`]: 10 MiB for Qwen4, 40 for Muse Glimmer.
 #[derive(Clone, Debug)]
 pub struct DraftCheckpoint {
     /// Keys and values by layer.
@@ -135,6 +136,7 @@ impl Draft {
         let dims = DraftDimensions::read(folder, target.sizes())?;
         let weights = DraftWeights::load(device, folder, &dims)?;
         let queries = dims.heads * dims.head;
+        let cores = device.capabilities().gpu_cores;
         let layers = weights.layers.iter();
         Ok(Self {
             context_kv: layers
@@ -142,8 +144,9 @@ impl Draft {
                 .collect::<Result<_>>()?,
             heads: DraftHead::of(device, file, target)?,
             inverse_frequencies: device.buffer_with(&dims.inverse_frequencies())?,
+            attention: DraftAttention::new(dims.attention(), cores)?,
             linear: LinearOps {
-                cores: device.capabilities().gpu_cores,
+                cores,
                 // Its rounding decides which tokens are tried, not which are kept.
                 mode: RowMode::Shared,
             },
@@ -153,7 +156,8 @@ impl Draft {
     }
 
     pub fn context(&self, device: &Device) -> Result<DraftContext> {
-        let rings = self.weights.layers.iter().map(|_| DraftRing::new(device));
+        let layers = self.weights.layers.iter();
+        let rings = layers.map(|_| self.attention.ring(device));
         Ok(DraftContext {
             rings: rings.collect::<Result<_>>()?,
             length: 0,
@@ -196,7 +200,7 @@ impl Draft {
             dynamic: block.bf16(self.weights.layers[0].mlp_conv.kernel.rows)?,
             mixed: block.bf16(d.hidden)?,
             packed: block.bf16(self.weights.layers[0].qkv.rows)?,
-            attention: DraftAttentionScratch::new(device)?,
+            attention: self.attention.scratch(device)?,
             gate: block.bf16(d.mlp_width)?,
             up: block.bf16(d.mlp_width)?,
             branch: block.bf16(d.hidden)?,
@@ -240,7 +244,7 @@ impl Draft {
             &scratch.context_linear,
         )?;
         let normed = &scratch.context_normed;
-        rms_norm(graph, &scratch.context, &weights.context_norm, normed, rows);
+        self.norm(graph, &scratch.context, &weights.context_norm, normed, rows);
         let tables = self.tables(graph, device, start, rows)?;
         let layers = weights.layers.iter().zip(&self.context_kv);
         for ((layer, planes), ring) in layers.zip(&context.rings) {
@@ -254,7 +258,8 @@ impl Draft {
                 &scratch.context_linear,
             )?;
             let (norm, rotation) = (&layer.key_norm, tables.rotation());
-            draft_context(graph, packed, norm, rotation, ring, start, rows);
+            self.attention
+                .follow(graph, packed, norm, rotation, ring, start, rows);
         }
         context.length = start + rows;
         context.recent.extend_from_slice(tokens);
@@ -292,7 +297,7 @@ impl Draft {
             ..
         } = scratch;
         let selector = &self.weights.selector;
-        rms_norm(graph, hidden, &self.weights.norm, normed, DRAFT_ROWS);
+        self.norm(graph, hidden, &self.weights.norm, normed, DRAFT_ROWS);
         let head = narrowest(&self.heads, &context.recent, anchor);
         let head = head.ok_or_else(|| ModelError::Unsupported(format!("the token {anchor}")))?;
         head.project(
@@ -334,14 +339,15 @@ impl Draft {
             branch,
             ..
         } = scratch;
-        rms_norm(graph, hidden, &layer.attention_norm, normed, DRAFT_ROWS);
+        self.norm(graph, hidden, &layer.attention_norm, normed, DRAFT_ROWS);
         self.convolve(graph, &layer.attention_conv, scratch)?;
         self.project_rows(graph, &layer.qkv, mixed, packed, scratch)?;
         let norms = HeadNorms {
             query: &layer.query_norm,
             key: &layer.key_norm,
         };
-        draft_attention(graph, packed, norms, rotation, ring, length, attention);
+        self.attention
+            .attend(graph, packed, norms, rotation, ring, length, attention);
         self.project_rows(graph, &layer.output, &attention.queries, branch, scratch)?;
         add_convolved(graph, &layer.attention_conv, scratch);
         Ok(())
@@ -364,7 +370,7 @@ impl Draft {
             ..
         } = scratch;
         let mlp = &layer.mlp;
-        rms_norm(graph, hidden, &layer.mlp_norm, normed, DRAFT_ROWS);
+        self.norm(graph, hidden, &layer.mlp_norm, normed, DRAFT_ROWS);
         self.convolve(graph, &layer.mlp_conv, scratch)?;
         self.project_rows(graph, &mlp.gate, mixed, gate, scratch)?;
         // The gate's projection has just tabulated the same rows.
@@ -399,6 +405,17 @@ impl Draft {
         let stage = ConvStage::Before;
         draft_conv(graph, normed, dynamic, &weights.base, stage, mixed);
         Ok(())
+    }
+
+    fn norm(
+        &self,
+        graph: &mut CommandGraph,
+        input: &Buffer,
+        weight: &Floats,
+        output: &Buffer,
+        rows: u32,
+    ) {
+        rms_norm_with(graph, self.dims.norm_epsilon, input, weight, output, rows);
     }
 
     fn project_rows(

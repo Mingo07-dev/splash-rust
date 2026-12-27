@@ -2,7 +2,7 @@
 //! gives for a block of tokens that follow it.
 
 use super::attention::attend;
-use super::{AttentionHistory, RMS_EPSILON, project, rms_norm, rope, sigmoid};
+use super::{AttentionHistory, project, rms_norm, rope, sigmoid};
 use crate::float::bf16_round;
 
 /// Convolutions of two taps around a sublayer.
@@ -31,14 +31,23 @@ pub struct DraftLayer {
     pub down: Vec<f32>,
 }
 
+/// What the layers of a draft do alike.
+pub struct DraftRules {
+    pub inverse_frequencies: Vec<f32>,
+    /// Tokens a row looks back on, itself the last.
+    pub window: usize,
+    /// Whether a row of a block attends only those of it up to its own.
+    pub causal: bool,
+    /// What the norms add to a mean square.
+    pub epsilon: f64,
+}
+
 pub struct Draft {
     pub context: Vec<f32>,
     pub context_norm: Vec<f32>,
     pub layers: Vec<DraftLayer>,
     pub norm: Vec<f32>,
-    pub inverse_frequencies: Vec<f32>,
-    /// Tokens before a block that its rows attend, less their place in it.
-    pub window: usize,
+    pub rules: DraftRules,
 }
 
 impl DraftConv {
@@ -62,38 +71,43 @@ impl DraftConv {
 
 impl DraftLayer {
     /// Adds a context token by its row of keys and values.
-    pub fn push(&self, history: &mut AttentionHistory, row: &[f32], frequencies: &[f32]) {
+    pub fn push(&self, history: &mut AttentionHistory, row: &[f32], rules: &DraftRules) {
         let (keys, values) = row.split_at(row.len() / 2);
         let position = history.keys.len() as u32;
-        let keys = rotated(keys, &self.key_norm, position, frequencies);
+        let keys = rotated(keys, &self.key_norm, position, rules);
         history.keys.push(keys);
         history.values.push(values.to_vec());
     }
 
-    /// What a block's rows of `queries` read from the `window` tokens up to
-    /// theirs, given their keys and values.
+    /// What a block's rows of `queries` read from the tokens before it and from
+    /// its own, given their keys and values.
     pub fn attend(
         &self,
         history: &AttentionHistory,
         queries: &[f32],
         key_values: &[f32],
-        frequencies: &[f32],
-        window: usize,
+        rules: &DraftRules,
     ) -> Vec<f32> {
         let head = self.query_norm.len();
         let rows = key_values.len() / (self.key_value.len() / self.context_width());
         let (width, kv_width) = (queries.len() / rows, key_values.len() / rows / 2);
         let shared = width / kv_width;
         let mut history = history.clone();
-        let rows = queries
-            .chunks_exact(width)
-            .zip(key_values.chunks_exact(2 * kv_width));
-        rows.flat_map(|(queries, key_values)| {
-            self.push(&mut history, key_values, frequencies);
-            let length = history.keys.len();
-            let tokens: Vec<usize> = (length.saturating_sub(window)..length).collect();
-            let position = length as u32 - 1;
-            let queries = rotated(queries, &self.query_norm, position, frequencies);
+        let first = history.keys.len();
+        for row in key_values.chunks_exact(2 * kv_width) {
+            self.push(&mut history, row, rules);
+        }
+        let rows = queries.chunks_exact(width).enumerate();
+        rows.flat_map(|(row, queries)| {
+            let seen = first + row + 1;
+            let end = if rules.causal {
+                seen
+            } else {
+                history.keys.len()
+            };
+            let tokens: Vec<usize> = (seen.saturating_sub(rules.window)..end).collect();
+            let position = seen as u32 - 1;
+            let queries = rotated(queries, &self.query_norm, position, rules);
             let heads = queries.chunks_exact(head).enumerate();
             let read = heads.flat_map(|(h, q)| attend(q, &history, &tokens, h / shared * head));
             read.collect::<Vec<_>>()
@@ -112,12 +126,12 @@ impl Draft {
     pub fn follow(&self, histories: &mut [AttentionHistory], captured: &[f32]) {
         let hidden = self.context_norm.len();
         let context = projected(captured, &self.context, self.context.len() / hidden);
-        let context = rounded(rms_norm(&context, &self.context_norm, RMS_EPSILON));
+        let context = rounded(rms_norm(&context, &self.context_norm, self.rules.epsilon));
         for (layer, history) in self.layers.iter().zip(histories) {
             let rows = projected(&context, &layer.key_value, hidden);
             let width = layer.key_value.len() / hidden;
             for row in rows.chunks_exact(width) {
-                layer.push(history, row, &self.inverse_frequencies);
+                layer.push(history, row, &self.rules);
             }
         }
     }
@@ -125,18 +139,18 @@ impl Draft {
     /// The normalized rows, which the vocabulary head and the selector take, of
     /// a block of embedded tokens after the context.
     pub fn propose(&self, histories: &[AttentionHistory], embedded: &[f32]) -> Vec<f32> {
-        let width = self.norm.len();
+        let (width, epsilon) = (self.norm.len(), self.rules.epsilon);
         let mut hidden = embedded.to_vec();
         for (layer, history) in self.layers.iter().zip(histories) {
             let (norm, conv) = (&layer.attention_norm, &layer.attention_conv);
-            hidden = around(conv, norm, &hidden, |rows| {
+            hidden = around(conv, norm, epsilon, &hidden, |rows| {
                 let queries = projected(rows, &layer.query, width);
                 let key_values = projected(rows, &layer.key_value, width);
-                let frequencies = &self.inverse_frequencies;
-                let read = layer.attend(history, &queries, &key_values, frequencies, self.window);
+                let read = layer.attend(history, &queries, &key_values, &self.rules);
                 projected(&read, &layer.output, layer.output.len() / width)
             });
-            hidden = around(&layer.mlp_conv, &layer.mlp_norm, &hidden, |rows| {
+            let (norm, conv) = (&layer.mlp_norm, &layer.mlp_conv);
+            hidden = around(conv, norm, epsilon, &hidden, |rows| {
                 let gate = projected(rows, &layer.gate, width);
                 let up = projected(rows, &layer.up, width);
                 let gated = up.iter().zip(gate).map(|(up, z)| up * (z * sigmoid(z)));
@@ -144,7 +158,7 @@ impl Draft {
                 projected(&gated, &layer.down, layer.down.len() / width)
             });
         }
-        rounded(rms_norm(&hidden, &self.norm, RMS_EPSILON))
+        rounded(rms_norm(&hidden, &self.norm, epsilon))
     }
 }
 
@@ -153,11 +167,12 @@ impl Draft {
 fn around(
     conv: &DraftConv,
     norm: &[f32],
+    epsilon: f64,
     rows: &[f32],
     sublayer: impl FnOnce(&[f32]) -> Vec<f32>,
 ) -> Vec<f32> {
     let hidden = norm.len();
-    let normed = rounded(rms_norm(rows, norm, RMS_EPSILON));
+    let normed = rounded(rms_norm(rows, norm, epsilon));
     let dynamic = projected(&normed, &conv.kernel, hidden);
     let mixed = rounded(conv.apply(0, &normed, &dynamic, hidden));
     let branch = conv.apply(1, &sublayer(&mixed), &dynamic, hidden);
@@ -176,10 +191,10 @@ fn rounded(values: Vec<f32>) -> Vec<f32> {
 
 /// A row's heads normalized, then turned to `position`: a dimension with the
 /// one half a head after it.
-fn rotated(row: &[f32], norm: &[f32], position: u32, frequencies: &[f32]) -> Vec<f32> {
-    let table = rope(position, frequencies);
+fn rotated(row: &[f32], norm: &[f32], position: u32, rules: &DraftRules) -> Vec<f32> {
+    let table = rope(position, &rules.inverse_frequencies);
     let turned = row.chunks_exact(norm.len()).flat_map(|head| {
-        let head = rounded(rms_norm(head, norm, RMS_EPSILON));
+        let head = rounded(rms_norm(head, norm, rules.epsilon));
         let (first, second) = head.split_at(table.len());
         let pairs = || first.iter().zip(second).zip(&table);
         let firsts = pairs().map(|((x, y), (c, s))| x * c - y * s);
@@ -213,9 +228,15 @@ mod tests {
 
     #[test]
     fn a_row_turns_each_dimension_with_the_one_half_a_head_on() {
-        let still = rotated(&[1.0, -1.0, 1.0, -1.0], &[1.0; 4], 0, &[1.0, 0.5]);
+        let rules = DraftRules {
+            inverse_frequencies: vec![1.0, 0.5],
+            window: 1,
+            causal: true,
+            epsilon: 1e-6,
+        };
+        let still = rotated(&[1.0, -1.0, 1.0, -1.0], &[1.0; 4], 0, &rules);
         assert_eq!(still, [1.0, -1.0, 1.0, -1.0]);
-        let turned = rotated(&[1.0, 0.0, 0.0, 0.0], &[0.5; 4], 1, &[1.0, 0.5]);
+        let turned = rotated(&[1.0, 0.0, 0.0, 0.0], &[0.5; 4], 1, &rules);
         assert_eq!(turned[0], bf16_round(1f32.cos()));
         assert_eq!(turned[2], bf16_round(1f32.sin()));
         assert_eq!((turned[1], turned[3]), (0.0, 0.0));

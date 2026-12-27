@@ -1,8 +1,8 @@
 // splash-rust: new file, after kernels/shared/normalization.metal of paperniuk/splash tag 1.9.1-m1.1 (353ce8f3).
 // Apache-2.0; see NOTICE.
 //
-// The norms of a model whose residual stream is fp32 (Muse Glimmer's), with F32 weights: the register path of that
-// file alone, for rows of whole 64-column spans.
+// The norms of a model whose residual stream is fp32 (Muse Glimmer's), with F32 weights, and that of its draft's bf16
+// rows, with bf16 weights: the register path of that file alone, for rows of whole 64-column spans.
 #include "metal/abi/KernelABI.h"
 #include "metal/kernels/common/gguf_sgmatrix.h"
 #include "metal/kernels/common/rms_epsilon.h"
@@ -56,16 +56,17 @@ inline float rms_inverse_of(thread const T (&first)[kNormColumns],
   return rms_inverse_of_sums<Epsilon>(sum, width, reductions, tid, lane, sg);
 }
 
-// A stream's rows normed into rows of Out: bf16 ones for the next projection, or fp32 ones in place.
-template <class Out, class Epsilon>
-inline void norm_rms_row(device const float *input, device const float *weight,
+// Rows of In, a stream's or a draft's, normed into rows of Out: bf16 ones for the next projection, or fp32 ones in
+// place.
+template <class In, class Weight, class Out, class Epsilon>
+inline void norm_rms_row(device const In *input, device const Weight *weight,
                          device Out *output, uint width, uint row,
                          uint thread_index, uint lane, uint simd_group,
                          threadgroup float *reductions) {
 #pragma clang fp reassociate(off)
-  device const float *row_input = input + row * width;
-  float x[kNormColumns];
-  float w[kNormColumns];
+  device const In *row_input = input + row * width;
+  In x[kNormColumns];
+  Weight w[kNormColumns];
   load_norm_chunk(row_input, width, 0, thread_index, x);
   load_norm_chunk(weight, width, 0, thread_index, w);
   const float inverse_rms = rms_inverse_of<Epsilon>(x, row_input, width, reductions,
@@ -78,21 +79,22 @@ inline void norm_rms_row(device const float *input, device const float *weight,
     for (uint i = 0; i < kNormColumns; ++i) {
       const uint column = begin + thread_index + kNormThreads * i;
       if (column < width)
-        output[row * width + column] = Out((x[i] * inverse_rms) * w[i]);
+        output[row * width + column] = Out((float(x[i]) * inverse_rms) * float(w[i]));
     }
   }
 }
-#define NORM_RMS(Name, Out, Epsilon) \
-  kernel void Name(device const float *input [[buffer(0)]], \
-      device const float *weight [[buffer(1)]], device Out *output [[buffer(2)]], \
+#define NORM_RMS(Name, In, Weight, Out, Epsilon) \
+  kernel void Name(device const In *input [[buffer(0)]], \
+      device const Weight *weight [[buffer(1)]], device Out *output [[buffer(2)]], \
       constant uint &width [[buffer(3)]], uint row [[threadgroup_position_in_grid]], \
       uint tid [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], \
       uint sg [[simdgroup_index_in_threadgroup]]) { \
     threadgroup float reductions[8]; \
-    norm_rms_row<Out, Epsilon>(input, weight, output, width, row, tid, lane, sg, reductions); \
+    norm_rms_row<In, Weight, Out, Epsilon>(input, weight, output, width, row, tid, lane, sg, reductions); \
   }
-NORM_RMS(norm_rms_f32_input_e5_f32, bfloat, RmsEpsilonE5)
-NORM_RMS(norm_rms_f32_rows_e5_f32, float, RmsEpsilonE5)
+NORM_RMS(norm_rms_f32_input_e5_f32, float, float, bfloat, RmsEpsilonE5)
+NORM_RMS(norm_rms_f32_rows_e5_f32, float, float, float, RmsEpsilonE5)
+NORM_RMS(norm_rms_e5, bfloat, bfloat, bfloat, RmsEpsilonE5)
 #undef NORM_RMS
 
 // A row's normed values, as norm_rms_row's, into its output and the register tile's table (gguf_sg::Table16F) from

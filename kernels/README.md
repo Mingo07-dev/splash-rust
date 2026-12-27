@@ -17,6 +17,7 @@
   says so in its notice. Our own files (notice "new file") sit beside upstream's.
   `import-kernels.sh` leaves both as they are.
 - Muse Glimmer's kernels (`shared/{stream_norm,row_convert,glimmer_attention}.metal`,
-  `common/rms_epsilon.h`) are such files, written after those of 1.9.1-m1.1 on the
+  `common/rms_epsilon.h`) and those of its draft that M6's lacks
+  (`shared/draft_e5.metal`) are such files, written after those of 1.9.1-m1.1 on the
   1.8.2-m1 headers here: the newer headers would change M6's.
 - Requires the Xcode Metal toolchain (`xcrun -sdk macosx metal --version`).

@@ -142,8 +142,12 @@ fn reference_draft(folder: &Path, dims: &DraftDimensions) -> reference::Draft {
         context_norm: floats("hidden_norm.weight", &[hidden]),
         layers: (0..dims.layers).map(layer).collect(),
         norm: floats("norm.weight", &[hidden]),
-        inverse_frequencies: dims.inverse_frequencies(),
-        window: dims.window as usize,
+        rules: reference::DraftRules {
+            inverse_frequencies: dims.inverse_frequencies(),
+            window: dims.window as usize,
+            causal: dims.causal,
+            epsilon: dims.norm_epsilon.value(),
+        },
     }
 }
 
