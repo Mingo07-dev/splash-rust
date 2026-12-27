@@ -1,13 +1,24 @@
 # Handoff
 
-- **Date:** 2026-12-27 (Next); the rest 2026-12-25
+- **Date:** 2026-12-28 (Next, repositories); the rest 2026-12-25
 - **Plan:** `.agents/plans/2026-12-19-rust-port/plan.md` (phases; local only), with one file a phase beside it.
 
 ## Next
 
-The builds for objectives 2 and 3 are chosen: Muse Glimmer G1 (Unbound, INT4-Q4_K) and NemoChonk Nano R3 (LiberShift, IQ3_XXS), measures in `.agents/plans/2026-12-25-uncensored-builds/results.md`. Draft port plans: `p9-glimmer.md` and `p8-nemochonk.md` beside the rust-port plan. The user settled the order on 2026-12-27: Glimmer first, NemoChonk decided when it is finished. Its decisions are settled (a trait per family, faster than splash-m1, images included) and its slice 0 is done: the Glimmer references are in `testdata/oracle/glimmer/`, made by the dumps of `scripts/oracle/` with `--family glimmer`.
+**Autopilot run `p9-glimmer`, paused on 2026-12-28 at about 00:20 because the computer was switched off.** The user says "riprendiamo l'autopilot p9-glimmer" to go on: `mingo autopilot resume`, then read `.agents/autopilot/2026-12-27-p9-glimmer/brief.md` (limits, permissions, nothing to be asked again), its `log.md` and `.agents/plans/2026-12-19-rust-port/p9-glimmer.md`. The user is away during the run: park questions in `log.md`.
 
-**Autopilot run paused** on 2026-12-27, before any code: the user updates the suite first, then goes on in a new session. The intake is done, nothing is to be asked again: goal (slices 1 to 8, images included), limits and permissions are in `.agents/autopilot/2026-12-27-p9-glimmer/brief.md`. When the user says to go on: `mingo autopilot resume`, read the brief and its `log.md`, then start slice 1 of `p9-glimmer.md` (tokenizer, template, Q4_K dequant against the references). Seen so far: `Tokenizer::from_metadata` (`crates/splash-tokenizer/src/lib.rs`) takes only the `qwen4` pre-tokenizer, so Glimmer's needs its own pattern; the models to copy for the tests are `m6_oracle.rs` there and `m6_dequant_oracle.rs` in `splash-gguf`. The projector for slice 8 is in `~/models/glimmer/mmproj-meta-int4/`, sha256 as published.
+Slices 1 to 5 are done and committed on `dev` (not pushed): Muse Glimmer runs with its draft through `splash generate`. Next is slice 6, in the order written there:
+
+1. Memory at 128K with the draft: about 21.4 GB computed, the limit is 20. Prompts to the draft in smaller parts, fewer prefix copies (`MOST` in `crates/splash-engine/src/prefix.rs`), then `glimmer_needle` and `glimmer_resume` with the draft.
+2. splash-m1 1.9.1 timed on the 20 texts with a free GPU: the true bar for check 3 (24.2 tok/s in slice 0's log, ours 23.2).
+3. Experiment A of `p9-speed-notes.md`: a wide tile for uniform Q4 blocks (A0 says at least 12 ms less of a 147 ms cycle).
+4. Spares beside the chain (+3 to +6 % simulated).
+
+Then slice 7 (server: `p9-server-notes.md`) and slice 8 (images: `p9-vision.md`, with a focused security review of the image parsers), `report.md`, `mingo autopilot stop`, commit of the run files.
+
+Checks of the plan: 1 (upstream's best tokens), 2 (same tokens with the draft) met; 4 (needles, memory) met without the draft; 5 (M6 unchanged) holds so far; 3 (speed) and 6 (images) open.
+
+To know: this Mac has 24 GPU cores; one model in memory at a time; the GPU slows by about 12 % after 15-20 s of load; the tests' environment variables are in `AGENTS.md`, the paths of the models in `~/models/glimmer/` and `~/models/qwen4-m6/`, splash-m1 1.9.1 in `~/models/engines/splash-m1-1.9.1-m1.1`. The run's scratchpad was under `/private/tmp` and may be gone.
 
 ## Goal
 
@@ -37,7 +48,8 @@ Not investigated:
 `blk.40` (the MTP block) is not loaded; it holds Qwen's current weights within Q5_K rounding.
 
 .:
-- Branch: `dev` and `main` at the same commit, both ahead of GitHub (400cacc): pushing is left to the user
+- Branch: `dev` is ahead of `main` by P9's slices 1 to 5; both are ahead of GitHub (400cacc): pushing is left to the user. `main` waits for the run's end.
 - Uncommitted: the run folders `2026-12-27-nemochonk-choice` (finished) and `2026-12-27-p9-glimmer` (paused) in `.agents/autopilot/`
+- Left over: branches `p9-slice3a`, `p9-slice3b`, `p9-slice5a` (all on `dev`) and their worktrees in the run's scratchpad; removing them waits for the user's yes.
 
 reference/ clones: untouched, clean.
