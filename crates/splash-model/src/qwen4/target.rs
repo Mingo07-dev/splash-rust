@@ -1,19 +1,45 @@
 //! The family behind what the engine and a draft use of any.
 
+use splash_gguf::GgufFile;
 use splash_metal::{Buffer, CommandGraph, Device};
 
-use super::dimensions::{DEFAULT_SAMPLING, STOP_TOKENS};
+use super::dimensions::{DEFAULT_SAMPLING, STOP_TOKENS, inverse_frequencies};
 use super::graph::{Checkpoint, Model, Scratch, States, Step};
 use super::kv::MOST_TOKENS;
+use super::vocabulary::narrower_heads;
 use crate::Result;
+use crate::draft::DraftHead;
 use crate::ops::{DRAFT_ROWS, Tree};
+use crate::planes::Planes;
 use crate::sampling::Sampling;
 use crate::selection::RowMode;
-use crate::target::{TargetModel, TargetScratch, TargetSizes, TargetStates};
+use crate::target::{DraftTarget, TargetModel, TargetScratch, TargetSizes, TargetStates};
 
 /// Of M6 on an M1 Max after a few hundred tokens, for as many guesses as its
 /// draft makes.
 const CYCLE_COSTS: [f32; DRAFT_ROWS as usize] = [27.4, 30.7, 33.3, 35.0, 36.6, 38.1, 39.6, 41.3];
+
+impl DraftTarget for Model<'_> {
+    fn sizes(&self) -> TargetSizes {
+        self.dims.sizes()
+    }
+
+    fn embed_tokens(&self, graph: &mut CommandGraph, tokens: &Buffer, output: &Buffer, rows: u32) {
+        self.embed_tokens(graph, tokens, output, rows);
+    }
+
+    fn inverse_frequencies(&self, theta: f32, pairs: u32) -> Vec<f32> {
+        inverse_frequencies(theta, pairs)
+    }
+
+    fn vocabulary_head(&self) -> &Planes {
+        &self.head.output
+    }
+
+    fn narrower_heads(&self, device: &Device, file: &GgufFile) -> Result<Vec<DraftHead>> {
+        narrower_heads(device, file, self)
+    }
+}
 
 impl TargetModel for Model<'_> {
     type States = States;
@@ -24,10 +50,6 @@ impl TargetModel for Model<'_> {
     const DEFAULT_SAMPLING: Sampling = DEFAULT_SAMPLING;
     const MOST_TOKENS: u32 = MOST_TOKENS;
     const CYCLE_COSTS: &'static [f32] = &CYCLE_COSTS;
-
-    fn sizes(&self) -> TargetSizes {
-        self.dims.sizes()
-    }
 
     fn mode(&self) -> RowMode {
         self.mode
@@ -78,10 +100,6 @@ impl TargetModel for Model<'_> {
 
     fn decode_rest(&self, graph: &mut CommandGraph, step: &Step, scratch: &Scratch) -> Result<()> {
         self.decode_rest(graph, step, scratch)
-    }
-
-    fn embed_tokens(&self, graph: &mut CommandGraph, tokens: &Buffer, output: &Buffer, rows: u32) {
-        self.embed_tokens(graph, tokens, output, rows);
     }
 }
 

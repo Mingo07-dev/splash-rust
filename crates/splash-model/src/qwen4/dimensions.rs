@@ -249,13 +249,15 @@ impl Dimensions {
 
     /// The inverse frequency of each rotated pair.
     pub fn inverse_frequencies(&self) -> Vec<f32> {
-        (0..self.rotary_pairs)
-            .map(|pair| {
-                self.rope_theta
-                    .powf(-(pair as f32) / self.rotary_pairs as f32)
-            })
-            .collect()
+        inverse_frequencies(self.rope_theta, self.rotary_pairs)
     }
+}
+
+/// The inverse frequency of each of `pairs` rotated pairs of base `theta`, by
+/// the roundings of upstream 1.8.2.
+pub(super) fn inverse_frequencies(theta: f32, pairs: u32) -> Vec<f32> {
+    let frequency = |pair| theta.powf(-(pair as f32) / pairs as f32);
+    (0..pairs).map(frequency).collect()
 }
 
 #[cfg(test)]

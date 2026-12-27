@@ -7,6 +7,7 @@ pub mod layers;
 pub mod ple;
 pub mod state;
 mod target;
+mod vocabulary;
 pub mod weights;
 
 pub use dimensions::Dimensions;

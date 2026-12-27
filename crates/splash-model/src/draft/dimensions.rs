@@ -65,13 +65,6 @@ impl DraftDimensions {
         Self::from_config(&config, target)
     }
 
-    /// The inverse frequency of each rotated pair of a head.
-    pub fn inverse_frequencies(&self) -> Vec<f32> {
-        let pairs = self.head / 2;
-        let frequency = |pair| self.rope_theta.powf(-(pair as f32) / pairs as f32);
-        (0..pairs).map(frequency).collect()
-    }
-
     pub fn attention(&self) -> DraftHeads {
         DraftHeads {
             query: self.heads,

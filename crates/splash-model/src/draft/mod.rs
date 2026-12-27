@@ -4,9 +4,10 @@
 mod chain;
 pub mod dimensions;
 mod model;
-mod vocabulary;
+pub(crate) mod vocabulary;
 pub mod weights;
 
 pub use chain::{Guess, drawn_chain, greedy_guesses};
 pub use dimensions::DraftDimensions;
 pub use model::{Draft, DraftCheckpoint, DraftContext, DraftScratch};
+pub use vocabulary::DraftHead;

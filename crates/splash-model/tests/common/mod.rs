@@ -3,6 +3,7 @@
 // Each test binary uses a part.
 #![allow(dead_code)]
 
+pub mod draft;
 pub mod glimmer;
 pub mod rows;
 pub mod steps;

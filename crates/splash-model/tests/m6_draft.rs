@@ -12,82 +12,19 @@ mod common;
 
 use std::path::{Path, PathBuf};
 
+use common::draft::{STARTS, Upstream, WIDTH, assert_agrees, propose};
 use common::*;
-use serde_json::Value;
-use splash_metal::Buffer;
 use splash_model::affine::{dequantize_affine4, quantize_affine4};
-use splash_model::draft::{Draft, DraftDimensions, DraftScratch};
+use splash_model::draft::{Draft, DraftDimensions};
 use splash_model::float::bf16_to_f32;
-use splash_model::ops::{CANDIDATES, DRAFT_ROWS, Lattice, MAX_PROMPT_ROWS};
+use splash_model::ops::{DRAFT_ROWS, Lattice, MAX_PROMPT_ROWS};
 use splash_model::qwen4::graph::{Model, States};
 use splash_model::reference::{self, AttentionHistory};
 use splash_model::safetensors::SafetensorsFile;
 use splash_model::target::TargetModel;
 
-/// The tokens before each of the oracle's proposals.
-const STARTS: [usize; 3] = [100, 700, 2040];
 /// The one the reference, slow, follows too.
 const REFERENCE_START: usize = 100;
-
-const WIDTH: usize = CANDIDATES as usize;
-
-fn oracle(name: &str) -> PathBuf {
-    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/oracle");
-    Path::new(folder).join(name)
-}
-
-fn words<const N: usize, T>(name: &str, word: fn([u8; N]) -> T) -> Vec<T> {
-    let bytes = std::fs::read(oracle(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
-    let words = bytes.as_chunks().0.iter();
-    words.map(|&bytes| word(bytes)).collect()
-}
-
-/// Upstream's proposal after `start` tokens, and its anchor.
-fn upstream_lattice(start: usize) -> (Lattice, u32) {
-    let text = std::fs::read(oracle(&format!("draft/start_{start}.json"))).unwrap();
-    let json: Value = serde_json::from_slice(&text).unwrap();
-    let numbers = |name: &str| -> Vec<f64> {
-        let list = json[name].as_array().expect(name).iter();
-        list.map(|n| n.as_f64().unwrap()).collect()
-    };
-    let floats = |name| numbers(name).iter().map(|&n| n as f32).collect();
-    let lattice = Lattice {
-        tokens: numbers("candidates").iter().map(|&n| n as u32).collect(),
-        logits: floats("unary"),
-        edges: floats("edges"),
-    };
-    (lattice, json["anchor"].as_u64().unwrap() as u32)
-}
-
-/// Prints how far a proposal is from upstream's, and holds it to `bound` on
-/// the logits and edges of the candidates both have.
-fn assert_agrees(label: &str, got: &Lattice, want: &Lattice, bound: f32) {
-    let (mut shared, mut worst, mut worst_edge) = (0, 0.0f32, 0.0f32);
-    for position in 0..want.tokens.len() / WIDTH {
-        let row = position * WIDTH..(position + 1) * WIDTH;
-        let (ours, theirs) = (&got.tokens[row.clone()], &want.tokens[row.clone()]);
-        let places = theirs.iter().map(|t| ours.iter().position(|o| o == t));
-        for (theirs, ours) in places.enumerate().filter_map(|(t, o)| Some((t, o?))) {
-            shared += 1;
-            let difference = got.logits[row.start + ours] - want.logits[row.start + theirs];
-            worst = worst.max(difference.abs());
-            // The first position's edges are the anchor's.
-            if position == 0 {
-                let table = position * WIDTH * WIDTH;
-                let difference = got.edges[table + ours] - want.edges[table + theirs];
-                worst_edge = worst_edge.max(difference.abs());
-            }
-        }
-        assert_eq!(ours[0], theirs[0], "{label}: best of position {position}");
-    }
-    println!(
-        "{label}: {shared} of {} candidates shared, logits off by at most {worst}, \
-         the anchor's edges by {worst_edge}",
-        want.tokens.len()
-    );
-    assert!(worst <= bound && worst_edge <= bound, "{label}");
-    assert!(shared * 10 >= want.tokens.len() * 9, "{label}");
-}
 
 /// The draft's weights as its tiles hold them, for the reference.
 fn reference_draft(folder: &Path, dims: &DraftDimensions) -> reference::Draft {
@@ -137,13 +74,14 @@ fn reference_draft(folder: &Path, dims: &DraftDimensions) -> reference::Draft {
         }
     };
     let captured = dims.captured_layers.len() * hidden;
+    let frequency = |pair| dims.rope_theta.powf(-(pair as f32) / (head / 2) as f32);
     reference::Draft {
         context: rounded("fc", hidden, captured),
         context_norm: floats("hidden_norm.weight", &[hidden]),
         layers: (0..dims.layers).map(layer).collect(),
         norm: floats("norm.weight", &[hidden]),
         rules: reference::DraftRules {
-            inverse_frequencies: dims.inverse_frequencies(),
+            inverse_frequencies: (0..head / 2).map(frequency).collect(),
             window: dims.window as usize,
             causal: dims.causal,
             epsilon: dims.norm_epsilon.value(),
@@ -182,28 +120,6 @@ fn reference_logits(
         .collect()
 }
 
-/// What the draft proposes after the target's `captured` rows.
-fn propose(
-    m6: &M6,
-    (model, draft): (&Model, &Draft),
-    captured: &Buffer,
-    tokens: &[u32],
-    anchor: u32,
-    scratch: &DraftScratch,
-) -> Lattice {
-    let device = &m6.device;
-    let mut context = draft.context(device).unwrap();
-    m6.run(|graph| {
-        draft
-            .follow(graph, device, &mut context, captured, 0, tokens, scratch)
-            .unwrap();
-        draft
-            .propose(graph, device, model, &context, anchor, scratch)
-            .unwrap();
-    });
-    draft.lattice(scratch).unwrap()
-}
-
 #[test]
 #[ignore = "needs the draft (SPLASH_RUST_DRAFT) and the M6 GGUF (SPLASH_RUST_M6_GGUF)"]
 fn the_draft_proposes_upstreams_tokens() {
@@ -219,17 +135,15 @@ fn the_draft_proposes_upstreams_tokens() {
         .capturing(device, scratch, &dims.captured_layers, MAX_PROMPT_ROWS)
         .unwrap();
     let passes = draft.scratch(device, MAX_PROMPT_ROWS).unwrap();
-    let ids = words("long/ids.u32", u32::from_le_bytes);
+    let ids = oracle_ids(tokens as usize + 1);
     let width = dims.captured_layers.len() * dims.hidden as usize;
     for start in STARTS {
         let mut states = States::new(device, &model.dims, 1, tokens).unwrap();
         let step = model.prompt(device, &mut states, 0, &ids[..start]).unwrap();
         m6.run(|g| model.decode(g, &step, &scratch).unwrap());
         let ours = &scratch.captures().unwrap().rows;
-        let theirs = words(
-            &format!("draft/start_{start}.captures.bf16"),
-            u16::from_le_bytes,
-        );
+        let upstream = Upstream::read("", start);
+        let (theirs, anchor) = (&upstream.captured, upstream.anchor);
         assert_eq!(theirs.len(), start * width);
         let got = read_bf16(&ours.view(0, 2 * theirs.len()).unwrap());
         let want: Vec<f32> = theirs.iter().map(|&w| bf16_to_f32(w)).collect();
@@ -237,19 +151,23 @@ fn the_draft_proposes_upstreams_tokens() {
         println!("after {start}: captured rows off by at most {error}");
         assert!(error == 0.0, "captures after {start}");
 
-        let (lattice, anchor) = upstream_lattice(start);
         assert_eq!(anchor, ids[start]);
         let both = (&model, &draft);
-        let theirs = device.buffer_with(&theirs).unwrap();
-        let proposed = propose(&m6, both, &theirs, &ids[..start], anchor, &passes);
+        let theirs = device.buffer_with(theirs).unwrap();
+        let proposed = propose(device, both, &theirs, &ids[..start], anchor, &passes);
         assert_agrees(
             &format!("after {start}, its rows"),
             &proposed,
-            &lattice,
+            &upstream.lattice,
             0.0,
         );
-        let own = propose(&m6, both, ours, &ids[..start], anchor, &passes);
-        assert_agrees(&format!("after {start}, our rows"), &own, &lattice, 0.0);
+        let own = propose(device, both, ours, &ids[..start], anchor, &passes);
+        assert_agrees(
+            &format!("after {start}, our rows"),
+            &own,
+            &upstream.lattice,
+            0.0,
+        );
 
         if start == REFERENCE_START {
             let reference = reference_draft(&folder, dims);

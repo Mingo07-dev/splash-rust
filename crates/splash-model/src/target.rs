@@ -1,16 +1,41 @@
 //! What the engine and a draft use of a model, whatever its family: each one
 //! implements it for its own.
 
+use splash_gguf::GgufFile;
 use splash_metal::{Buffer, CommandGraph, Device};
 
+use crate::draft::DraftHead;
 use crate::ops::{Block, Tree};
+use crate::planes::Planes;
 use crate::sampling::Sampling;
 use crate::selection::RowMode;
 use crate::{ModelError, Result};
 
+/// What a draft shares with the model it was made for.
+pub trait DraftTarget {
+    fn sizes(&self) -> TargetSizes;
+
+    /// The embedded `tokens`, bf16.
+    fn embed_tokens(&self, graph: &mut CommandGraph, tokens: &Buffer, output: &Buffer, rows: u32);
+
+    /// The inverse frequency of each of `pairs` rotated pairs of base `theta`,
+    /// by the roundings of the family's upstream.
+    fn inverse_frequencies(&self, theta: f32, pairs: u32) -> Vec<f32>;
+
+    /// The head over the whole vocabulary, without its norm.
+    fn vocabulary_head(&self) -> &Planes;
+
+    /// Heads over the parts of the vocabulary that most texts keep to, the
+    /// smallest first, which a draft proposes with sooner. The model is that in
+    /// `file`.
+    fn narrower_heads(&self, _device: &Device, _file: &GgufFile) -> Result<Vec<DraftHead>> {
+        Ok(Vec::new())
+    }
+}
+
 /// A model that takes tokens in and leaves logits, whose tokens a draft may
 /// guess.
-pub trait TargetModel {
+pub trait TargetModel: DraftTarget {
     /// What its lanes carry from step to step.
     type States: TargetStates<Step = Self::Step>;
     /// A decode step of some lanes, or a part of one's prompt.
@@ -26,8 +51,6 @@ pub trait TargetModel {
     const MOST_TOKENS: u32;
     /// Milliseconds of a cycle that tries 0, 1, ... guesses, as measured.
     const CYCLE_COSTS: &'static [f32];
-
-    fn sizes(&self) -> TargetSizes;
 
     /// How the rows of its steps are computed.
     fn mode(&self) -> RowMode;
@@ -107,9 +130,6 @@ pub trait TargetModel {
         step: &Self::Step,
         scratch: &Self::Scratch,
     ) -> Result<()>;
-
-    /// The embedded `tokens`, bf16.
-    fn embed_tokens(&self, graph: &mut CommandGraph, tokens: &Buffer, output: &Buffer, rows: u32);
 }
 
 /// The sizes of a model that a draft must have been made for.

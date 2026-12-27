@@ -18,10 +18,9 @@ use crate::ops::{
     Target, draft_conv, draft_rope_tables, draft_select, rms_norm_with,
 };
 use crate::planes::{Floats, MlpWeights, Planes};
-use crate::qwen4::graph::Model;
 use crate::scratch::{Rows, linear_scratch};
 use crate::selection::RowMode;
-use crate::target::TargetModel;
+use crate::target::DraftTarget;
 use crate::{ModelError, Result};
 
 /// A draft for one target, whose embedding and vocabulary head it shares.
@@ -131,19 +130,22 @@ impl Draft {
         device: &Device,
         folder: &Path,
         file: &GgufFile,
-        target: &Model<'_>,
+        target: &impl DraftTarget,
     ) -> Result<Self> {
         let dims = DraftDimensions::read(folder, target.sizes())?;
         let weights = DraftWeights::load(device, folder, &dims)?;
         let queries = dims.heads * dims.head;
         let cores = device.capabilities().gpu_cores;
         let layers = weights.layers.iter();
+        let mut heads = target.narrower_heads(device, file)?;
+        heads.push(DraftHead::whole(device, target.vocabulary_head())?);
+        let frequencies = target.inverse_frequencies(dims.rope_theta, dims.head / 2);
         Ok(Self {
             context_kv: layers
                 .map(|l| l.qkv.rows_in(queries..l.qkv.rows))
                 .collect::<Result<_>>()?,
-            heads: DraftHead::of(device, file, target)?,
-            inverse_frequencies: device.buffer_with(&dims.inverse_frequencies())?,
+            heads,
+            inverse_frequencies: device.buffer_with(&frequencies)?,
             attention: DraftAttention::new(dims.attention(), cores)?,
             linear: LinearOps {
                 cores,
@@ -274,7 +276,7 @@ impl Draft {
         &self,
         graph: &mut CommandGraph,
         device: &Device,
-        target: &impl TargetModel,
+        target: &impl DraftTarget,
         context: &DraftContext,
         anchor: u32,
         scratch: &DraftScratch,

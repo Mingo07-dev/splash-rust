@@ -156,15 +156,22 @@ impl Dimensions {
         self.kv_heads * self.head
     }
 
-    /// The inverse frequency of each rotated pair, by upstream's roundings.
+    /// The inverse frequency of each rotated pair.
     pub fn inverse_frequencies(&self) -> Vec<f32> {
-        let frequency = |pair| {
-            let exponent = pair as f32 / self.rotary_pairs as f32;
-            let power = f64::from(self.rope_theta).powf(f64::from(exponent));
-            1.0 / power as f32
-        };
-        (0..self.rotary_pairs).map(frequency).collect()
+        inverse_frequencies(self.rope_theta, self.rotary_pairs)
     }
+}
+
+/// The inverse frequency of each of `pairs` rotated pairs of base `theta`, by
+/// the roundings of upstream 1.9.1: up to an ulp off those of 1.8.2, which is
+/// enough to change a draft's logits.
+pub fn inverse_frequencies(theta: f32, pairs: u32) -> Vec<f32> {
+    let frequency = |pair| {
+        let exponent = pair as f32 / pairs as f32;
+        let power = f64::from(theta).powf(f64::from(exponent));
+        1.0 / power as f32
+    };
+    (0..pairs).map(frequency).collect()
 }
 
 #[cfg(test)]
@@ -295,6 +302,23 @@ mod tests {
         let d = GLIMMER_30B;
         let full: Vec<u32> = (0..d.layers).filter(|&l| d.is_full_attention(l)).collect();
         assert_eq!((full.len(), full[0], full[1], full[12]), (13, 3, 7, 51));
+    }
+
+    #[test]
+    fn inverse_frequencies_round_the_power_and_then_its_reciprocal() {
+        let f = inverse_frequencies(5e5, 64);
+        assert_eq!((f.len(), f[0]), (64, 1.0));
+        // From 60 decimal digits; rounded once, those of pairs 2, 4 and 8 would
+        // be an ulp less.
+        let bits = [2, 4, 6, 8, 63].map(|pair: usize| f[pair].to_bits());
+        let exact = [
+            0x3f29_e1c6,
+            0x3ee1_77bc,
+            0x3e95_9ee3,
+            0x3e46_93b0,
+            0x3624_c2ff,
+        ];
+        assert_eq!(bits, exact);
     }
 
     #[test]

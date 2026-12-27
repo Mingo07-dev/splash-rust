@@ -2,15 +2,16 @@
 
 use splash_metal::{Buffer, CommandGraph, Device};
 
-use super::dimensions::{DEFAULT_SAMPLING, STOP_TOKENS};
+use super::dimensions::{DEFAULT_SAMPLING, STOP_TOKENS, inverse_frequencies};
 use super::graph::{Captures, Model, Scratch, Step};
 use super::kv::{KvCheckpoint, KvStates, MOST_TOKENS};
 use crate::ops::{Block, Tree};
+use crate::planes::Planes;
 use crate::sampling::Sampling;
 use crate::scratch::Rows;
 use crate::selection::RowMode;
 use crate::target::{
-    TargetModel, TargetScratch, TargetSizes, TargetStates, check_tokens, step_block,
+    DraftTarget, TargetModel, TargetScratch, TargetSizes, TargetStates, check_tokens, step_block,
 };
 use crate::{ModelError, Result};
 
@@ -21,6 +22,24 @@ const CYCLE_COSTS: [f32; 8] = [112.2, 112.9, 113.6, 115.1, 114.8, 115.2, 116.1, 
 /// Layers of a step the GPU starts on while the others are put together.
 const FIRST_LAYERS: usize = 2;
 
+impl DraftTarget for Model {
+    fn sizes(&self) -> TargetSizes {
+        self.dims.sizes()
+    }
+
+    fn embed_tokens(&self, graph: &mut CommandGraph, tokens: &Buffer, output: &Buffer, rows: u32) {
+        self.embed_tokens(graph, tokens, output, rows);
+    }
+
+    fn inverse_frequencies(&self, theta: f32, pairs: u32) -> Vec<f32> {
+        inverse_frequencies(theta, pairs)
+    }
+
+    fn vocabulary_head(&self) -> &Planes {
+        &self.head.output
+    }
+}
+
 impl TargetModel for Model {
     type States = KvStates;
     type Step = Step;
@@ -30,10 +49,6 @@ impl TargetModel for Model {
     const DEFAULT_SAMPLING: Sampling = DEFAULT_SAMPLING;
     const MOST_TOKENS: u32 = MOST_TOKENS;
     const CYCLE_COSTS: &'static [f32] = &CYCLE_COSTS;
-
-    fn sizes(&self) -> TargetSizes {
-        self.dims.sizes()
-    }
 
     fn mode(&self) -> RowMode {
         self.mode
@@ -110,10 +125,6 @@ impl TargetModel for Model {
             self.decode_layer(graph, index, step, scratch)?;
         }
         self.decode_head(graph, step, scratch)
-    }
-
-    fn embed_tokens(&self, graph: &mut CommandGraph, tokens: &Buffer, output: &Buffer, rows: u32) {
-        self.embed_tokens(graph, tokens, output, rows);
     }
 }
 
