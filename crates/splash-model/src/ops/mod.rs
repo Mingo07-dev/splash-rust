@@ -4,18 +4,21 @@
 mod attention;
 mod block;
 mod copy;
+mod dense_attention;
 mod draft;
 mod embedding;
 mod gdn;
 mod hyper;
 mod indexer;
 mod linear;
+mod logits;
 mod moe;
 mod ngram;
 mod normalization;
 mod rope;
 mod sampling;
 mod selector;
+mod stream_norm;
 mod tree;
 
 pub(crate) use attention::KvLayer;
@@ -24,7 +27,9 @@ pub use attention::{
     attention_rows,
 };
 pub use block::{Block, MAX_BLOCK_ROWS, MAX_PROMPT_ROWS};
-pub use copy::{RowsAt, copy_rows};
+pub use copy::{RowsAt, copy_rows, copy_stream_rows};
+pub(crate) use dense_attention::dense_attention_commit;
+pub use dense_attention::{DENSE_ATTENTION_PACKED, DenseAttentionScratch, dense_attention};
 pub use draft::{
     CONV_GROUP, CONV_STAGES, CONV_TAPS, ConvStage, DRAFT_HEAD, DRAFT_HEADS, DRAFT_KV_HEADS,
     DRAFT_ROWS, DRAFT_WINDOW, DraftAttentionScratch, DraftRing, HeadNorms, Rotation,
@@ -40,6 +45,7 @@ pub use indexer::{
 pub use linear::{
     Input, InputTable, LinearOps, LinearScratch, ScratchSize, Target, float_projection,
 };
+pub use logits::{LogitFinish, finish_logits};
 pub use moe::{MoePlan, MoeScratch, moe_combine, moe_experts, moe_route};
 pub use ngram::{ngram_commit, ngram_convolution, ngram_gate};
 pub use normalization::rms_norm;
@@ -50,6 +56,9 @@ pub use sampling::{
 };
 pub use selector::{
     CANDIDATES, Columns, Lattice, PROPOSED, SELECTOR_RANK, SelectorScratch, draft_select,
+};
+pub use stream_norm::{
+    ProjectionInput, StreamRows, add_residual, add_residual_and_norm, norm_stream, norm_tokens,
 };
 pub use tree::{Tree, path_rows};
 

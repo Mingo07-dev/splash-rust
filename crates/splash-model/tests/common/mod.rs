@@ -3,6 +3,8 @@
 // Each test binary uses a part.
 #![allow(dead_code)]
 
+pub mod rows;
+
 use splash_gguf::{GgufFile, TensorType, dequantize_to_vec};
 use splash_metal::{Buffer, CommandGraph, Device};
 use splash_model::float::{bf16_bits, bf16_round, bf16_to_f32};

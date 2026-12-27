@@ -14,6 +14,9 @@
 - Not built: upstream's `host_step.metal` (Metal internals pragma, only used by
   ANE host steps, out of scope).
 - Kernels are rewritten only where a measurement justifies it; a rewritten file
-  says so in its notice. Our own files (notice "new file") sit beside upstream's:
-  `import-kernels.sh` deletes them, so restore them from git after a sync.
+  says so in its notice. Our own files (notice "new file") sit beside upstream's.
+  `import-kernels.sh` leaves both as they are.
+- Muse Glimmer's kernels (`shared/{stream_norm,row_convert,glimmer_attention}.metal`,
+  `common/rms_epsilon.h`) are such files, written after those of 1.9.1-m1.1 on the
+  1.8.2-m1 headers here: the newer headers would change M6's.
 - Requires the Xcode Metal toolchain (`xcrun -sdk macosx metal --version`).

@@ -1,6 +1,6 @@
 //! The n-gram embedding of one row after another.
 
-use super::{project, rms_norm, sigmoid};
+use super::{RMS_EPSILON, project, rms_norm, sigmoid};
 use crate::float::bf16_round;
 use crate::qwen4::Dimensions;
 
@@ -29,12 +29,12 @@ impl Ple<'_> {
         let (mut gated, mut input) = (Vec::new(), Vec::new());
         for s in 0..self.dims.streams as usize {
             let part = |row: &'_ [f32]| row[s * hidden..][..hidden].to_vec();
-            let k = rms_norm(&part(key), &part(&self.key_norm));
-            let q = rms_norm(&part(streams), &part(&self.query_norm));
+            let k = rms_norm(&part(key), &part(&self.key_norm), RMS_EPSILON);
+            let q = rms_norm(&part(streams), &part(&self.query_norm), RMS_EPSILON);
             let score = project(&k, &q, hidden)[0].0 / (hidden as f32).sqrt();
             let gate = sigmoid(score.signum() * score.abs().max(1e-6).sqrt());
             let row: Vec<f32> = value.iter().map(|v| v * gate).collect();
-            let normalized = rms_norm(&row, &part(&self.convolution_norm));
+            let normalized = rms_norm(&row, &part(&self.convolution_norm), RMS_EPSILON);
             input.extend(normalized.into_iter().map(bf16_round));
             gated.extend(row);
         }

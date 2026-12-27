@@ -1,6 +1,6 @@
 //! The gated attention over the tokens before a row, and the indexer's keys.
 
-use super::{rms_norm, rope, sigmoid};
+use super::{RMS_EPSILON, rms_norm, rope, sigmoid};
 use crate::float::bf16_round;
 use crate::qwen4::Dimensions;
 
@@ -77,7 +77,10 @@ impl Attention<'_> {
             keys.sum::<f32>() / tokens as f32
         };
         let mean: Vec<f32> = (0..columns).map(mean).collect();
-        self.rotate(rms_norm(&mean, &self.indexer_key_norm), position)
+        self.rotate(
+            rms_norm(&mean, &self.indexer_key_norm, RMS_EPSILON),
+            position,
+        )
     }
 
     /// The indexer's queries of the token at `position`, each head of `raw`
@@ -85,26 +88,30 @@ impl Attention<'_> {
     pub fn block_queries(&self, raw: &[f32], position: u32) -> Vec<f32> {
         let heads = raw.chunks_exact(self.dims.indexer_head as usize);
         heads
-            .flat_map(|q| self.rotate(rms_norm(q, &self.indexer_query_norm), position))
+            .flat_map(|q| self.rotate(rms_norm(q, &self.indexer_query_norm, RMS_EPSILON), position))
             .collect()
     }
 
     fn rotated(&self, row: &[f32], norm: &[f32], position: u32) -> Vec<f32> {
-        let normalized = rms_norm(row, norm).into_iter().map(bf16_round);
+        let normalized = rms_norm(row, norm, RMS_EPSILON).into_iter().map(bf16_round);
         self.rotate(normalized.collect(), position)
     }
 
-    /// Rotates dimension `i` with the one `rotary_pairs` after it; those past
-    /// the pairs stay.
-    fn rotate(&self, mut row: Vec<f32>, position: u32) -> Vec<f32> {
-        let table = rope(position, &self.dims.inverse_frequencies());
-        for (i, (cosine, sine)) in table.iter().enumerate() {
-            let (first, second) = (row[i], row[i + table.len()]);
-            row[i] = first * cosine - second * sine;
-            row[i + table.len()] = second * cosine + first * sine;
-        }
-        row.into_iter().map(bf16_round).collect()
+    fn rotate(&self, row: Vec<f32>, position: u32) -> Vec<f32> {
+        rotate(row, position, &self.dims.inverse_frequencies())
     }
+}
+
+/// Rotates dimension `i` with the one as many pairs after it as there are
+/// frequencies; those past the pairs stay. In bf16.
+pub(super) fn rotate(mut row: Vec<f32>, position: u32, inverse_frequencies: &[f32]) -> Vec<f32> {
+    let table = rope(position, inverse_frequencies);
+    for (i, (cosine, sine)) in table.iter().enumerate() {
+        let (first, second) = (row[i], row[i + table.len()]);
+        row[i] = first * cosine - second * sine;
+        row[i + table.len()] = second * cosine + first * sine;
+    }
+    row.into_iter().map(bf16_round).collect()
 }
 
 /// The softmax of the scaled products of `query` with the keys of `tokens` at

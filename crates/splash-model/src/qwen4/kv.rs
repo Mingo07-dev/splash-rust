@@ -25,9 +25,9 @@ use crate::{ModelError, Result};
 pub const PAGE_TOKENS: u32 = 32;
 /// An extent holds a multiple of these, which keeps every layer's part of it
 /// aligned.
-const EXTENT_PAGES: u32 = 32;
+pub(crate) const EXTENT_PAGES: u32 = 32;
 /// Alignment of the addresses in a page table, whose low bits hold the page.
-const ADDRESS_ALIGNMENT: u64 = 16 * 1024;
+pub(crate) const ADDRESS_ALIGNMENT: u64 = 16 * 1024;
 /// The most pages of an extent, whose index the low bits of an entry hold
 /// (`SPLASH_KV_PAGE_INDEX_BITS`).
 const MAX_EXTENT_PAGES: u32 = 1 << 14;
@@ -123,7 +123,7 @@ impl KvLayout {
 
 /// The most pages of an extent whose every page the kernels reach: they take a
 /// layer's offset in 32 bits, and a page's index in the low bits of its entry.
-fn most_extent_pages(layers: u32, page_bytes: usize) -> u32 {
+pub(crate) fn most_extent_pages(layers: u32, page_bytes: usize) -> u32 {
     let before_last = 2 * (layers as usize - 1) * page_bytes;
     let pages = (u32::MAX as usize)
         .checked_div(before_last)

@@ -4,6 +4,7 @@
 mod attention;
 mod draft;
 mod gdn;
+mod glimmer;
 mod moe;
 mod ple;
 mod sampling;
@@ -12,6 +13,7 @@ mod selection;
 pub use attention::{Attention, AttentionHistory};
 pub use draft::{Draft, DraftConv, DraftLayer};
 pub use gdn::{Gdn, GdnState};
+pub use glimmer::{GlimmerAttention, softcap};
 pub use moe::{Expert, moe_routes};
 pub use ple::Ple;
 pub use sampling::{distribution, draw, penalize, test_drawn};
@@ -19,7 +21,8 @@ pub use selection::{block_list, block_scores, select_blocks};
 
 use crate::float::bf16_round;
 
-const EPSILON: f64 = 1e-6;
+/// What Qwen4's norms add to a mean square.
+pub const RMS_EPSILON: f64 = 1e-6;
 
 /// `input * weights` a row, with the sum of the magnitudes of its terms, the
 /// scale rounding errors go by. `weights` is row-major, `columns` wide.
@@ -38,16 +41,16 @@ pub fn project(input: &[f32], weights: &[f32], columns: usize) -> Vec<(f32, f32)
 }
 
 /// `1 / sqrt(mean(row^2) + epsilon)`.
-fn rms_scale(row: &[f32]) -> f64 {
+fn rms_scale(row: &[f32], epsilon: f64) -> f64 {
     let squares: f64 = row.iter().map(|&x| f64::from(x).powi(2)).sum();
-    (squares / row.len() as f64 + EPSILON).sqrt().recip()
+    (squares / row.len() as f64 + epsilon).sqrt().recip()
 }
 
 /// Each row of the weight's width over its root mean square, by the weight.
 /// Not rounded to bf16.
-pub fn rms_norm(input: &[f32], weight: &[f32]) -> Vec<f32> {
+pub fn rms_norm(input: &[f32], weight: &[f32], epsilon: f64) -> Vec<f32> {
     let scaled = input.chunks_exact(weight.len()).flat_map(|row| {
-        let scale = rms_scale(row);
+        let scale = rms_scale(row, epsilon);
         row.iter()
             .zip(weight)
             .map(move |(&x, &w)| (f64::from(x) * scale * f64::from(w)) as f32)
@@ -62,7 +65,7 @@ pub fn hyper_normalize(row: &[f32], weight: &[f32], streams: usize) -> Vec<f32> 
     let normalized = row
         .chunks_exact(hidden)
         .zip(weight.chunks_exact(hidden))
-        .flat_map(|(x, w)| rms_norm(x, w));
+        .flat_map(|(x, w)| rms_norm(x, w, RMS_EPSILON));
     normalized.collect()
 }
 
@@ -143,7 +146,7 @@ mod tests {
 
     #[test]
     fn normalized_rows_have_unit_mean_square() {
-        let out = rms_norm(&[3.0, -3.0, 0.0, 0.0], &[1.0, 2.0]);
+        let out = rms_norm(&[3.0, -3.0, 0.0, 0.0], &[1.0, 2.0], RMS_EPSILON);
         assert!((out[0] - 1.0).abs() < 1e-6 && (out[1] + 2.0).abs() < 1e-6);
         assert_eq!(out[2..], [0.0, 0.0]);
     }

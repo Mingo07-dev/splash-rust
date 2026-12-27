@@ -2,7 +2,7 @@
 //! gives for a block of tokens that follow it.
 
 use super::attention::attend;
-use super::{AttentionHistory, project, rms_norm, rope, sigmoid};
+use super::{AttentionHistory, RMS_EPSILON, project, rms_norm, rope, sigmoid};
 use crate::float::bf16_round;
 
 /// Convolutions of two taps around a sublayer.
@@ -112,7 +112,7 @@ impl Draft {
     pub fn follow(&self, histories: &mut [AttentionHistory], captured: &[f32]) {
         let hidden = self.context_norm.len();
         let context = projected(captured, &self.context, self.context.len() / hidden);
-        let context = rounded(rms_norm(&context, &self.context_norm));
+        let context = rounded(rms_norm(&context, &self.context_norm, RMS_EPSILON));
         for (layer, history) in self.layers.iter().zip(histories) {
             let rows = projected(&context, &layer.key_value, hidden);
             let width = layer.key_value.len() / hidden;
@@ -144,7 +144,7 @@ impl Draft {
                 projected(&gated, &layer.down, layer.down.len() / width)
             });
         }
-        rounded(rms_norm(&hidden, &self.norm))
+        rounded(rms_norm(&hidden, &self.norm, RMS_EPSILON))
     }
 }
 
@@ -157,7 +157,7 @@ fn around(
     sublayer: impl FnOnce(&[f32]) -> Vec<f32>,
 ) -> Vec<f32> {
     let hidden = norm.len();
-    let normed = rounded(rms_norm(rows, norm));
+    let normed = rounded(rms_norm(rows, norm, RMS_EPSILON));
     let dynamic = projected(&normed, &conv.kernel, hidden);
     let mixed = rounded(conv.apply(0, &normed, &dynamic, hidden));
     let branch = conv.apply(1, &sublayer(&mixed), &dynamic, hidden);
@@ -179,7 +179,7 @@ fn rounded(values: Vec<f32>) -> Vec<f32> {
 fn rotated(row: &[f32], norm: &[f32], position: u32, frequencies: &[f32]) -> Vec<f32> {
     let table = rope(position, frequencies);
     let turned = row.chunks_exact(norm.len()).flat_map(|head| {
-        let head = rounded(rms_norm(head, norm));
+        let head = rounded(rms_norm(head, norm, RMS_EPSILON));
         let (first, second) = head.split_at(table.len());
         let pairs = || first.iter().zip(second).zip(&table);
         let firsts = pairs().map(|((x, y), (c, s))| x * c - y * s);

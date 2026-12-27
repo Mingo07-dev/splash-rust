@@ -259,7 +259,7 @@ fn norms_match_the_reference_at_every_width() {
             let bound = m6.device.buffer_with(&to_bf16(&input)).unwrap();
             let output = m6.bf16(rows * width);
             m6.run(|g| rms_norm(g, &bound, weight, &output, rows as u32));
-            let want = reference::rms_norm(&input, &dense);
+            let want = reference::rms_norm(&input, &dense, reference::RMS_EPSILON);
             assert_close(name, &read_bf16(&output), &want, BF16_ERROR, 1e-6);
         }
     }

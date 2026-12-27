@@ -1,6 +1,6 @@
 //! The gated delta network, one row after another.
 
-use super::{project, rms_norm, rms_scale, sigmoid};
+use super::{RMS_EPSILON, project, rms_norm, rms_scale, sigmoid};
 use crate::float::bf16_round;
 use crate::qwen4::Dimensions;
 
@@ -69,7 +69,7 @@ impl Gdn<'_> {
             // The output projection takes one repeat of all key heads after
             // another.
             let place = (h % repeats * keys + h / repeats) * head;
-            let normalized = rms_norm(&output, &self.norm);
+            let normalized = rms_norm(&output, &self.norm, RMS_EPSILON);
             for (i, (x, z)) in normalized.into_iter().zip(of(gate, h)).enumerate() {
                 hidden[place + i] = bf16_round(bf16_round(x) * sigmoid(z));
             }
@@ -97,7 +97,7 @@ impl Gdn<'_> {
 
 /// The row over its root mean square, by `scale`.
 fn scaled(row: &[f32], scale: f32) -> Vec<f32> {
-    let rms = rms_scale(row);
+    let rms = rms_scale(row, RMS_EPSILON);
     row.iter()
         .map(|&x| bf16_round(bf16_round((f64::from(x) * rms) as f32) * scale))
         .collect()

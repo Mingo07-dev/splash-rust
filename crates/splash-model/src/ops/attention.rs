@@ -27,15 +27,15 @@ const HIDDEN_WIDTH: u32 = QUERY_HEADS * HEAD;
 pub const ATTENTION_PACKED: u32 = 2 * HIDDEN_WIDTH + 2 * KV_HEADS * HEAD;
 
 /// Rows of a tile, whose splits each read a part of its history.
-const TILE_ROWS: u32 = 8;
+pub(super) const TILE_ROWS: u32 = 8;
 /// Tokens of a block, and blocks of a partition and of a split.
 const BLOCK_TOKENS: u32 = 4;
 const PARTITION_BLOCKS: u32 = 8;
 const SPLIT_BLOCKS: u32 = 48;
-const PAGES_PER_SPLIT: u32 = 16;
+pub(super) const PAGES_PER_SPLIT: u32 = 16;
 /// Splits the tiles of a lane share, and the most of them.
-const SHARED_SPLITS: u32 = 32;
-const MAX_SPLITS: u32 = 128;
+pub(super) const SHARED_SPLITS: u32 = 32;
+pub(super) const MAX_SPLITS: u32 = 128;
 /// Threads of a SIMD group.
 const SIMD_WIDTH: u32 = 32;
 /// Threadgroups a KV head's reduction takes.
@@ -52,33 +52,33 @@ pub(crate) struct KvLayer {
 /// `SplashAttentionSequence`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
-struct Sequence {
-    committed_tokens: u32,
-    row_bound: u32,
-    layout_row: u32,
-    stage_row: u32,
-    chunk_stride: u32,
-    page_table_entries: u32,
-    split_count: u32,
-    first_tile: u32,
-    first_slot: u32,
+pub(super) struct Sequence {
+    pub committed_tokens: u32,
+    pub row_bound: u32,
+    pub layout_row: u32,
+    pub stage_row: u32,
+    pub chunk_stride: u32,
+    pub page_table_entries: u32,
+    pub split_count: u32,
+    pub first_tile: u32,
+    pub first_slot: u32,
     /// Zero: the rows read every block.
-    block_stride: u32,
-    block_list: u32,
+    pub block_stride: u32,
+    pub block_list: u32,
 }
 
 /// `SplashAttentionParams`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-struct Params {
-    sequences: u32,
-    first_sequence: u32,
-    rows: u32,
-    tiles: u32,
-    trees: u32,
-    last_rows: u32,
-    kv: KvLayer,
-    sequence: [Sequence; MAX_LANES],
+pub(super) struct Params {
+    pub sequences: u32,
+    pub first_sequence: u32,
+    pub rows: u32,
+    pub tiles: u32,
+    pub trees: u32,
+    pub last_rows: u32,
+    pub kv: KvLayer,
+    pub sequence: [Sequence; MAX_LANES],
 }
 
 const _: () = assert!(size_of::<Params>() == 32 + 44 * MAX_LANES);
@@ -125,7 +125,7 @@ fn most_row_splits(tokens: u32, selected: u32) -> u32 {
 
 /// Rows from one KV head's staged queries of a lane of `rows` rows to the next
 /// one's: whole pages.
-fn chunk_stride(rows: u32) -> u32 {
+pub(super) fn chunk_stride(rows: u32) -> u32 {
     rows.next_multiple_of(PAGE_TOKENS)
 }
 
@@ -464,10 +464,10 @@ pub fn attention_rows(
 /// `SplashKvPathCommitParams`.
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct PathCommitParams {
-    extent_pages: u32,
-    layers: u32,
-    committed_tokens: [u32; MAX_LANES],
+pub(super) struct PathCommitParams {
+    pub extent_pages: u32,
+    pub layers: u32,
+    pub committed_tokens: [u32; MAX_LANES],
 }
 
 /// Moves every layer's keys and values of each lane's accepted path (a u32 mask
