@@ -19,6 +19,8 @@ use crate::{ModelError, Result};
 /// Alignment of an image's sections.
 const SECTION: usize = 16 * 1024;
 const REPACK_THREADS: u32 = 64;
+/// Bytes of rows that wait at a time for the GPU to repack them.
+const STAGED: usize = 64 << 20;
 
 /// A projection of `columns` inputs to `rows` outputs in the planes of its
 /// format.
@@ -41,41 +43,33 @@ impl Planes {
         columns: u32,
         native: &[u8],
     ) -> Result<Self> {
-        if !rows.is_multiple_of(TILE_ROWS) || !columns.is_multiple_of(format.meta_groups * GROUP) {
-            return Err(ModelError::Unsupported(format!(
-                "{rows} x {columns} weights do not fill {} tiles",
-                format.name
-            )));
-        }
+        let native = native.chunks_exact(native.len() / rows as usize);
+        Self::of_rows(device, format, rows, columns, native, STAGED)
+    }
+
+    /// [`Self::repacked`] of rows from anywhere, about `staged` bytes at a time.
+    fn of_rows<'a>(
+        device: &Device,
+        format: &'static QuantFormat,
+        rows: u32,
+        columns: u32,
+        native: impl Iterator<Item = &'a [u8]>,
+        staged: usize,
+    ) -> Result<Self> {
         let layout = format.layout(rows, columns);
         let plane1_at = layout.plane0.next_multiple_of(SECTION);
         let meta_at = plane1_at + layout.plane1.next_multiple_of(SECTION);
-        let offset = |at: usize| {
-            u32::try_from(at)
-                .map_err(|_| ModelError::Unsupported("a projection over 4 GiB".to_owned()))
-        };
-        let params = RepackParams {
-            rows,
-            input_size: columns,
-            fmt: format.id,
-            src_row_bytes: offset(native.len() / rows as usize)?,
-            dst_plane1: offset(plane1_at)?,
-            dst_meta: offset(meta_at)?,
-        };
+        let whole = rows.is_multiple_of(TILE_ROWS)
+            && columns.is_multiple_of(format.meta_groups * GROUP)
+            && u32::try_from(meta_at).is_ok();
+        if !whole {
+            return Err(ModelError::Unsupported(format!(
+                "{rows} x {columns} weights do not fill {} tiles of up to 4 GiB",
+                format.name
+            )));
+        }
         let image = device.buffer(meta_at + layout.meta, Storage::Private)?;
-        let mut graph = CommandGraph::new();
-        graph.push(Dispatch {
-            pipeline: PipelineKey::new("gguf_repack_apple7_8"),
-            buffers: vec![device.buffer_with(native)?, image.clone()],
-            params: Some(Dispatch::params_bytes(&params)),
-            addressed: Vec::new(),
-            grid: Grid::Threadgroups(Size3::linear(
-                (rows * (columns / GROUP)).div_ceil(REPACK_THREADS),
-            )),
-            threads_per_group: Size3::linear(REPACK_THREADS),
-        });
-        device.run(&graph)?;
-        Ok(Self {
+        let planes = Self {
             format,
             rows,
             columns,
@@ -84,7 +78,48 @@ impl Planes {
                 .then(|| image.view(plane1_at, layout.plane1))
                 .transpose()?,
             meta: image.view(meta_at, layout.meta)?,
-        })
+        };
+        let mut native = native.peekable();
+        let row_bytes = native.peek().map_or(0, |row| row.len());
+        let tiles = (staged / (row_bytes * TILE_ROWS as usize)).max(1);
+        let step = rows.min(tiles as u32 * TILE_ROWS);
+        let staging = device.buffer(step as usize * row_bytes, Storage::Shared)?;
+        for first in (0..rows).step_by(step as usize) {
+            let held = step.min(rows - first);
+            for (at, row) in (0..held as usize).zip(&mut native) {
+                staging.view(at * row_bytes, row_bytes)?.write(row)?;
+            }
+            planes
+                .rows_in(first..first + held)?
+                .repack(device, &staging, row_bytes)?;
+        }
+        Ok(planes)
+    }
+
+    /// Fills the planes, all of one allocation, from the rows in `native`.
+    fn repack(&self, device: &Device, native: &Buffer, row_bytes: usize) -> Result<()> {
+        let from = self.plane0.offset();
+        let params = RepackParams {
+            rows: self.rows,
+            input_size: self.columns,
+            fmt: self.format.id,
+            src_row_bytes: row_bytes as u32,
+            dst_plane1: (self.plane1_slot().offset() - from) as u32,
+            dst_meta: (self.meta.offset() - from) as u32,
+        };
+        let mut graph = CommandGraph::new();
+        graph.push(Dispatch {
+            pipeline: PipelineKey::new("gguf_repack_apple7_8"),
+            buffers: vec![native.clone(), self.plane0.clone()],
+            params: Some(Dispatch::params_bytes(&params)),
+            addressed: Vec::new(),
+            grid: Grid::Threadgroups(Size3::linear(
+                (self.rows * (self.columns / GROUP)).div_ceil(REPACK_THREADS),
+            )),
+            threads_per_group: Size3::linear(REPACK_THREADS),
+        });
+        device.run(&graph)?;
+        Ok(())
     }
 
     /// The weights of the outputs in `kept`: whole tiles.
@@ -241,16 +276,20 @@ impl<'a> TensorLoader<'a> {
         let first = self.tensor(parts[0].tensor, parts[0].tensor_rows, columns)?;
         let format =
             QuantFormat::of(first.dtype).ok_or_else(|| unloadable(&first, "a projection"))?;
-        let mut native = Vec::new();
-        for part in parts {
+        let tensor = |part: &RowRange<'_>| {
             let tensor = self.tensor(part.tensor, part.tensor_rows, columns)?;
             if tensor.dtype != first.dtype {
                 return Err(unloadable(&tensor, first.dtype.name()));
             }
-            append_rows(&tensor, part, &mut native);
-        }
+            Ok(tensor)
+        };
+        let tensors = parts.iter().map(tensor).collect::<Result<Vec<_>>>()?;
+        let native = tensors
+            .iter()
+            .zip(parts)
+            .flat_map(|(t, p)| stored_rows(t, p));
         let rows = parts.iter().map(|p| p.rows).sum();
-        Planes::repacked(self.device, format, rows, columns, &native)
+        Planes::of_rows(self.device, format, rows, columns, native, STAGED)
     }
 
     pub fn float_rows(&self, range: RowRange<'_>, columns: u32, load: FloatAs) -> Result<Floats> {
@@ -279,9 +318,8 @@ impl<'a> TensorLoader<'a> {
     /// The values of a range's rows, dequantized where they are quantized.
     pub fn values(&self, range: &RowRange<'_>, columns: u32) -> Result<Vec<f32>> {
         let tensor = self.tensor(range.tensor, range.tensor_rows, columns)?;
-        let mut native = Vec::new();
-        append_rows(&tensor, range, &mut native);
-        Ok(dequantize_to_vec(tensor.dtype, &native)?)
+        let native: Vec<&[u8]> = stored_rows(&tensor, range).collect();
+        Ok(dequantize_to_vec(tensor.dtype, &native.concat())?)
     }
 
     /// The tensor `name`, which holds `rows` rows of `columns` values.
@@ -325,15 +363,20 @@ pub(crate) fn unloadable(tensor: &TensorView<'_>, wanted: &'static str) -> Model
     }
 }
 
-/// Appends the bytes of a range's rows, in its order.
-fn append_rows(tensor: &TensorView<'_>, range: &RowRange<'_>, to: &mut Vec<u8>) {
-    let row_bytes = tensor.bytes.len() / range.tensor_rows as usize;
-    to.reserve(range.rows as usize * row_bytes);
-    for row in 0..range.rows {
-        let source = range.first + source_row(range.order, range.rows, row);
-        let at = source as usize * row_bytes;
-        to.extend_from_slice(&tensor.bytes[at..at + row_bytes]);
-    }
+/// The bytes of a range's rows, in its order.
+fn stored_rows<'a>(
+    tensor: &TensorView<'a>,
+    range: &RowRange<'_>,
+) -> impl Iterator<Item = &'a [u8]> + use<'a> {
+    let bytes = tensor.bytes;
+    let row_bytes = bytes.len() / range.tensor_rows as usize;
+    let RowRange {
+        first, rows, order, ..
+    } = *range;
+    (0..rows).map(move |row| {
+        let at = (first + source_row(order, rows, row)) as usize * row_bytes;
+        &bytes[at..at + row_bytes]
+    })
 }
 
 /// The stored row of row `row` of a range of `rows`.
@@ -362,6 +405,8 @@ fn source_row(order: Order, rows: u32, row: u32) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    use crate::ops::{RowsAt, copy_rows};
 
     #[test]
     fn value_heads_are_read_grouped_by_key_head() {
@@ -400,5 +445,45 @@ mod tests {
             firsts.chain((0..64).map(move |pair| from + 2 * pair + 1))
         };
         assert_eq!(read, head(0).chain(head(128)).collect::<Vec<_>>());
+    }
+
+    /// The bits of a private buffer.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    fn bits(device: &Device, plane: &Buffer) -> Vec<u16> {
+        let copy = device.buffer(plane.len(), Storage::Shared).unwrap();
+        let [from, to] = [plane, &copy].map(|buffer| RowsAt {
+            buffer,
+            row: 0,
+            stride: GROUP,
+            column: 0,
+        });
+        let mut graph = CommandGraph::new();
+        copy_rows(&mut graph, from, to, plane.len() as u32 / 2 / GROUP, GROUP);
+        device.run(&graph).unwrap();
+        copy.read().unwrap()
+    }
+
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn rows_repacked_in_pieces_fill_the_same_planes() {
+        const ROWS: u32 = 5 * TILE_ROWS;
+        const COLUMNS: u32 = 1024;
+        let device = Device::new().unwrap();
+        for dtype in [TensorType::Q4_K, TensorType::Q6_K, TensorType::Q8_0] {
+            let format = QuantFormat::of(dtype).unwrap();
+            let row_bytes = (u64::from(COLUMNS) / dtype.block_size() * dtype.type_size()) as usize;
+            let bytes = (0..ROWS * row_bytes as u32).map(|at| at.wrapping_mul(2_654_435_761));
+            let native: Vec<u8> = bytes.map(|word| (word >> 24) as u8).collect();
+            let planes = |staged| {
+                let rows = native.chunks_exact(row_bytes);
+                let planes = Planes::of_rows(&device, format, ROWS, COLUMNS, rows, staged).unwrap();
+                [&planes.plane0, &planes.plane1_slot(), &planes.meta].map(|p| bits(&device, p))
+            };
+            let whole = planes(native.len());
+            assert!(whole.iter().all(|plane| plane.iter().any(|&b| b != 0)));
+            // Two tiles at a time, and one, however little is staged.
+            assert!(planes(2 * TILE_ROWS as usize * row_bytes) == whole);
+            assert!(planes(1) == whole);
+        }
     }
 }
