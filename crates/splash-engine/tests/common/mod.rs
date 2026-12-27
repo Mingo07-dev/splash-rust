@@ -2,6 +2,8 @@
 
 #![allow(dead_code, reason = "each test file uses a part of this")]
 
+pub mod free;
+
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::time::Instant;
@@ -26,10 +28,15 @@ pub struct Text {
     pub after: Vec<u32>,
 }
 
-/// The texts of `scripts/oracle/dump_teacher_logits.py` by name, each with its
-/// whole file.
+/// M6's texts of `scripts/oracle/dump_teacher_logits.py`.
 pub fn teacher() -> Vec<(Text, Value)> {
-    let folder = format!("{FOLDER}/decode/teacher");
+    teacher_of("decode")
+}
+
+/// The texts of `scripts/oracle/dump_teacher_logits.py` in `set` by name, each
+/// with its whole file.
+pub fn teacher_of(set: &str) -> Vec<(Text, Value)> {
+    let folder = format!("{FOLDER}/{set}/teacher");
     let entries = std::fs::read_dir(folder).expect("the oracle's texts");
     let mut paths: Vec<_> = entries.map(|entry| entry.unwrap().path()).collect();
     paths.retain(|path| !path.ends_with("summary.json"));

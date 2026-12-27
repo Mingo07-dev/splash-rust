@@ -38,6 +38,12 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     // First of all, as it holds only for threads started later.
     let signals = EndSignals::hold()?;
     let file = GgufFile::open(&options.model)?;
+    let load = match Family::of(&file)? {
+        Family::Qwen4 => load::qwen4,
+        Family::Glimmer => {
+            return Err("serve does not run Muse Glimmer yet, only generate does".into());
+        }
+    };
     let metadata = &file.header().metadata;
     let tokenizer = Tokenizer::from_metadata(metadata)?;
     let chat = Chat::new(tokenizer, ChatTemplate::from_metadata(metadata)?);
@@ -60,9 +66,7 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     let stop_log = log.clone();
     thread::spawn(move || end_when_asked(&signals, &worker, &stop_log));
     let loaded = || log.line(&ready);
-    match Family::of(&file)? {
-        Family::Qwen4 => work(options, &file, load::qwen4, inbox, loaded),
-    }
+    work(options, &file, load, inbox, loaded)
 }
 
 /// Loads the model with `load`, says it is `loaded` and answers jobs with it.

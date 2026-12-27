@@ -32,7 +32,7 @@ fn usage() -> &'static str {
      --context <n>     Tokens to make room for (default: what the request needs)\n  \
      --temperature <x>  0 takes the likeliest token (default 1)\n  \
      --top-p <x>       Keep the likeliest tokens up to this share (default 0.95)\n  \
-     --top-k <n>       Keep as many of them; 0 keeps all (default 20)\n  \
+     --top-k <n>       Keep as many of them; 0 keeps all (default 20, Muse Glimmer 64)\n  \
      --min-p <x>       Drop those below this share of the likeliest (default 0)\n  \
      --repetition-penalty <x>  Of tokens in the prompt or output (default 1)\n  \
      --presence-penalty <x>    Of tokens in the output (default 0)\n  \

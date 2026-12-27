@@ -6,14 +6,18 @@ use std::path::Path;
 use splash_gguf::GgufFile;
 use splash_metal::Device;
 use splash_model::draft::Draft;
+use splash_model::glimmer::dimensions::ARCHITECTURE as GLIMMER;
+use splash_model::glimmer::graph::Model as Glimmer;
 use splash_model::qwen4::dimensions::ARCHITECTURE as QWEN4;
 use splash_model::qwen4::graph::Model;
 use splash_model::selection::RowMode;
 use splash_model::{ModelError, Result};
 
 /// The families of models the commands run.
+#[derive(Debug, PartialEq, Eq)]
 pub enum Family {
     Qwen4,
+    Glimmer,
 }
 
 impl Family {
@@ -21,7 +25,10 @@ impl Family {
     pub fn of(file: &GgufFile) -> Result<Self> {
         let refused = match file.header().metadata.get_str("general.architecture")? {
             Some(QWEN4) => return Ok(Self::Qwen4),
-            Some(other) => format!("the architecture {other} is not supported, only {QWEN4}"),
+            Some(GLIMMER) => return Ok(Self::Glimmer),
+            Some(other) => {
+                format!("the architecture {other} is not supported, only {QWEN4} and {GLIMMER}")
+            }
             None => "the file names no architecture".to_owned(),
         };
         Err(ModelError::Unsupported(refused))
@@ -42,6 +49,21 @@ pub fn qwen4<'a>(
         None => None,
     };
     Ok((model, draft))
+}
+
+/// The Muse Glimmer model in `file`, which has no draft yet.
+pub fn glimmer(
+    device: &Device,
+    file: &GgufFile,
+    draft: Option<&str>,
+) -> Result<(Glimmer, Option<Draft>)> {
+    if draft.is_some() {
+        let refused = "a draft for Muse Glimmer is not supported yet".to_owned();
+        return Err(ModelError::Unsupported(refused));
+    }
+    let mut model = Glimmer::load(device, file)?;
+    model.mode = RowMode::Independent;
+    Ok((model, None))
 }
 
 /// For the random numbers of a request that names no seed.
