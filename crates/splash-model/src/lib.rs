@@ -2,9 +2,11 @@
 //! and state of each family.
 
 pub mod affine;
+mod blocks;
 pub mod draft;
 mod error;
 pub mod float;
+pub mod fractional;
 pub mod glimmer;
 mod metadata;
 pub mod ops;

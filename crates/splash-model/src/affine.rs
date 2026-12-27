@@ -4,9 +4,7 @@
 //! runtime/model/GgufPreparation.cpp, `quantizeGroup` (Apache-2.0; see NOTICE).
 //! Changes: a function of whole tensors, split over threads.
 
-use std::num::NonZero;
-use std::thread;
-
+use crate::blocks::fill_blocks;
 use crate::float::{bf16_bits, bf16_to_f32};
 use crate::{ModelError, Result};
 
@@ -28,37 +26,9 @@ pub fn quantize_affine4(weights: &[u8]) -> Result<Vec<u8>> {
             "weights that do not fill affine groups".to_owned(),
         ));
     }
-    let mut blocks = vec![0; groups.len() * AFFINE_BLOCK];
-    let threads = thread::available_parallelism().map_or(1, NonZero::get);
-    let share = groups.len().div_ceil(threads).max(1);
-    let finite = thread::scope(|scope| {
-        let parts = groups.chunks(share);
-        let workers: Vec<_> = parts
-            .zip(blocks.chunks_mut(share * AFFINE_BLOCK))
-            .map(|(groups, blocks)| {
-                scope.spawn(|| {
-                    let mut stored = blocks.as_chunks_mut().0.iter_mut();
-                    groups.iter().all(|group| {
-                        let block = quantize_group(&widened(group));
-                        stored.next().zip(block).is_some_and(|(to, block)| {
-                            *to = block;
-                            true
-                        })
-                    })
-                })
-            })
-            .collect();
-        workers
-            .into_iter()
-            .all(|worker| worker.join().expect("rounding does not panic"))
-    });
-    if finite {
-        Ok(blocks)
-    } else {
-        Err(ModelError::Unsupported(
-            "projection weights that are not finite".to_owned(),
-        ))
-    }
+    let block = |group: usize| quantize_group(&widened(&groups[group]));
+    fill_blocks(groups.len(), block)
+        .ok_or_else(|| ModelError::Unsupported("projection weights that are not finite".to_owned()))
 }
 
 /// The weights of stored groups.

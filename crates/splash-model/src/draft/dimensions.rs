@@ -5,6 +5,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
+use crate::fractional::FRACTIONAL_GROUP;
 use crate::ops::{
     CANDIDATES, CONV_GROUP, CONV_TAPS, DRAFT_HEAD, DRAFT_ROWS, DRAFT_WINDOW, DraftHeads,
     NormEpsilon, SELECTOR_RANK,
@@ -13,6 +14,15 @@ use crate::target::TargetSizes;
 use crate::{ModelError, Result};
 
 const ARCHITECTURE: &str = "DFlash2DraftModel";
+
+/// How a draft's file holds the projections of its attention, its MLPs and its
+/// context. Those of its convolutions and its selector are bf16 always.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StoredProjections {
+    Bf16,
+    /// Meta's packed INT4 ([`crate::fractional`]).
+    FractionalQ4,
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct DraftDimensions {
@@ -40,6 +50,7 @@ pub struct DraftDimensions {
     pub conv_group: u32,
     pub selector_rank: u32,
     pub selector_tokens: u32,
+    pub projections: StoredProjections,
 }
 
 impl DraftDimensions {
@@ -91,6 +102,7 @@ impl DraftDimensions {
             conv_group: number(draft, "conv_group_size")?,
             selector_rank: number(draft, "selector_rank")?,
             selector_tokens: number(draft, "selector_top_k")?,
+            projections: stored_projections(config)?,
         };
         expect(config, "architectures", |v| v[0] == ARCHITECTURE)?;
         expect(config, "hidden_act", |v| v == "silu")?;
@@ -145,6 +157,18 @@ impl DraftDimensions {
 fn all_sliding(types: &Value) -> bool {
     let types = types.as_array();
     types.is_some_and(|types| types.iter().all(|t| t == "sliding_attention"))
+}
+
+fn stored_projections(config: &Value) -> Result<StoredProjections> {
+    let quantization = &config["quantization_config"];
+    if quantization.is_null() {
+        return Ok(StoredProjections::Bf16);
+    }
+    expect(quantization, "quant_method", |v| v == "fractional_q4")?;
+    expect(quantization, "format", |v| v == "packed")?;
+    expect(quantization, "bits", |v| *v == 4)?;
+    expect(quantization, "group_size", |v| *v == FRACTIONAL_GROUP)?;
+    Ok(StoredProjections::FractionalQ4)
 }
 
 fn norm_epsilon(config: &Value) -> Result<NormEpsilon> {
@@ -249,6 +273,10 @@ mod tests {
                 "mask_token_id": 201_818, "conv_kernel_size": 2, "conv_group_size": 16,
                 "selector_rank": 256, "selector_top_k": 16,
             },
+            "quantization_config": {
+                "quant_method": "fractional_q4", "bits": 4, "group_size": 256,
+                "format": "packed",
+            },
         })
     }
 
@@ -258,7 +286,7 @@ mod tests {
         assert_eq!((dims.layers, dims.block, dims.window), (5, 8, 2048));
         assert_eq!(dims.captured_layers, [19, 23, 27, 31, 35]);
         assert_eq!((dims.rope_theta, dims.norm_epsilon), (1e7, NormEpsilon::E6));
-        assert!(dims.causal);
+        assert!(dims.causal && dims.projections == StoredProjections::Bf16);
 
         let dims = DraftDimensions::from_config(&glimmer_config(), GLIMMER_30B.sizes()).unwrap();
         assert_eq!((dims.layers, dims.block, dims.window), (5, 16, 2048));
@@ -267,7 +295,7 @@ mod tests {
             (32, 8, 201_818)
         );
         assert_eq!((dims.rope_theta, dims.norm_epsilon), (5e5, NormEpsilon::E5));
-        assert!(!dims.causal);
+        assert!(!dims.causal && dims.projections == StoredProjections::FractionalQ4);
     }
 
     #[test]
@@ -309,6 +337,10 @@ mod tests {
             ("/rope_parameters/rope_type", json!("yarn")),
             ("/rope_parameters/rope_theta", Value::Null),
             ("/num_key_value_heads", json!(4)),
+            ("/quantization_config/quant_method", json!("gptq")),
+            ("/quantization_config/bits", json!(8)),
+            ("/quantization_config/group_size", json!(128)),
+            ("/quantization_config/format", json!("float")),
         ] {
             let sizes = GLIMMER_30B.sizes();
             assert!(changed(glimmer_config(), at, value, sizes).is_err(), "{at}");

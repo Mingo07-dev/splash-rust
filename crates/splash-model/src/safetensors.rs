@@ -6,17 +6,49 @@ use std::path::Path;
 
 use memmap2::Mmap;
 use serde_json::Value;
-use splash_gguf::TensorType;
 
 use crate::{ModelError, Result};
 
 /// Bytes of the header's length, before the header.
 const LENGTH_BYTES: usize = 8;
 
+/// The types a draft's tensors are stored in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dtype {
+    F32,
+    F16,
+    Bf16,
+    U8,
+}
+
+impl Dtype {
+    fn of(name: &str) -> Option<Self> {
+        let all = [Self::F32, Self::F16, Self::Bf16, Self::U8];
+        all.into_iter().find(|dtype| dtype.name() == name)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::F32 => "F32",
+            Self::F16 => "F16",
+            Self::Bf16 => "BF16",
+            Self::U8 => "U8",
+        }
+    }
+
+    fn bytes(self) -> usize {
+        match self {
+            Self::F32 => 4,
+            Self::F16 | Self::Bf16 => 2,
+            Self::U8 => 1,
+        }
+    }
+}
+
 /// One tensor's shape, outermost dimension first, and its bytes in the file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Entry {
-    dtype: TensorType,
+    dtype: Dtype,
     shape: Vec<usize>,
     /// Counted from the end of the header.
     start: usize,
@@ -26,7 +58,7 @@ struct Entry {
 /// A tensor as stored, little-endian, row after row.
 #[derive(Clone, Copy, Debug)]
 pub struct StoredTensor<'a> {
-    pub dtype: TensorType,
+    pub dtype: Dtype,
     pub shape: &'a [usize],
     pub bytes: &'a [u8],
 }
@@ -100,12 +132,7 @@ fn parse(file: &[u8]) -> Result<(usize, HashMap<String, Entry>)> {
 /// The tensor of a header's `fields`, if its bytes are among the `stored` ones
 /// and as many as its shape takes.
 fn entry(fields: &Value, stored: usize) -> Option<Entry> {
-    let dtype = match fields["dtype"].as_str()? {
-        "F32" => TensorType::F32,
-        "F16" => TensorType::F16,
-        "BF16" => TensorType::BF16,
-        _ => return None,
-    };
+    let dtype = Dtype::of(fields["dtype"].as_str()?)?;
     let sizes = |field: &str| -> Option<Vec<usize>> {
         let sizes = fields[field].as_array()?.iter();
         sizes.map(|size| size.as_u64()?.try_into().ok()).collect()
@@ -114,10 +141,9 @@ fn entry(fields: &Value, stored: usize) -> Option<Entry> {
     let &[start, end] = sizes("data_offsets")?.as_slice() else {
         return None;
     };
-    let elements = shape
+    let bytes = shape
         .iter()
-        .try_fold(1usize, |all, &n| all.checked_mul(n))?;
-    let bytes = usize::try_from(dtype.row_bytes(elements as u64)?).ok()?;
+        .try_fold(dtype.bytes(), |all, &n| all.checked_mul(n))?;
     let fits = end <= stored && end.checked_sub(start) == Some(bytes);
     fits.then_some(Entry {
         dtype,
@@ -144,18 +170,19 @@ mod tests {
     fn a_tensor_is_where_its_offsets_say() {
         let header = r#"{"__metadata__": {"format": "pt"},
             "norm": {"dtype": "BF16", "shape": [2], "data_offsets": [0, 4]},
+            "codes": {"dtype": "U8", "shape": [3, 1], "data_offsets": [9, 12]},
             "fc": {"dtype": "F32", "shape": [2, 1], "data_offsets": [4, 12]}}"#;
         let (data, tensors) = parse(&file(header, &[0; 12])).unwrap();
         assert_eq!(data, LENGTH_BYTES + header.len());
-        assert_eq!(tensors.len(), 2);
+        assert_eq!(tensors.len(), 3);
         let want = Entry {
-            dtype: TensorType::F32,
+            dtype: Dtype::F32,
             shape: vec![2, 1],
             start: 4,
             end: 12,
         };
         assert_eq!(tensors["fc"], want);
-        assert_eq!(tensors["norm"].dtype, TensorType::BF16);
+        assert_eq!(tensors["norm"].dtype, Dtype::Bf16);
     }
 
     #[test]
