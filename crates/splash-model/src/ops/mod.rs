@@ -30,7 +30,7 @@ pub use draft::{
     DRAFT_ROWS, DRAFT_WINDOW, DraftAttentionScratch, DraftRing, HeadNorms, Rotation,
     draft_attention, draft_context, draft_conv,
 };
-pub use embedding::embed_iq4_nl;
+pub use embedding::{embed_iq4_nl, embed_q4_k, embed_q4_k_f32};
 pub use gdn::{GdnPrefillScratch, PACKED_STRIDE, gdn_decode, gdn_prefill};
 pub use hyper::{FusedScratch, HyperMix, HyperOps, HyperScratch};
 pub use indexer::{

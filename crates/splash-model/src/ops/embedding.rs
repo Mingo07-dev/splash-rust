@@ -1,7 +1,8 @@
 //! The token embedding.
 //!
 //! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
-//! runtime/ops/Embedding.cpp (Apache-2.0; see NOTICE). Changes: only IQ4_NL rows.
+//! runtime/ops/Embedding.cpp (Apache-2.0; see NOTICE). Changes: only IQ4_NL
+//! and Q4_K rows.
 
 use splash_metal::{Buffer, CommandGraph, PipelineKey, Size3};
 
@@ -27,9 +28,48 @@ pub fn embed_iq4_nl(
     vocabulary: u32,
     hidden: u32,
 ) {
+    let sizes = [rows, vocabulary, hidden];
+    gather(graph, "gguf_embed_iq4nl", [tokens, weights, output], sizes);
+}
+
+/// [`embed_iq4_nl`] from Q4_K `weights`.
+pub fn embed_q4_k(
+    graph: &mut CommandGraph,
+    tokens: &Buffer,
+    weights: &Buffer,
+    output: &Buffer,
+    rows: u32,
+    vocabulary: u32,
+    hidden: u32,
+) {
+    let sizes = [rows, vocabulary, hidden];
+    gather(graph, "gguf_embed_q4k", [tokens, weights, output], sizes);
+}
+
+/// [`embed_q4_k`] into fp32 `output`, where the rows are exact.
+pub fn embed_q4_k_f32(
+    graph: &mut CommandGraph,
+    tokens: &Buffer,
+    weights: &Buffer,
+    output: &Buffer,
+    rows: u32,
+    vocabulary: u32,
+    hidden: u32,
+) {
+    let sizes = [rows, vocabulary, hidden];
+    gather(
+        graph,
+        "gguf_embed_f32_q4k",
+        [tokens, weights, output],
+        sizes,
+    );
+}
+
+fn gather(graph: &mut CommandGraph, kernel: &str, buffers: [&Buffer; 3], sizes: [u32; 3]) {
+    let [rows, vocabulary, hidden] = sizes;
     graph.push(dispatch(
-        PipelineKey::new("gguf_embed_iq4nl"),
-        vec![tokens.clone(), weights.clone(), output.clone()],
+        PipelineKey::new(kernel),
+        buffers.map(Buffer::clone).to_vec(),
         &EmbedParams {
             rows,
             vocabulary,

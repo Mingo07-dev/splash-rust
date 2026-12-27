@@ -1,10 +1,11 @@
-//! The Qwen4 model graph: weights, kernel dispatches and, as the port grows,
-//! layers and state.
+//! The model graphs: weights, kernel dispatches and, as the port grows, layers
+//! and state of each family.
 
 pub mod affine;
 pub mod draft;
 mod error;
 pub mod float;
+pub mod glimmer;
 mod metadata;
 pub mod ops;
 pub mod planes;

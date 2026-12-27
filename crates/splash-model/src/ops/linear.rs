@@ -318,7 +318,7 @@ impl LinearOps {
 
     /// `target = silu(gates) * (input * weights)`: [`Self::project`] whose
     /// bf16 outputs go by the activated rows of `gates`, laid out as the
-    /// target. Only on the register tile, where there are gates.
+    /// target. Only on the register and prefill tiles, where there are gates.
     #[allow(clippy::too_many_arguments)]
     pub fn project_gated(
         &self,
@@ -348,8 +348,10 @@ impl LinearOps {
             (None, false) => "a",
             (None, true) => "a_f32",
             (Some(gates), false)
-                if matches!(tile, LinearTile::Register { .. })
-                    && gates.len() >= target.buffer.len() =>
+                if matches!(
+                    tile,
+                    LinearTile::Register { .. } | LinearTile::Prefill { .. }
+                ) && gates.len() >= target.buffer.len() =>
             {
                 "g"
             }
@@ -542,8 +544,12 @@ impl Segment<'_> {
             PipelineKey::new(format!("gguf_prefill_mma_{split}{format}_{}", self.ending))
         };
         if splits == 1 {
-            // Without splits there are no partials and counters.
+            // Without splits there are no partials and counters, and an operand
+            // only for the epilogue that reads one.
             buffers.truncate(5);
+            if self.ending == "g" {
+                buffers.push(self.operand.clone());
+            }
             return dispatch(kernel(""), buffers, &params, groups, PREFILL_THREADS);
         }
         buffers.push(self.operand.clone());

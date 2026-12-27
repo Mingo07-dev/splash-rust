@@ -1,4 +1,4 @@
-//! What the tests on M6's weights share.
+//! What the tests on real weights share.
 
 // Each test binary uses a part.
 #![allow(dead_code)]
@@ -44,14 +44,7 @@ impl M6 {
         columns: usize,
         rows: impl Iterator<Item = usize>,
     ) -> Vec<f32> {
-        let tensor = self.file.tensor(name).expect(name);
-        let elements: u64 = tensor.dims.iter().product();
-        let row_bytes = tensor.bytes.len() / (elements as usize / columns);
-        let native: Vec<u8> = rows
-            .flat_map(|r| &tensor.bytes[r * row_bytes..][..row_bytes])
-            .copied()
-            .collect();
-        dequantize_to_vec(tensor.dtype, &native).unwrap()
+        stored(&self.file, name, columns, rows)
     }
 
     pub fn run(&self, build: impl FnOnce(&mut CommandGraph)) {
@@ -103,45 +96,94 @@ impl M6 {
         dtype: TensorType,
         stride: u32,
     ) -> Vec<f32> {
-        let cores = self.device.capabilities().gpu_cores;
-        let ops = LinearOps { cores, mode };
-        let outputs: usize = segments.iter().map(|s| s.rows as usize).sum();
-        let lanes = rows.next_multiple_of(8) as usize;
-        let mut padded = input.to_vec();
-        padded.resize(lanes * segments[0].columns as usize, 0.0);
-        let count = lanes * stride as usize;
-        let output = if dtype == TensorType::F32 {
-            self.floats(count)
-        } else {
-            self.bf16(count)
-        };
-        let size = ops.scratch_size(segments, stride, rows).unwrap();
-        let scratch = LinearScratch::new(&self.device, size).unwrap();
-        let input = self.device.buffer_with(&to_bf16(&padded)).unwrap();
-        let target = Target {
-            buffer: &output,
+        project(
+            &self.device,
+            mode,
+            segments,
+            input,
+            None,
+            rows,
             dtype,
-            columns: stride,
-        };
-        // Twice: the second run needs the counters the first one left.
-        for _ in 0..2 {
-            self.run(|g| {
-                ops.project(g, segments, Input::Rows(&input), target, rows, &scratch)
-                    .unwrap()
-            });
-        }
-        let values = if dtype == TensorType::F32 {
-            output.read().unwrap()
-        } else {
-            read_bf16(&output)
-        };
-        values
-            .chunks_exact(stride as usize)
-            .take(rows as usize)
-            .flat_map(|row| &row[..outputs])
-            .copied()
-            .collect()
+            stride,
+        )
     }
+}
+
+/// The stored rows of a tensor `columns` wide.
+pub fn stored(
+    file: &GgufFile,
+    name: &str,
+    columns: usize,
+    rows: impl Iterator<Item = usize>,
+) -> Vec<f32> {
+    let tensor = file.tensor(name).expect(name);
+    let elements: u64 = tensor.dims.iter().product();
+    let row_bytes = tensor.bytes.len() / (elements as usize / columns);
+    let native: Vec<u8> = rows
+        .flat_map(|r| &tensor.bytes[r * row_bytes..][..row_bytes])
+        .copied()
+        .collect();
+    dequantize_to_vec(tensor.dtype, &native).unwrap()
+}
+
+/// `rows` rows through `segments` on the tiles of `mode`, by their activated
+/// `gates` if there are, to rows `stride` columns apart, returned without what
+/// lies between them.
+#[allow(clippy::too_many_arguments)]
+pub fn project(
+    device: &Device,
+    mode: RowMode,
+    segments: &[&Planes],
+    input: &[f32],
+    gates: Option<&[f32]>,
+    rows: u32,
+    dtype: TensorType,
+    stride: u32,
+) -> Vec<f32> {
+    let cores = device.capabilities().gpu_cores;
+    let ops = LinearOps { cores, mode };
+    let outputs: usize = segments.iter().map(|s| s.rows as usize).sum();
+    let lanes = rows.next_multiple_of(8) as usize;
+    let count = lanes * stride as usize;
+    let whole_lanes = |values: &[f32], columns: u32| {
+        let mut padded = values.to_vec();
+        padded.resize(lanes * columns as usize, 0.0);
+        device.buffer_with(&to_bf16(&padded)).unwrap()
+    };
+    let output = if dtype == TensorType::F32 {
+        device.buffer_with(&vec![f32::NAN; count]).unwrap()
+    } else {
+        device.buffer_with(&vec![0x7FC0u16; count]).unwrap()
+    };
+    let size = ops.scratch_size(segments, stride, rows).unwrap();
+    let scratch = LinearScratch::new(device, size).unwrap();
+    let input = whole_lanes(input, segments[0].columns);
+    let gates = gates.map(|gates| whole_lanes(gates, stride));
+    let target = Target {
+        buffer: &output,
+        dtype,
+        columns: stride,
+    };
+    // Twice: the second run needs the counters the first one left.
+    for _ in 0..2 {
+        let mut graph = CommandGraph::new();
+        let input = Input::Rows(&input);
+        let gates = gates.as_ref();
+        ops.project_gated(&mut graph, segments, input, gates, target, rows, &scratch)
+            .unwrap();
+        device.run(&graph).unwrap();
+    }
+    let values = if dtype == TensorType::F32 {
+        output.read().unwrap()
+    } else {
+        read_bf16(&output)
+    };
+    values
+        .chunks_exact(stride as usize)
+        .take(rows as usize)
+        .flat_map(|row| &row[..outputs])
+        .copied()
+        .collect()
 }
 
 /// The first `count` ids of `scripts/oracle/dump_long.py`.

@@ -2,7 +2,8 @@
 //! repacked into planes, float rows as the kernels read them.
 //!
 //! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
-//! runtime/model/GgufImage.cpp and GgufPreparation.cpp (Apache-2.0; see
+//! runtime/model/GgufImage.cpp and GgufPreparation.cpp, and the paired heads
+//! from the GgufPreparation.cpp of 1.9.1-m1.1 (353ce8f3; Apache-2.0; see
 //! NOTICE). Changes: only fused tensors, each loaded into a buffer of its own
 //! instead of a planned layer image.
 
@@ -160,6 +161,11 @@ pub(crate) enum Order {
         from: u32,
         head_rows: u32,
         key_heads: u32,
+    },
+    /// Heads of `head_rows` rows stored with the two of each rotated pair side
+    /// by side, and read with every pair's first before the seconds.
+    PairedHeads {
+        head_rows: u32,
     },
 }
 
@@ -345,6 +351,10 @@ fn source_row(order: Order, rows: u32, row: u32) -> u32 {
             let stored = head % repeats * key_heads + head / repeats;
             from + stored * head_rows + (row - from) % head_rows
         }
+        Order::PairedHeads { head_rows } => {
+            let (within, pairs) = (row % head_rows, head_rows / 2);
+            row - within + within % pairs * 2 + within / pairs
+        }
         _ => row,
     }
 }
@@ -379,5 +389,16 @@ mod tests {
         // Head 1 is key head 0's second repeat, stored as head 16.
         assert_eq!(at(4096 + 128 + 5), 4096 + 16 * 128 + 5);
         assert_eq!(at(8191), 8191);
+    }
+
+    #[test]
+    fn paired_heads_are_read_firsts_before_seconds() {
+        let order = Order::PairedHeads { head_rows: 128 };
+        let read: Vec<u32> = (0..256).map(|r| source_row(order, 256, r)).collect();
+        let head = |from: u32| {
+            let firsts = (0..64).map(move |pair| from + 2 * pair);
+            firsts.chain((0..64).map(move |pair| from + 2 * pair + 1))
+        };
+        assert_eq!(read, head(0).chain(head(128)).collect::<Vec<_>>());
     }
 }
