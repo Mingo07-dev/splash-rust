@@ -24,7 +24,7 @@ use splash_model::target::{TargetModel, TargetScratch};
 const LOGIT_ERROR: f64 = 1e-4;
 
 /// The long texts, by the tokens before their last row.
-const LONG_TEXTS: [&str; 3] = ["end_4096", "end_8192", "end_32768"];
+const LONG_TEXTS: [&str; 4] = ["end_4096", "end_8192", "end_32768", "end_131072"];
 
 #[test]
 #[ignore = "needs Glimmer's GGUF (SPLASH_RUST_GLIMMER_GGUF)"]

@@ -3,6 +3,7 @@
 #![allow(dead_code, reason = "each test file uses a part of this")]
 
 pub mod free;
+pub mod needle;
 pub mod resume;
 
 use std::ops::ControlFlow;
