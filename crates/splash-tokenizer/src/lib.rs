@@ -148,11 +148,14 @@ impl Tokenizer {
     }
 
     /// As `encode(text, true)`, after the token the model begins a raw text
-    /// with, if any.
+    /// with, if any and if the text does not spell it itself, as a rendered
+    /// chat prompt does: the model was trained on one.
     pub fn encode_raw(&self, text: &str) -> Vec<u32> {
-        let first = self.special.bos.filter(|_| self.special.adds_bos);
-        let mut out = Vec::from_iter(first);
-        out.extend(self.encode(text, true));
+        let mut out = self.encode(text, true);
+        let bos = self.special.bos.filter(|_| self.special.adds_bos);
+        if let Some(bos) = bos.filter(|bos| out.first() != Some(bos)) {
+            out.insert(0, bos);
+        }
         out
     }
 
@@ -561,6 +564,15 @@ mod tests {
         tok.special.adds_bos = true;
         assert_eq!(tok.encode_raw("hello"), vec![261, 259]);
         assert_eq!(tok.encode("hello", true), vec![259]);
+    }
+
+    #[test]
+    fn a_raw_text_that_spells_the_bos_gets_no_second_one() {
+        let mut tok = tiny();
+        tok.special.adds_bos = true;
+        let bos = tok.id_to_token(261).expect("the BOS is a token").to_owned();
+        assert_eq!(tok.encode_raw(&format!("{bos}hello")), vec![261, 259]);
+        assert_eq!(tok.encode_raw(&format!("{bos}{bos}")), vec![261, 261]);
     }
 
     #[test]
