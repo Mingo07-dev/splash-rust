@@ -11,6 +11,7 @@ use splash_model::glimmer::graph::Model as Glimmer;
 use splash_model::qwen4::dimensions::ARCHITECTURE as QWEN4;
 use splash_model::qwen4::graph::Model;
 use splash_model::selection::RowMode;
+use splash_model::target::DraftTarget;
 use splash_model::{ModelError, Result};
 
 /// The families of models the commands run.
@@ -44,26 +45,32 @@ pub fn qwen4<'a>(
 ) -> Result<(Model<'a>, Option<Draft>)> {
     let mut model = Model::load(device, file)?;
     model.mode = RowMode::Independent;
-    let draft = match draft {
-        Some(folder) => Some(Draft::load(device, Path::new(folder), file, &model)?),
-        None => None,
-    };
+    let draft = draft_of(device, file, &model, draft)?;
     Ok((model, draft))
 }
 
-/// The Muse Glimmer model in `file`, which has no draft yet.
+/// The same of the Muse Glimmer model in `file`.
 pub fn glimmer(
     device: &Device,
     file: &GgufFile,
     draft: Option<&str>,
 ) -> Result<(Glimmer, Option<Draft>)> {
-    if draft.is_some() {
-        let refused = "a draft for Muse Glimmer is not supported yet".to_owned();
-        return Err(ModelError::Unsupported(refused));
-    }
     let mut model = Glimmer::load(device, file)?;
     model.mode = RowMode::Independent;
-    Ok((model, None))
+    let draft = draft_of(device, file, &model, draft)?;
+    Ok((model, draft))
+}
+
+/// The draft in `folder`, if any, which must have been made for `model`, that
+/// in `file`.
+fn draft_of(
+    device: &Device,
+    file: &GgufFile,
+    model: &impl DraftTarget,
+    folder: Option<&str>,
+) -> Result<Option<Draft>> {
+    let load = |folder| Draft::load(device, Path::new(folder), file, model);
+    folder.map(load).transpose()
 }
 
 /// For the random numbers of a request that names no seed.

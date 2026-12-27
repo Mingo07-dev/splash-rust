@@ -12,7 +12,7 @@
 
 mod common;
 
-use common::{COUNT, Run, Text, compare, mean, run};
+use common::{COUNT, Run, Text, compare, mean};
 use splash_engine::decode::Sequence;
 use splash_metal::Device;
 use splash_model::qwen4::dimensions::DEFAULT_SAMPLING;
@@ -32,7 +32,7 @@ fn a_draft_leaves_the_tokens_as_they_are() {
     let device = Device::new().unwrap();
     let file = common::m6();
     let (model, draft) = common::load(&device, &file);
-    let check = |text: Text| compare(&device, &model, &draft, &text);
+    let check = |text: Text| compare(&device, &model, &draft, &text, COUNT);
     let texts = common::teacher().into_iter().map(|(text, _)| check(text));
     let (runs, mut parted): (Vec<Run>, Vec<_>) = texts.unzip();
     println!("mean of the short texts: {}", mean(&runs));
@@ -56,7 +56,10 @@ fn check_sampling<'a>(sequence: impl Fn(&[u32], Sampling, bool) -> Sequence<'a, 
         .into_iter()
         .map(|(text, _)| text)
         .collect();
-    let drawn = |text: &Text| run(sequence(&text.prompt, DEFAULT_SAMPLING, true), &text.prompt);
+    let run = |prompt: &[u32], sampling, drafted| {
+        common::run(sequence(prompt, sampling, drafted), prompt, COUNT)
+    };
+    let drawn = |text: &Text| run(&text.prompt, DEFAULT_SAMPLING, true);
     let runs: Vec<Run> = texts.iter().map(drawn).collect();
     for (text, run) in texts.iter().zip(&runs) {
         let (speed, a_step) = (run.speed, run.a_step);
@@ -70,8 +73,7 @@ fn check_sampling<'a>(sequence: impl Fn(&[u32], Sampling, bool) -> Sequence<'a, 
         assert_eq!(drawn(text).tokens, run.tokens, "{} drawn again", text.name);
     }
     for Text { name, prompt, .. } in texts.iter().step_by(7) {
-        let [plain, drafted] =
-            [false, true].map(|draft| run(sequence(prompt, PENALIZED, draft), prompt));
+        let [plain, drafted] = [false, true].map(|draft| run(prompt, PENALIZED, draft));
         assert_eq!(drafted.tokens, plain.tokens, "{name} with penalties");
     }
 }

@@ -55,10 +55,13 @@ fn a_family_it_does_not_run_is_named() {
 
 #[test]
 fn a_family_only_generate_runs_is_refused_at_once() {
-    let failure = fail_to_serve(&model_without_tensors("muse-glimmer", "glimmer"), &[]);
-    assert_eq!(failure.stdout, "");
-    let error = "error: serve does not run Muse Glimmer yet, only generate does\n";
-    assert_eq!(failure.stderr, error);
+    let model = model_without_tensors("muse-glimmer", "glimmer");
+    for more in [&[][..], &["--draft-model", "d"]] {
+        let failure = fail_to_serve(&model, more);
+        assert_eq!(failure.stdout, "");
+        let error = "error: serve does not run Muse Glimmer yet, only generate does\n";
+        assert_eq!(failure.stderr, error);
+    }
 }
 
 #[test]

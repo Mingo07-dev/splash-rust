@@ -142,6 +142,13 @@ impl Fixture {
         output.values(rows)
     }
 
+    /// The next step of lane 0, a row apart for each of `packed`.
+    fn chain(&mut self, packed: &[f32]) -> KvStep {
+        let rows = Tree::chain((packed.len() / PACKED) as u32).unwrap();
+        let block = Block::rows_apart(&self.device, &[rows]).unwrap();
+        self.states.step(&self.device, &[0], block).unwrap()
+    }
+
     /// The keys and values of a token in the lane's pages.
     fn stored(&self, lane: usize, layer: u32, token: usize) -> [Vec<f32>; 2] {
         let page = self.states.page(lane, layer, (token / PAGE) as u32);
@@ -282,6 +289,35 @@ fn a_row_apart_equals_the_row_alone() {
                 }
                 fixture.states.restore(lane, &before).unwrap();
             }
+        }
+    }
+}
+
+/// Where a step's rows pass the end of a page, and of the sliding layers' ring.
+#[test]
+fn rows_a_step_gives_up_leave_no_trace() {
+    for tokens in [28, 5116] {
+        let mut fixture = Fixture::new(&[tokens], 16);
+        let (first, second) = (packed_rows(8, 31), packed_rows(8, 32));
+        let before = fixture.states.checkpoint(0).unwrap();
+        for layer in LAYERS {
+            // Three rows are kept, one a step or the first of eight.
+            let kept = first[..3 * PACKED].chunks(PACKED).map(|row| (row, 1));
+            let [alone, drafted] =
+                [kept.collect(), vec![(&first[..], 0b111)]].map(|steps: Vec<(&[f32], u32)>| {
+                    fixture.states.restore(0, &before).unwrap();
+                    for (packed, path) in steps {
+                        let step = fixture.chain(packed);
+                        fixture.attended(&step, layer, packed);
+                        let Fixture { device, states, .. } = &mut fixture;
+                        run(device, |g| {
+                            states.accept(device, g, &step, &[path]).unwrap()
+                        });
+                    }
+                    let step = fixture.chain(&second);
+                    fixture.attended(&step, layer, &second)
+                });
+            assert!(alone == drafted, "layer {layer} after {tokens}");
         }
     }
 }

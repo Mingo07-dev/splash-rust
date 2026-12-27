@@ -356,6 +356,16 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_draft_of_another_family_is_refused() {
+        for (config, target) in [
+            (config(), GLIMMER_30B.sizes()),
+            (glimmer_config(), QWEN4_35B.sizes()),
+        ] {
+            assert!(DraftDimensions::from_config(&config, target).is_err());
+        }
+    }
+
     /// The dimensions of a `config` with another `value` at one place.
     fn changed(
         mut config: Value,

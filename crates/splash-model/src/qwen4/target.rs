@@ -55,6 +55,11 @@ impl TargetModel for Model<'_> {
         self.mode
     }
 
+    /// Rows that share a tile round with their neighbours: a chain's.
+    fn takes_trees(&self) -> bool {
+        self.mode == RowMode::Independent
+    }
+
     fn states(&self, device: &Device, lanes: usize, tokens: u32) -> Result<States> {
         States::new(device, &self.dims, lanes, tokens)
     }

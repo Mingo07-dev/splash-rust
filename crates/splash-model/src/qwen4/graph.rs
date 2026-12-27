@@ -304,7 +304,7 @@ impl<'a> Model<'a> {
         tokens: &[&[u32]],
         trees: &[Tree],
     ) -> Result<Step> {
-        let block = step_block(device, self.mode, tokens, trees)?;
+        let block = step_block(device, self, tokens, trees)?;
         let tokens = tokens.concat();
         check_tokens(&tokens, self.dims.vocabulary)?;
         let table = &self.table;

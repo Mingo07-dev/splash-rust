@@ -10,12 +10,12 @@ use std::process::Command;
 use common::{fail, model_without_tensors};
 
 #[test]
-fn a_draft_for_a_family_that_takes_none_is_refused() {
+fn a_model_that_does_not_load_writes_nothing() {
     let model = model_without_tensors("muse-glimmer", "glimmer-draft");
     let mut command = Command::new(env!("CARGO_BIN_EXE_splash"));
     command.args(["generate", "--model", &model, "--draft", "d"]);
     let failure = fail(command.args(["--prompt", "Hi"]));
     assert_eq!(failure.stdout, "");
-    let error = "error: a draft for Muse Glimmer is not supported yet\n";
+    let error = "error: metadata muse-glimmer.block_count: expected 52, found None\n";
     assert_eq!(failure.stderr, error);
 }

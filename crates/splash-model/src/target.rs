@@ -55,6 +55,9 @@ pub trait TargetModel: DraftTarget {
     /// How the rows of its steps are computed.
     fn mode(&self) -> RowMode;
 
+    /// Whether a step's tokens may follow one another otherwise than in a chain.
+    fn takes_trees(&self) -> bool;
+
     /// Empty states of `lanes` lanes, each for up to `tokens` tokens.
     fn states(&self, device: &Device, lanes: usize, tokens: u32) -> Result<Self::States>;
 
@@ -79,8 +82,8 @@ pub trait TargetModel: DraftTarget {
     ) -> Result<Self::Scratch>;
 
     /// The next step of `lanes`, each of which takes its `tokens`, which follow
-    /// one another as its tree has them: of any other than a chain in
-    /// [`RowMode::Independent`] alone. Until [`TargetStates::accept`], another
+    /// one another as its tree has them: only as a chain unless it
+    /// [`Self::takes_trees`]. Until [`TargetStates::accept`], another
     /// step of a lane replaces this one.
     fn step_trees(
         &self,
@@ -191,20 +194,20 @@ pub trait TargetScratch {
     fn captured(&self) -> Option<&Buffer>;
 }
 
-/// The rows of a [`TargetModel::step_trees`] in `mode`.
+/// The rows of a [`TargetModel::step_trees`] of `model`.
 pub(crate) fn step_block(
     device: &Device,
-    mode: RowMode,
+    model: &impl TargetModel,
     tokens: &[&[u32]],
     trees: &[Tree],
 ) -> Result<Block> {
     let rows: Vec<u32> = trees.iter().map(Tree::rows).collect();
     let given = tokens.iter().map(|t| t.len() as u32);
-    let shared = mode == RowMode::Shared;
-    if !given.eq(rows.iter().copied()) || shared && !trees.iter().all(Tree::is_chain) {
+    let taken = model.takes_trees() || trees.iter().all(Tree::is_chain);
+    if !given.eq(rows.iter().copied()) || !taken {
         return Err(ModelError::Unsupported(format!("trees of {rows:?} rows")));
     }
-    match mode {
+    match model.mode() {
         RowMode::Shared => Block::chains(device, &rows),
         RowMode::Independent => Block::rows_apart(device, trees),
     }

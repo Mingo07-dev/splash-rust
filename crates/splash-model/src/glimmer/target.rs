@@ -54,6 +54,10 @@ impl TargetModel for Model {
         self.mode
     }
 
+    fn takes_trees(&self) -> bool {
+        false
+    }
+
     fn states(&self, device: &Device, lanes: usize, tokens: u32) -> Result<KvStates> {
         self.states(device, lanes, tokens)
     }
@@ -89,7 +93,7 @@ impl TargetModel for Model {
         tokens: &[&[u32]],
         trees: &[Tree],
     ) -> Result<Step> {
-        let block = step_block(device, self.mode, tokens, trees)?;
+        let block = step_block(device, self, tokens, trees)?;
         let tokens = tokens.concat();
         check_tokens(&tokens, self.dims.vocabulary)?;
         Ok(Step {

@@ -18,6 +18,7 @@ use splash_model::draft::Draft;
 use splash_model::glimmer::graph::Model as Glimmer;
 use splash_model::qwen4::graph::Model;
 use splash_model::selection::RowMode;
+use splash_model::target::TargetModel;
 
 const FOLDER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/oracle");
 
@@ -61,7 +62,7 @@ pub fn teacher_of(set: &str) -> Vec<(Text, Value)> {
     paths.into_iter().map(text).collect()
 }
 
-/// The texts of `scripts/oracle/dump_long.py`, whose rows all select their
+/// M6's texts of `scripts/oracle/dump_long.py`, whose rows all select their
 /// blocks.
 pub fn long() -> Vec<Text> {
     streams("long")
@@ -73,7 +74,8 @@ pub fn in_use() -> Vec<Text> {
     streams("use")
 }
 
-fn streams(set: &str) -> Vec<Text> {
+/// The streams in `set` by name.
+pub fn streams(set: &str) -> Vec<Text> {
     let path = format!("{FOLDER}/{set}/streams.json");
     let text = std::fs::read_to_string(path).expect("the oracle's streams");
     let value: Value = serde_json::from_str(&text).unwrap();
@@ -105,7 +107,15 @@ pub struct Run {
     pub a_step: f64,
 }
 
-pub fn run(mut sequence: Sequence<'_, Model<'_>>, prompt: &[u32]) -> Run {
+impl Run {
+    /// Milliseconds a step.
+    fn cycle(&self) -> f64 {
+        1e3 * self.a_step / self.speed
+    }
+}
+
+/// Decodes `count` tokens after `prompt`.
+pub fn run<M: TargetModel>(mut sequence: Sequence<'_, M>, prompt: &[u32], count: usize) -> Run {
     let (mut tokens, mut steps, mut first) = (Vec::new(), 0, None);
     let feed = |tokens: &[u32]| {
         steps += 1;
@@ -116,7 +126,7 @@ pub fn run(mut sequence: Sequence<'_, Model<'_>>, prompt: &[u32]) -> Run {
         tokens.push(token);
         ControlFlow::Continue(())
     };
-    generate(prompt, COUNT, &[], feed, emit).unwrap();
+    generate(prompt, count, &[], feed, emit).unwrap();
     let later = (tokens.len() - 1) as f64;
     Run {
         speed: later / first.unwrap().elapsed().as_secs_f64(),
@@ -129,7 +139,8 @@ pub fn run(mut sequence: Sequence<'_, Model<'_>>, prompt: &[u32]) -> Run {
 pub fn mean(runs: &[Run]) -> String {
     let mean = |of: fn(&Run) -> f64| runs.iter().map(of).sum::<f64>() / runs.len() as f64;
     let (speed, a_step) = (mean(|run| run.speed), mean(|run| run.a_step));
-    format!("{speed:.1} tokens/s, {a_step:.2} a step")
+    let cycle = mean(Run::cycle);
+    format!("{speed:.1} tokens/s, {a_step:.2} a step of {cycle:.1} ms")
 }
 
 pub fn m6() -> GgufFile {
@@ -149,6 +160,12 @@ pub fn load_glimmer(device: &Device, file: &GgufFile) -> Glimmer {
     model
 }
 
+/// Glimmer's draft, made for `model`, the one in `file`.
+pub fn glimmer_draft(device: &Device, file: &GgufFile, model: &Glimmer) -> Draft {
+    let folder = std::env::var("SPLASH_RUST_GLIMMER_DRAFT").expect("set SPLASH_RUST_GLIMMER_DRAFT");
+    Draft::load(device, Path::new(&folder), file, model).unwrap()
+}
+
 /// M6 and its draft, as they decode one sequence.
 pub fn load<'a>(device: &Device, file: &'a GgufFile) -> (Model<'a>, Draft) {
     let folder = std::env::var("SPLASH_RUST_DRAFT").expect("set SPLASH_RUST_DRAFT");
@@ -158,34 +175,38 @@ pub fn load<'a>(device: &Device, file: &'a GgufFile) -> (Model<'a>, Draft) {
     (model, draft)
 }
 
-/// Decodes after a text with the draft and without, prints how fast, and says
+/// Decodes `count` tokens after a text with the draft and without, prints how
+/// fast, and says
 /// where the two part if they do. splash-m1's stream may part from both at near
 /// ties, as its rows round with their neighbours: that is only printed.
-pub fn compare(
+pub fn compare<M: TargetModel>(
     device: &Device,
-    model: &Model<'_>,
+    model: &M,
     draft: &Draft,
     text: &Text,
+    count: usize,
 ) -> (Run, Option<String>) {
     let Text {
         name,
         prompt,
         after,
     } = text;
-    let room = (prompt.len() + COUNT) as u32;
+    let room = (prompt.len() + count) as u32;
     let sequence = || Sequence::new(device, model, room).unwrap();
-    let plain = run(sequence(), prompt);
-    let drafted = run(sequence().with_draft(draft).unwrap(), prompt);
+    let plain = run(sequence(), prompt, count);
+    let drafted = run(sequence().with_draft(draft).unwrap(), prompt, count);
     println!(
-        "{name} ({}): {:.1} tokens/s, {:.2} a step (without {:.1}); splash-m1's first {} of {}",
+        "{name} ({}): {:.1} tokens/s, {:.2} a step of {:.1} ms (without {:.1}); \
+         splash-m1's first {} of {}",
         prompt.len(),
         drafted.speed,
         drafted.a_step,
+        drafted.cycle(),
         plain.speed,
         shared(&drafted.tokens, after),
-        after.len().min(COUNT),
+        after.len().min(count),
     );
     let same = shared(&drafted.tokens, &plain.tokens);
-    let parts = (same < COUNT).then(|| format!("{name} after {same} tokens"));
+    let parts = (same < count).then(|| format!("{name} after {same} tokens"));
     (drafted, parts)
 }

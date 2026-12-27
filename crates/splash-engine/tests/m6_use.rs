@@ -10,7 +10,7 @@
 
 mod common;
 
-use common::{Run, compare, mean};
+use common::{COUNT, Run, compare, mean};
 use splash_metal::Device;
 
 #[test]
@@ -22,7 +22,7 @@ fn a_draft_leaves_the_tokens_of_real_use_as_they_are() {
     let texts = common::in_use();
     let compared = texts
         .iter()
-        .map(|text| compare(&device, &model, &draft, text));
+        .map(|text| compare(&device, &model, &draft, text, COUNT));
     let (runs, parted): (Vec<Run>, Vec<_>) = compared.unzip();
     println!("mean of real use: {}", mean(&runs));
     let parted: Vec<String> = parted.into_iter().flatten().collect();

@@ -324,11 +324,7 @@ impl<'a, M: TargetModel> Sequence<'a, M> {
             drawn,
         } = match self.sampler.draws() {
             Some(draws) => Trial::drawn::<M>(anchor, &lattice, room, draws)?,
-            // Rows that share a tile round with their neighbours: a chain's.
-            None => {
-                let spares = self.model.mode() == RowMode::Independent;
-                Trial::greedy::<M>(anchor, &lattice, room, spares)?
-            }
+            None => Trial::greedy::<M>(anchor, &lattice, room, self.model.takes_trees())?,
         };
         let guesses = Guesses {
             tokens: &tokens,
