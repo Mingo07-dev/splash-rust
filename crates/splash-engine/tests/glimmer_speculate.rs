@@ -1,5 +1,5 @@
-//! Greedy decoding on Muse Glimmer with its draft: the tokens it leaves
-//! without, and how fast they come.
+//! Decoding on Muse Glimmer with its draft: greedy, the tokens it leaves
+//! without; drawn, the same for the same seed; and how fast each comes.
 //!
 //! Run: `SPLASH_RUST_GLIMMER_GGUF=<path> SPLASH_RUST_GLIMMER_DRAFT=<folder>
 //! cargo test -p splash-engine --release --test glimmer_speculate -- --ignored
@@ -15,6 +15,7 @@
 
 mod common;
 
+use common::drawn::check_drawn;
 use common::{COUNT, Run, Text, compare, mean};
 use splash_metal::Device;
 
@@ -68,4 +69,8 @@ fn a_draft_leaves_the_tokens_as_they_are() {
         changed.extend(parted.into_iter().flatten());
     }
     assert!(changed.is_empty(), "the draft changes {changed:?}");
+    let texts = asked(short_texts());
+    if !texts.is_empty() {
+        check_drawn(&device, &model, &draft, &texts, count);
+    }
 }

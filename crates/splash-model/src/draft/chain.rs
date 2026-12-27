@@ -13,8 +13,9 @@ use crate::sampling::{SPLITMIX_STEP, splitmix};
 const WIDTH: usize = CANDIDATES as usize;
 
 /// How much less sure the candidates' scores are than they look: over 5600
-/// guesses on the oracle texts, dividing them by this gives the shares that
-/// make the best cuts of a chain.
+/// guesses of M6's draft on the oracle texts, dividing them by this gives the
+/// shares that make the best cuts of a chain. So it does over as many of Muse
+/// Glimmer's.
 const SPREAD: f32 = 1.8;
 
 /// A token that may come.

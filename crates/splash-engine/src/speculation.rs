@@ -9,8 +9,9 @@ use splash_model::target::{TargetModel, TargetScratch};
 use splash_model::{ModelError, Result};
 
 /// The logistic fit of how often a drawn token is kept by the logit of its
-/// share: 9948 tokens after the oracle's 20 prompts, by the model's default
-/// sampling. Its position tells nothing more.
+/// share: 9948 tokens of M6 after the oracle's 20 prompts, by the model's
+/// default sampling. Its position tells nothing more. Fitted to 5633 of Muse
+/// Glimmer (0.48 and -0.14) it cuts its chains no better.
 const KEPT_SLOPE: f32 = 0.5;
 const KEPT_BIAS: f32 = -0.4;
 

@@ -2,6 +2,7 @@
 
 #![allow(dead_code, reason = "each test file uses a part of this")]
 
+pub mod drawn;
 pub mod free;
 pub mod needle;
 pub mod resume;
@@ -176,9 +177,9 @@ pub fn load<'a>(device: &Device, file: &'a GgufFile) -> (Model<'a>, Draft) {
 }
 
 /// Decodes `count` tokens after a text with the draft and without, prints how
-/// fast, and says
-/// where the two part if they do. splash-m1's stream may part from both at near
-/// ties, as its rows round with their neighbours: that is only printed.
+/// fast, and says where the two part if they do. splash-m1's stream may part from
+/// both at near ties, as its rows round with their neighbours: that is only
+/// printed.
 pub fn compare<M: TargetModel>(
     device: &Device,
     model: &M,
