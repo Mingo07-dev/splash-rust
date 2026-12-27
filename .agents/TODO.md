@@ -13,5 +13,5 @@ Things the user asked to keep for later.
 
 Missing or left-over work noticed by agents, outside the task they were doing.
 
-- [ ] 2026-12-25 — P9 (Muse Glimmer 1.5): choose the uncensored build first, then port it (`.agents/plans/2026-12-25-uncensored-builds/plan.md`)
+- [ ] 2026-12-25 — P9 (Muse Glimmer 1.5, build G1 Unbound): port it, slice 1 next (`.agents/plans/2026-12-19-rust-port/p9-glimmer.md`); its vision slice needs a projector file, to download only after the user's yes
 - [ ] 2026-12-25 — Beat splash-m1 1.9.1-m1.1 on real use: it decodes M6 at 91.8 tok/s on the 12 prompts (ours 87.6, 1.8.2-m1 87.4) and 90.4 on the 20 texts (ours 91.7); one run each. Find what changed between the two pinned sources

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ask splash-m1 (LLMBar, on loopback) for temperature-0 streams of ``decode_prompts.json``.
+"""Ask splash-m1 (on loopback) for temperature-0 streams of ``decode_prompts.json``.
 
 Writes ``testdata/oracle/decode/streams.json`` (gitignored: it derives from the model).
 Each prompt runs ``--runs`` times, each with a fresh ``cache_salt`` so no cached state is
@@ -7,7 +7,10 @@ reused, to check that the output repeats. No endpoint returns generated ids, so 
 run's text is re-tokenized with ``/tokenize``. The LLMBar API key is read from its settings
 at run time and never printed or stored. Needs only the standard library.
 
-Usage: python3 -I scripts/oracle/dump_decode.py [--port 8080] [--model local/qwen4-m6]
+With ``--family glimmer`` it starts splash-m1 1.9.1-m1.1 on Muse Glimmer itself (``family.py``)
+and writes into ``testdata/oracle/glimmer/decode/``.
+
+Usage: python3 -I scripts/oracle/dump_decode.py [--family m6|glimmer] [--port PORT] [--model NAME]
        [--max-tokens 257] [--runs 2]
 """
 
@@ -16,18 +19,17 @@ from __future__ import annotations
 import argparse
 import json
 import secrets
+import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import family as families
+from family import ROOT
+
 PROMPTS = Path(__file__).resolve().with_name("decode_prompts.json")
-OUTPUT = ROOT / "testdata" / "oracle" / "decode" / "streams.json"
-SETTINGS = Path.home() / "Library" / "Application Support" / "LLMBar" / "settings.json"
-
-
-def _api_key() -> str:
-    return json.loads(SETTINGS.read_text())["apiKey"]
 
 
 def _post(port: int, key: str, path: str, body: dict) -> dict:
@@ -44,13 +46,16 @@ def _post(port: int, key: str, path: str, body: dict) -> dict:
         raise SystemExit(f"error: POST {path}: HTTP {error.code}: {body_text}")
 
 
-def _prompt(port: int, key: str, case: dict) -> str:
+def _prompt(port: int, key: str, case: dict, template_kwargs: dict[str, str]) -> str:
     if "messages" not in case:
         return case["text"]
     body = {
         "messages": case["messages"],
         "add_generation_prompt": True,
-        "chat_template_kwargs": {"enable_thinking": case["enable_thinking"]},
+        "chat_template_kwargs": {
+            "enable_thinking": case["enable_thinking"],
+            **template_kwargs,
+        },
     }
     if "tools" in case:
         body["tools"] = case["tools"]
@@ -80,40 +85,43 @@ def _complete(
     )
 
 
+def _entry(args: argparse.Namespace, key: str, family: families.Family, case: dict) -> dict:
+    """The stream of one case, which it also prints a line about."""
+    prompt = _prompt(args.port, key, case, family.template_kwargs)
+    prompt_tokens = _tokenize(args.port, key, prompt)
+    runs = [
+        _complete(args.port, key, args.model, prompt_tokens, args.max_tokens)
+        for _ in range(args.runs)
+    ]
+    text, finish, count = runs[0]
+    repeats = all(run[0] == text for run in runs)
+    tokens = _tokenize(args.port, key, family.written(text))
+    entry = {
+        "name": case["name"],
+        "kind": case["kind"],
+        "prompt": prompt,
+        "prompt_tokens": prompt_tokens,
+        "text": text,
+        "tokens": tokens,
+        "completion_tokens": count,
+        "finish_reason": finish,
+        "repeats": repeats,
+    }
+    line = (
+        f"{case['name']}: prompt {len(prompt_tokens)}, completion {count}, "
+        f"retokenized {len(tokens)}, {finish}, repeats {repeats}"
+    )
+    if count != len(tokens) or not repeats:
+        line += "  WARNING"
+    print(line)
+    return entry
+
+
 def dump(args: argparse.Namespace, cases: list[dict], output: Path) -> None:
     """Asks for the stream of each case and writes them all to ``output``."""
-    key = _api_key()
-    entries: list[dict] = []
-    for case in cases:
-        prompt = _prompt(args.port, key, case)
-        prompt_tokens = _tokenize(args.port, key, prompt)
-        runs = [
-            _complete(args.port, key, args.model, prompt_tokens, args.max_tokens)
-            for _ in range(args.runs)
-        ]
-        text, finish, count = runs[0]
-        repeats = all(run[0] == text for run in runs)
-        tokens = _tokenize(args.port, key, text)
-        entries.append(
-            {
-                "name": case["name"],
-                "kind": case["kind"],
-                "prompt": prompt,
-                "prompt_tokens": prompt_tokens,
-                "text": text,
-                "tokens": tokens,
-                "completion_tokens": count,
-                "finish_reason": finish,
-                "repeats": repeats,
-            }
-        )
-        line = (
-            f"{case['name']}: prompt {len(prompt_tokens)}, completion {count}, "
-            f"retokenized {len(tokens)}, {finish}, repeats {repeats}"
-        )
-        if count != len(tokens) or not repeats:
-            line += "  WARNING"
-        print(line)
+    family = families.resolve(args)
+    with families.serve(family, args) as key:
+        entries = [_entry(args, key, family, case) for case in cases]
 
     repeating = sum(1 for entry in entries if entry["repeats"])
     matching = sum(
@@ -140,8 +148,7 @@ def dump(args: argparse.Namespace, cases: list[dict], output: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--port", type=int, default=8080)
-    parser.add_argument("--model", type=str, default="local/qwen4-m6")
+    families.add_arguments(parser)
     parser.add_argument("--max-tokens", type=int, default=257)
     parser.add_argument("--runs", type=int, default=2)
     args = parser.parse_args()
@@ -152,7 +159,8 @@ def main() -> None:
         [{"kind": "chat", **case} for case in prompts["chats"]]
         + [{"kind": "text", **case} for case in prompts["texts"]]
     )
-    dump(args, cases, OUTPUT)
+    directory = families.FAMILIES[args.family].directory
+    dump(args, cases, directory / "decode" / "streams.json")
 
 
 if __name__ == "__main__":

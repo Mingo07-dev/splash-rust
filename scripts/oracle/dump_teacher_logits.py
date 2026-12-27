@@ -17,7 +17,11 @@ sees and says after ids[0 : START], for each START in ``--starts`` (at most 2048
 target's rows it takes in, ``testdata/oracle/draft/start_<START>.captures.bf16``, and the
 lattice it proposes from the anchor ids[START], ``start_<START>.json``.
 
-Usage: .venv-oracle/bin/python -I scripts/oracle/dump_teacher_logits.py [--only NAME]
+With ``--family glimmer`` all of it is about Muse Glimmer: the tool of the 1.9.1-m1.1 pin, the
+model root its server made (``family.py``: run ``dump_decode.py --family glimmer`` first) and
+the folders under ``testdata/oracle/glimmer/``. Without ``--ends``, its windows end at 131072.
+
+Usage: .venv-oracle/bin/python -I scripts/oracle/dump_teacher_logits.py [--family m6|glimmer] [--only NAME]
        [--rows 256] [--top 32]
        .venv-oracle/bin/python -I scripts/oracle/dump_teacher_logits.py --long
        [--ends 4096,8192,32768,131072,262144,524288] [--rows 256] [--top 32]
@@ -32,23 +36,18 @@ import json
 import os
 import re
 import subprocess
+import sys
 import tempfile
 from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
 
-ROOT = Path(__file__).resolve().parents[2]
-STREAMS = ROOT / "testdata" / "oracle" / "decode" / "streams.json"
-OUTPUT = STREAMS.parent / "teacher"
-TOOL = (
-    ROOT / "reference" / "paperniuk-splash-1.8.2-m1" / "build" / "engine-tests" /
-    "teacher-logits"
-)
-METALLIB = (
-    Path.home() / "Library" / "Application Support" / "Splash-M1" / "current" / "engine" /
-    "splash.metallib"
-)
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import family as families
+from family import ROOT, Family
+
 FLAGS = [
     "--kv-format", "bf16",
     "--state-format", "fp32",
@@ -57,22 +56,20 @@ FLAGS = [
 ]
 DRAFT_FLAGS = ["--captures", "yes", "--draft", "yes"]
 TIMEOUT_S = 3600
-LONG_DIR = ROOT / "testdata" / "oracle" / "long"
 LONG_TIMEOUT_S = 4 * 3600
-DRAFT_DIR = ROOT / "testdata" / "oracle" / "draft"
 # Rows of a verify step, the fewest a window forces.
 CYCLE_ROWS = 8
+LONG_ENDS = {
+    "m6": "4096,8192,32768,131072,262144,524288",
+    "glimmer": "4096,8192,32768,131072",
+}
 
 
-def _model_root(gguf: Path) -> Path:
-    data = Path(
-        os.environ.get("SPLASH_DATA_DIR")
-        or str(Path.home() / "Library" / "Application Support" / "Splash")
-    )
+def _model_root(family: Family, gguf: Path) -> Path:
     target = gguf.resolve()
     best: Path | None = None
     best_mtime = -1.0
-    for manifest in sorted((data / "models" / ".resolved").glob("*/model.json")):
+    for manifest in sorted((family.data / "models" / ".resolved").glob("*/model.json")):
         if Path(json.loads(manifest.read_text())["model"]).resolve() != target:
             continue
         mtime = manifest.stat().st_mtime
@@ -167,9 +164,9 @@ def _rows(
     return records, vocab, total_nll / len(targets), top1_true / len(targets)
 
 
-def _long_windows(args: argparse.Namespace, root: Path) -> None:
-    ids_all = np.fromfile(LONG_DIR / "ids.u32", dtype="<u4").astype(np.int64).tolist()
-    output = LONG_DIR / "teacher"
+def _long_windows(args: argparse.Namespace, root: Path, directory: Path) -> None:
+    ids_all = np.fromfile(directory / "ids.u32", dtype="<u4").astype(np.int64).tolist()
+    output = directory / "teacher"
     output.mkdir(parents=True, exist_ok=True)
     ends = [end for end in args.ends if not args.only or f"end_{end}" in args.only]
     # Windows of earlier runs that this one leaves out keep their entries.
@@ -185,8 +182,8 @@ def _long_windows(args: argparse.Namespace, root: Path) -> None:
         name = f"end_{end}"
         ids = ids_all[: end + 1]
         try:
-            with tempfile.TemporaryDirectory(prefix="teacher-") as directory:
-                work = Path(directory)
+            with tempfile.TemporaryDirectory(prefix="teacher-") as scratch:
+                work = Path(scratch)
                 stats = _run_tool(args, root, ids, end, args.rows, work, LONG_TIMEOUT_S)
                 records, vocab, nll, top1 = _rows(
                     work / f"logits-{end}.f32", ids[end - args.rows : end + 1], args.top
@@ -253,9 +250,10 @@ def _long_windows(args: argparse.Namespace, root: Path) -> None:
     print(f"{ok} of {len(summary)} windows written -> {output.relative_to(ROOT)}")
 
 
-def _drafts(args: argparse.Namespace, root: Path) -> None:
-    ids = np.fromfile(LONG_DIR / "ids.u32", dtype="<u4").astype(np.int64).tolist()
-    DRAFT_DIR.mkdir(parents=True, exist_ok=True)
+def _drafts(args: argparse.Namespace, root: Path, family: Family) -> None:
+    ids = np.fromfile(family.directory / "long" / "ids.u32", dtype="<u4").astype(np.int64).tolist()
+    output = family.directory / "draft"
+    output.mkdir(parents=True, exist_ok=True)
     for start in args.starts:
         end = start + CYCLE_ROWS
         with tempfile.TemporaryDirectory(prefix="teacher-") as directory:
@@ -266,18 +264,17 @@ def _drafts(args: argparse.Namespace, root: Path) -> None:
         # Each value is a widened bf16.
         if (captures & 0xFFFF).any():
             raise RuntimeError(f"start {start}: captures that are not bf16")
-        (captures >> 16).astype("<u2").tofile(DRAFT_DIR / f"start_{start}.captures.bf16")
-        (DRAFT_DIR / f"start_{start}.json").write_text(json.dumps(lattice))
+        (captures >> 16).astype("<u2").tofile(output / f"start_{start}.captures.bf16")
+        (output / f"start_{start}.json").write_text(json.dumps(lattice))
         print(f"start {start}: {captures.size // start} values a row, anchor {lattice['anchor']}")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--tool", type=Path, default=TOOL)
-    parser.add_argument("--metallib", type=Path, default=METALLIB)
-    parser.add_argument(
-        "--gguf", type=Path, default=os.environ.get("SPLASH_RUST_M6_GGUF")
-    )
+    parser.add_argument("--family", choices=sorted(families.FAMILIES), default="m6")
+    parser.add_argument("--tool", type=Path, help="default: the family's")
+    parser.add_argument("--metallib", type=Path, help="default: the family's")
+    parser.add_argument("--gguf", type=Path, help="default: the family's variable")
     parser.add_argument("--model-root", type=Path, default=None)
     parser.add_argument("--rows", type=int, default=256)
     parser.add_argument("--top", type=int, default=32)
@@ -285,10 +282,16 @@ def main() -> None:
     parser.add_argument("--long", action="store_true", help="windows of the long text")
     parser.add_argument("--draft", action="store_true", help="the draft's context and lattice")
     parser.add_argument("--starts", type=str, default="100,700,2040")
-    parser.add_argument("--ends", type=str, default="4096,8192,32768,131072,262144,524288")
+    parser.add_argument("--ends", type=str, help="default: the family's")
     args = parser.parse_args()
+    family = families.FAMILIES[args.family]
     if args.gguf is None:
-        parser.error("--gguf is required, or set SPLASH_RUST_M6_GGUF")
+        if not os.environ.get(family.gguf_variable):
+            parser.error(f"--gguf is required, or set {family.gguf_variable}")
+        args.gguf = Path(os.environ[family.gguf_variable])
+    args.tool = args.tool or family.tool
+    args.metallib = args.metallib or family.metallib
+    args.ends = args.ends or LONG_ENDS[family.name]
     unit = 16 if args.long else 8
     if args.rows < unit or args.rows % unit:
         parser.error(f"--rows must be a positive multiple of {unit}")
@@ -297,29 +300,32 @@ def main() -> None:
     for label, path in (("--tool", args.tool), ("--metallib", args.metallib)):
         if not path.exists():
             parser.error(f"{label} does not exist: {path}")
+    families.require_no_model()
+    root = args.model_root or _model_root(family, args.gguf)
     if args.draft:
         args.starts = [int(part) for part in args.starts.split(",") if part]
         if not args.starts or min(args.starts) < 1 or max(args.starts) > 2048:
             parser.error("--starts must be a list of integers from 1 to 2048")
-        _drafts(args, args.model_root or _model_root(args.gguf))
+        _drafts(args, root, family)
         return
     if args.long:
         args.ends = [int(part) for part in args.ends.split(",") if part]
         if not args.ends or min(args.ends) <= args.rows:
             parser.error("--ends must be a list of integers greater than --rows")
-        ids_path = LONG_DIR / "ids.u32"
+        ids_path = family.directory / "long" / "ids.u32"
         if not ids_path.exists():
             parser.error(f"no ids file, run dump_long.py first: {ids_path}")
         if ids_path.stat().st_size // 4 < max(args.ends) + 1:
             parser.error("--ends exceed the ids of the long text")
-        _long_windows(args, args.model_root or _model_root(args.gguf))
+        _long_windows(args, root, ids_path.parent)
         return
-    if not STREAMS.exists():
-        parser.error(f"no streams file, run dump_decode.py first: {STREAMS}")
+    streams_path = family.directory / "decode" / "streams.json"
+    if not streams_path.exists():
+        parser.error(f"no streams file, run dump_decode.py first: {streams_path}")
 
-    streams = json.loads(STREAMS.read_text())["streams"]
-    root = args.model_root or _model_root(args.gguf)
-    OUTPUT.mkdir(parents=True, exist_ok=True)
+    streams = json.loads(streams_path.read_text())["streams"]
+    output = streams_path.parent / "teacher"
+    output.mkdir(parents=True, exist_ok=True)
     summary: list[dict] = []
     for stream in streams:
         name = stream["name"]
@@ -347,7 +353,7 @@ def main() -> None:
             print(f"{name}: FAILED: {error}")
             continue
         first = next((r for r, rec in enumerate(records) if rec["rank"] > 0), None)
-        (OUTPUT / f"{name}.json").write_text(
+        (output / f"{name}.json").write_text(
             json.dumps(
                 {
                     "name": name,
@@ -388,7 +394,7 @@ def main() -> None:
             f"prefill {stats.get('prefill_s')} s, decode {stats.get('decode_s')} s"
         )
 
-    (OUTPUT / "summary.json").write_text(
+    (output / "summary.json").write_text(
         json.dumps(
             {
                 "model_root": root.name,
@@ -402,7 +408,7 @@ def main() -> None:
         )
     )
     ok = sum(1 for entry in summary if entry["ok"])
-    print(f"{ok} of {len(summary)} windows written -> {OUTPUT.relative_to(ROOT)}")
+    print(f"{ok} of {len(summary)} windows written -> {output.relative_to(ROOT)}")
 
 
 if __name__ == "__main__":

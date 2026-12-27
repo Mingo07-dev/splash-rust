@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tokenize the long oracle text and ask splash-m1 (LLMBar, on loopback) for free streams.
+"""Tokenize the long oracle text and ask splash-m1 (on loopback) for free streams.
 
 Run ``fetch-long-text.sh`` first. Writes into gitignored ``testdata/oracle/long/``:
 ``ids.u32`` (the haystack's ids, little-endian u32) with ``ids.json`` (meta), and
@@ -9,7 +9,10 @@ runs ``--runs`` times with a fresh ``cache_salt`` to check it repeats; the first
 is re-tokenized with ``/tokenize``. The LLMBar API key is read from its settings at run
 time and never printed or stored. Needs only the standard library.
 
-Usage: python3 -I scripts/oracle/dump_long.py [--port 8080] [--model local/qwen4-m6]
+With ``--family glimmer`` it starts splash-m1 1.9.1-m1.1 on Muse Glimmer itself (``family.py``)
+and writes into ``testdata/oracle/glimmer/long/``, from the same text.
+
+Usage: python3 -I scripts/oracle/dump_long.py [--family m6|glimmer] [--port PORT] [--model NAME]
        [--lengths 4096,8192] [--max-tokens 257] [--runs 2]
 """
 
@@ -20,20 +23,19 @@ import hashlib
 import json
 import secrets
 import struct
+import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
-DIRECTORY = ROOT / "testdata" / "oracle" / "long"
-HAYSTACK = DIRECTORY / "haystack.txt"
-SETTINGS = Path.home() / "Library" / "Application Support" / "LLMBar" / "settings.json"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import family as families
+from family import ORACLE, ROOT
+
+HAYSTACK = ORACLE / "long" / "haystack.txt"
 MIN_IDS = 131072 + 512
 TIMEOUT_S = 3600
-
-
-def _api_key() -> str:
-    return json.loads(SETTINGS.read_text())["apiKey"]
 
 
 def _post(port: int, key: str, path: str, body: dict) -> dict:
@@ -73,13 +75,14 @@ def _complete(
     )
 
 
-def _write_ids(port: int, key: str, model: str) -> list[int]:
+def _write_ids(directory: Path, port: int, key: str, model: str) -> list[int]:
     raw = HAYSTACK.read_bytes()
     ids = _tokenize(port, key, raw.decode("utf-8"))
     if len(ids) < MIN_IDS:
         raise SystemExit(f"error: {len(ids)} ids, need at least {MIN_IDS}")
-    (DIRECTORY / "ids.u32").write_bytes(struct.pack(f"<{len(ids)}I", *ids))
-    (DIRECTORY / "ids.json").write_text(
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / "ids.u32").write_bytes(struct.pack(f"<{len(ids)}I", *ids))
+    (directory / "ids.json").write_text(
         json.dumps(
             {
                 "haystack_sha256": hashlib.sha256(raw).hexdigest(),
@@ -90,14 +93,13 @@ def _write_ids(port: int, key: str, model: str) -> list[int]:
             indent=1,
         )
     )
-    print(f"{len(ids)} ids -> {(DIRECTORY / 'ids.u32').relative_to(ROOT)}")
+    print(f"{len(ids)} ids -> {(directory / 'ids.u32').relative_to(ROOT)}")
     return ids
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--port", type=int, default=8080)
-    parser.add_argument("--model", type=str, default="local/qwen4-m6")
+    families.add_arguments(parser)
     parser.add_argument("--lengths", type=str, default="4096,8192")
     parser.add_argument("--max-tokens", type=int, default=257)
     parser.add_argument("--runs", type=int, default=2)
@@ -109,10 +111,15 @@ def main() -> None:
         parser.error("--lengths must be a comma-separated list of positive integers")
     if not HAYSTACK.exists():
         parser.error(f"no haystack, run fetch-long-text.sh first: {HAYSTACK}")
-    key = _api_key()
-    ids = _write_ids(args.port, key, args.model)
+    family = families.resolve(args)
+    with families.serve(family, args) as key:
+        _dump(args, key, family.directory / "long", lengths)
+
+
+def _dump(args: argparse.Namespace, key: str, directory: Path, lengths: list[int]) -> None:
+    ids = _write_ids(directory, args.port, key, args.model)
     if max(lengths) > len(ids):
-        parser.error(f"--lengths exceed the {len(ids)} ids of the haystack")
+        raise SystemExit(f"error: --lengths exceed the {len(ids)} ids of the haystack")
 
     entries: list[dict] = []
     for length in lengths:
@@ -145,7 +152,7 @@ def main() -> None:
             line += "  WARNING"
         print(line)
 
-    output = DIRECTORY / "streams.json"
+    output = directory / "streams.json"
     output.write_text(
         json.dumps(
             {

@@ -5,7 +5,7 @@
 
 ## Next
 
-The builds for objectives 2 and 3 are chosen: Muse Glimmer G1 (Unbound, INT4-Q4_K) and NemoChonk Nano R3 (LiberShift, IQ3_XXS), measures in `.agents/plans/2026-12-25-uncensored-builds/results.md`. Draft port plans: `p9-glimmer.md` and `p8-nemochonk.md` beside the rust-port plan. The user settled the order on 2026-12-27: Glimmer first, NemoChonk decided when it is finished. Next: the open decisions 2-4 at the end of `p9-glimmer.md`, then its slice 0.
+The builds for objectives 2 and 3 are chosen: Muse Glimmer G1 (Unbound, INT4-Q4_K) and NemoChonk Nano R3 (LiberShift, IQ3_XXS), measures in `.agents/plans/2026-12-25-uncensored-builds/results.md`. Draft port plans: `p9-glimmer.md` and `p8-nemochonk.md` beside the rust-port plan. The user settled the order on 2026-12-27: Glimmer first, NemoChonk decided when it is finished. Its decisions are settled (a trait per family, faster than splash-m1, images included) and its slice 0 is done: the Glimmer references are in `testdata/oracle/glimmer/`, made by the dumps of `scripts/oracle/` with `--family glimmer`. Next: slice 1 of `p9-glimmer.md` (tokenizer, template, Q4_K dequant against them).
 
 ## Goal
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ask splash-m1 (LLMBar, on loopback) for streams after long prompts like those of real use.
+"""Ask splash-m1 (on loopback) for streams after long prompts like those of real use.
 
 Twelve conversations of about 4K to 16K tokens: code to change, explain, test and review, an
 agent's file reads, documents, a long chat, a book. Their texts are this repository's files at a
@@ -8,7 +8,10 @@ splash-m1's answers to the quality briefs, so all of them must be there. Writes
 ``testdata/oracle/use/streams.json`` (gitignored) with the fields of ``decode/streams.json``.
 Needs only the standard library.
 
-Usage: python3 -I scripts/oracle/dump_use.py [--port 8080] [--model local/qwen4-m6]
+With ``--family glimmer`` it asks splash-m1 1.9.1-m1.1, which it starts itself (``family.py``),
+and writes into ``testdata/oracle/glimmer/use/``.
+
+Usage: python3 -I scripts/oracle/dump_use.py [--family m6|glimmer] [--port PORT] [--model NAME]
        [--max-tokens 257] [--runs 1]
 """
 
@@ -22,9 +25,10 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from dump_decode import ROOT, dump
+import family as families
+from dump_decode import dump
+from family import ORACLE, ROOT
 
-ORACLE = ROOT / "testdata" / "oracle"
 DOCS = ROOT / "reference" / "paperniuk-splash-1.8.2-m1" / "docs"
 COMMIT = "044220f"
 HOLMES = "I. A SCANDAL IN BOHEMIA"
@@ -193,14 +197,13 @@ def _cases() -> list[dict]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--port", type=int, default=8080)
-    parser.add_argument("--model", type=str, default="local/qwen4-m6")
+    families.add_arguments(parser)
     parser.add_argument("--max-tokens", type=int, default=257)
     parser.add_argument("--runs", type=int, default=1)
     args = parser.parse_args()
     if args.runs < 1:
         parser.error("--runs must be at least 1")
-    dump(args, _cases(), ORACLE / "use" / "streams.json")
+    dump(args, _cases(), families.FAMILIES[args.family].directory / "use" / "streams.json")
 
 
 if __name__ == "__main__":

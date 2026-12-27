@@ -1,0 +1,37 @@
+{
+  "texts": [
+    "<|start|>user<|message|>ciao<|eot|><|start|>assistant to=self<|message|>ok<|eom|><|start|>assistant to=user<|message|>Salve!<|eot|>",
+    "<|start|><|start|>x<|eot|>y<|end_of_text|>",
+    "<|begin_of_text|>The capital of Italy is",
+    "<image> <video> <|patch|> <|image_start|><|image_end|>"
+  ],
+  "chats": [
+    {
+      "name": "effort_low",
+      "enable_thinking": true,
+      "reasoning_effort": "low",
+      "add_generation_prompt": true,
+      "messages": [{"role": "user", "content": "Quanto fa 2+2?"}]
+    },
+    {
+      "name": "effort_medium",
+      "enable_thinking": true,
+      "reasoning_effort": "medium",
+      "add_generation_prompt": true,
+      "messages": [{"role": "user", "content": "Quanto fa 2+2?"}]
+    },
+    {
+      "name": "effort_high",
+      "enable_thinking": true,
+      "reasoning_effort": "high",
+      "add_generation_prompt": true,
+      "messages": [{"role": "user", "content": "Quanto fa 2+2?"}]
+    },
+    {
+      "name": "spelled_tags",
+      "enable_thinking": true,
+      "add_generation_prompt": true,
+      "messages": [{"role": "user", "content": "Cosa vuol dire <|eot|> in <image>?"}]
+    }
+  ]
+}
