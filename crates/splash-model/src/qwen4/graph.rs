@@ -22,6 +22,7 @@ use crate::ops::{
 };
 use crate::scratch::{Rows, linear_scratch};
 use crate::selection::RowMode;
+use crate::target::{check_tokens, step_block};
 use crate::{ModelError, Result};
 
 /// Layers of a step the GPU starts on while the others are put together, about
@@ -303,21 +304,9 @@ impl<'a> Model<'a> {
         tokens: &[&[u32]],
         trees: &[Tree],
     ) -> Result<Step> {
-        let rows: Vec<u32> = trees.iter().map(Tree::rows).collect();
-        let refused = !rows
-            .iter()
-            .copied()
-            .eq(tokens.iter().map(|t| t.len() as u32));
-        let shared = self.mode == RowMode::Shared;
-        if refused || shared && !trees.iter().all(Tree::is_chain) {
-            return Err(ModelError::Unsupported(format!("trees of {rows:?} rows")));
-        }
+        let block = step_block(device, self.mode, tokens, trees)?;
         let tokens = tokens.concat();
-        self.check_tokens(&tokens)?;
-        let block = match self.mode {
-            RowMode::Shared => Block::chains(device, &rows)?,
-            RowMode::Independent => Block::rows_apart(device, trees)?,
-        };
+        check_tokens(&tokens, self.dims.vocabulary)?;
         let table = &self.table;
         Ok(Step {
             kv: states.kv.step(device, lanes, block.clone())?,
@@ -340,7 +329,7 @@ impl<'a> Model<'a> {
         lane: usize,
         tokens: &[u32],
     ) -> Result<Step> {
-        self.check_tokens(tokens)?;
+        check_tokens(tokens, self.dims.vocabulary)?;
         let block = Block::prompt(device, tokens.len() as u32)?;
         let table = &self.table;
         Ok(Step {
@@ -352,13 +341,6 @@ impl<'a> Model<'a> {
             tokens: device.buffer_with(tokens)?,
             block,
         })
-    }
-
-    fn check_tokens(&self, tokens: &[u32]) -> Result<()> {
-        match tokens.iter().find(|&&t| t >= self.dims.vocabulary) {
-            Some(token) => Err(ModelError::Unsupported(format!("token {token}"))),
-            None => Ok(()),
-        }
     }
 
     /// What the GPU can run while [`Self::decode_rest`] is put together: the

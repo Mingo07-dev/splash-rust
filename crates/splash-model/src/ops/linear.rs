@@ -185,7 +185,7 @@ impl LinearScratch {
 
     /// The register tile's input table and its sums, for a kernel that fills
     /// them in place of the projection's own prepare.
-    pub(super) fn table(&self) -> [&Buffer; 2] {
+    pub(crate) fn table(&self) -> [&Buffer; 2] {
         [&self.table, &self.sums]
     }
 }

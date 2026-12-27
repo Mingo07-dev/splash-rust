@@ -3,7 +3,10 @@
 // Each test binary uses a part.
 #![allow(dead_code)]
 
+pub mod glimmer;
 pub mod rows;
+pub mod steps;
+pub mod teacher;
 
 use splash_gguf::{GgufFile, TensorType, dequantize_to_vec};
 use splash_metal::{Buffer, CommandGraph, Device};
@@ -188,12 +191,17 @@ pub fn project(
         .collect()
 }
 
+/// Where the scripts of `scripts/oracle` leave what they are asked for.
+pub const ORACLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/oracle");
+
 /// The first `count` ids of `scripts/oracle/dump_long.py`.
 pub fn oracle_ids(count: usize) -> Vec<u32> {
-    let path = concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../testdata/oracle/long/ids.u32"
-    );
+    ids_of("long", count)
+}
+
+/// The first `count` ids of the long texts in the oracle's `set`.
+pub fn ids_of(set: &str, count: usize) -> Vec<u32> {
+    let path = format!("{ORACLE}/{set}/ids.u32");
     let bytes = std::fs::read(path).expect("the ids of dump_long.py");
     let ids = bytes.as_chunks().0.iter().take(count);
     ids.map(|&id| u32::from_le_bytes(id)).collect()

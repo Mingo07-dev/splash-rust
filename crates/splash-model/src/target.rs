@@ -3,10 +3,10 @@
 
 use splash_metal::{Buffer, CommandGraph, Device};
 
-use crate::Result;
-use crate::ops::Tree;
+use crate::ops::{Block, Tree};
 use crate::sampling::Sampling;
 use crate::selection::RowMode;
+use crate::{ModelError, Result};
 
 /// A model that takes tokens in and leaves logits, whose tokens a draft may
 /// guess.
@@ -169,4 +169,31 @@ pub trait TargetScratch {
     /// bf16, for each row of a step the outputs of the layers it captures one
     /// after the other: only after [`TargetModel::capturing`].
     fn captured(&self) -> Option<&Buffer>;
+}
+
+/// The rows of a [`TargetModel::step_trees`] in `mode`.
+pub(crate) fn step_block(
+    device: &Device,
+    mode: RowMode,
+    tokens: &[&[u32]],
+    trees: &[Tree],
+) -> Result<Block> {
+    let rows: Vec<u32> = trees.iter().map(Tree::rows).collect();
+    let given = tokens.iter().map(|t| t.len() as u32);
+    let shared = mode == RowMode::Shared;
+    if !given.eq(rows.iter().copied()) || shared && !trees.iter().all(Tree::is_chain) {
+        return Err(ModelError::Unsupported(format!("trees of {rows:?} rows")));
+    }
+    match mode {
+        RowMode::Shared => Block::chains(device, &rows),
+        RowMode::Independent => Block::rows_apart(device, trees),
+    }
+}
+
+/// Refuses tokens that no row of a `vocabulary` is for.
+pub(crate) fn check_tokens(tokens: &[u32], vocabulary: u32) -> Result<()> {
+    match tokens.iter().find(|&&t| t >= vocabulary) {
+        Some(token) => Err(ModelError::Unsupported(format!("token {token}"))),
+        None => Ok(()),
+    }
 }

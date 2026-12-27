@@ -10,45 +10,18 @@ mod common;
 
 use std::iter::once;
 
+use common::glimmer::{Glimmer, HIDDEN, paired};
 use common::{BF16_ERROR, SUM_ERROR, half_round, project, read_bf16, sample, stored};
-use splash_gguf::{GgufFile, TensorType};
-use splash_metal::{CommandGraph, Device};
+use splash_gguf::TensorType;
+use splash_metal::CommandGraph;
 use splash_model::float::bf16_round;
 use splash_model::glimmer::Dimensions;
 use splash_model::glimmer::dimensions::GLIMMER_30B;
-use splash_model::glimmer::weights::{LayerWeights, WeightLoader};
+use splash_model::glimmer::weights::LayerWeights;
 use splash_model::ops::{embed_q4_k, embed_q4_k_f32};
 use splash_model::planes::{Floats, Planes};
 use splash_model::reference;
 use splash_model::selection::RowMode;
-
-const HIDDEN: usize = 6656;
-
-struct Glimmer {
-    device: Device,
-    file: GgufFile,
-}
-
-impl Glimmer {
-    fn open() -> Self {
-        let path = std::env::var("SPLASH_RUST_GLIMMER_GGUF").expect("set SPLASH_RUST_GLIMMER_GGUF");
-        Self {
-            device: Device::new().unwrap(),
-            file: GgufFile::open(&path).expect("the Glimmer GGUF opens"),
-        }
-    }
-
-    fn loader(&self) -> WeightLoader<'_> {
-        WeightLoader::new(&self.device, &self.file, &GLIMMER_30B)
-    }
-}
-
-/// The stored row the kernels read as row `row` of heads of 128 rows: each
-/// pair's first, then the seconds.
-fn paired(row: usize) -> usize {
-    let (head, within) = (row / 128, row % 128);
-    head * 128 + within / 64 + within % 64 * 2
-}
 
 /// Checks the projection by `segments` of up to 100 rows, plain and gated, at
 /// some of its outputs, each the row of a tensor that `stored_row` names.

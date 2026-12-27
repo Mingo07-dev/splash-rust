@@ -300,6 +300,12 @@ impl KvStates {
         self.lanes[lane].committed
     }
 
+    /// Whether the lane takes a [`Self::prefill`]: not while a step of it waits
+    /// for [`Self::accept`].
+    pub fn takes_prefill(&self, lane: usize) -> bool {
+        self.lanes[lane].stepped == 0
+    }
+
     /// The bf16 keys `[head][token][dimension]` and values
     /// `[head][dimension][token]` of a layer's `page`-th page of a lane.
     pub fn page(&self, lane: usize, layer: u32, page: u32) -> Result<[Buffer; 2]> {
@@ -514,13 +520,16 @@ mod tests {
             let device = Device::new().unwrap();
             let mut states = states(&device, 1, 32);
             let block = |rows: u32| Block::chains(&device, &[rows]).unwrap();
+            assert!(states.takes_prefill(0));
             let step = states.step(&device, &[0], block(16)).unwrap();
+            assert!(!states.takes_prefill(0), "a step waits");
             let mut graph = CommandGraph::new();
             for path in [0, 0b10, 0b101, 0x1FFFF] {
                 let refused = states.accept(&device, &mut graph, &step, &[path]);
                 assert!(refused.is_err(), "{path:#b}");
             }
             accept(&device, &mut states, &step, &[0xFFFF]);
+            assert!(states.takes_prefill(0));
             let again = states.accept(&device, &mut graph, &step, &[1]);
             assert!(again.is_err(), "a step accepted before");
             assert!(states.step(&device, &[0, 0], block(1)).is_err());

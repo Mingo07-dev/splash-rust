@@ -155,6 +155,16 @@ impl Dimensions {
     pub fn kv_width(&self) -> u32 {
         self.kv_heads * self.head
     }
+
+    /// The inverse frequency of each rotated pair, by upstream's roundings.
+    pub fn inverse_frequencies(&self) -> Vec<f32> {
+        let frequency = |pair| {
+            let exponent = pair as f32 / self.rotary_pairs as f32;
+            let power = f64::from(self.rope_theta).powf(f64::from(exponent));
+            1.0 / power as f32
+        };
+        (0..self.rotary_pairs).map(frequency).collect()
+    }
 }
 
 #[cfg(test)]
