@@ -17,9 +17,9 @@ use crate::ops::{
     Input, Lattice, LinearOps, LinearScratch, Rotation, SelectorScratch, Target, draft_attention,
     draft_context, draft_conv, draft_rope_tables, draft_select, rms_norm,
 };
+use crate::planes::{MlpWeights, Planes};
 use crate::qwen4::graph::Model;
 use crate::qwen4::layers::{Rows, linear_scratch};
-use crate::qwen4::weights::{MlpWeights, Planes};
 use crate::selection::RowMode;
 use crate::target::TargetModel;
 use crate::{ModelError, Result};

@@ -10,8 +10,9 @@
 use splash_metal::{Buffer, CommandGraph, Device, PipelineKey, Size3, Storage};
 
 use super::{Block, GROUP_THREADS, MAX_BLOCK_ROWS, MAX_LANES, dispatch, lane_bindings};
+use crate::planes::Floats;
 use crate::qwen4::kv::{KvLaneStep, KvStep};
-use crate::qwen4::weights::{AttentionWeights, Floats};
+use crate::qwen4::weights::AttentionWeights;
 use crate::{ModelError, Result};
 
 /// Dimensions of a key, a thread each.

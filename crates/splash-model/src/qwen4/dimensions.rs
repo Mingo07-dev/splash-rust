@@ -5,9 +5,10 @@
 
 use splash_gguf::header::Metadata;
 
+use crate::Result;
+use crate::metadata::{mismatch, require_architecture, require_counts, require_float};
 use crate::sampling::Sampling;
 use crate::target::TargetSizes;
-use crate::{ModelError, Result};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Dimensions {
@@ -97,15 +98,12 @@ impl Dimensions {
     /// that differs from them.
     pub fn from_metadata(metadata: &Metadata) -> Result<Self> {
         let d = QWEN4_35B;
-        let arch = metadata.get_str("general.architecture")?;
-        if arch != Some(ARCHITECTURE) {
-            return Err(mismatch("general.architecture", ARCHITECTURE, arch));
-        }
+        require_architecture(metadata, ARCHITECTURE)?;
         // The file counts its MTP layers as blocks.
         let mtp = metadata
             .get_u64("qwen4exp.nextn_predict_layers")?
             .unwrap_or(0);
-        let expected: [(&str, u64); 25] = [
+        let counts = [
             ("block_count", u64::from(d.layers) + mtp),
             ("embedding_length", d.hidden.into()),
             ("full_attention_interval", d.full_attention_period.into()),
@@ -132,17 +130,8 @@ impl Dimensions {
             ("ple.heads_per_ngram", d.ple_heads_per_ngram.into()),
             ("embedding_length_per_layer_input", d.ple_head.into()),
         ];
-        for (key, want) in expected {
-            let key = format!("qwen4exp.{key}");
-            let found = metadata.get_u64(&key)?;
-            if found != Some(want) {
-                return Err(mismatch(&key, want, found));
-            }
-        }
-        let theta = metadata.get("qwen4exp.rope.freq_base");
-        if !matches!(theta, Some(splash_gguf::header::Value::F32(t)) if *t == d.rope_theta) {
-            return Err(mismatch("qwen4exp.rope.freq_base", d.rope_theta, theta));
-        }
+        require_counts(metadata, ARCHITECTURE, &counts)?;
+        require_float(metadata, ARCHITECTURE, "rope.freq_base", d.rope_theta)?;
         d.check_layer_lists(metadata)?;
         Ok(d)
     }
@@ -266,18 +255,6 @@ impl Dimensions {
                     .powf(-(pair as f32) / self.rotary_pairs as f32)
             })
             .collect()
-    }
-}
-
-pub(super) fn mismatch(
-    key: &str,
-    expected: impl ToString,
-    found: impl std::fmt::Debug,
-) -> ModelError {
-    ModelError::Metadata {
-        key: key.into(),
-        expected: expected.to_string(),
-        found: format!("{found:?}"),
     }
 }
 

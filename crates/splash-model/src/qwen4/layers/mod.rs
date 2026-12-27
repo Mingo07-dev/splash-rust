@@ -15,8 +15,8 @@ pub use ple::{PleLayer, PleScratch};
 
 use splash_metal::{Buffer, Device, Storage};
 
-use super::weights::Planes;
 use crate::ops::{LinearOps, LinearScratch, ScratchSize};
+use crate::planes::Planes;
 use crate::selection::{DECODE_ROWS, LANE_ROWS, PREFILL_ROWS};
 use crate::{ModelError, Result};
 

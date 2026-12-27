@@ -14,9 +14,10 @@ use crate::ops::{
     indexer_pool, indexer_project, indexer_project_pool, indexer_prompt, indexer_select,
     indexer_select_rows, prompt_score_rows,
 };
+use crate::planes::Planes;
 use crate::qwen4::Dimensions;
 use crate::qwen4::kv::KvStep;
-use crate::qwen4::weights::{AttentionWeights, Planes};
+use crate::qwen4::weights::AttentionWeights;
 use crate::selection::LANE_ROWS;
 use crate::{ModelError, Result};
 

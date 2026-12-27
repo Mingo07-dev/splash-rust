@@ -11,8 +11,8 @@ use splash_gguf::TensorType;
 use splash_metal::{Buffer, CommandGraph, Device, Dispatch, PipelineKey, Size3, Storage};
 
 use super::{GROUP_THREADS, dispatch};
+use crate::planes::{Floats, Planes};
 use crate::quant::TILE_ROWS;
-use crate::qwen4::weights::{Floats, Planes};
 use crate::selection::{
     LANE_ROWS, LinearTile, PREFILL_ROWS, RowMode, is_narrow_segment, linear_tile,
 };

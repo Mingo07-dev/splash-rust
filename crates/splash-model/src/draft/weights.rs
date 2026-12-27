@@ -9,8 +9,8 @@ use splash_metal::Device;
 use super::DraftDimensions;
 use crate::affine::quantize_affine4;
 use crate::ops::CONV_STAGES;
+use crate::planes::{Floats, MlpWeights, Planes};
 use crate::quant::AFFINE4;
-use crate::qwen4::weights::{Floats, MlpWeights, Planes};
 use crate::safetensors::SafetensorsFile;
 use crate::{ModelError, Result};
 

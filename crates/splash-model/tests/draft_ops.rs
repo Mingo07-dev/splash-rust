@@ -16,7 +16,7 @@ use splash_model::ops::{
     SELECTOR_RANK, SelectorScratch, draft_attention, draft_context, draft_conv, draft_rope_tables,
     draft_select,
 };
-use splash_model::qwen4::weights::Floats;
+use splash_model::planes::Floats;
 use splash_model::reference::{AttentionHistory, DraftConv, DraftLayer};
 
 const ROWS: usize = DRAFT_ROWS as usize;

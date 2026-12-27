@@ -13,9 +13,10 @@ use splash_tokenizer::Tokenizer;
 
 use crate::Result;
 use crate::ops::{Columns, Input, LinearOps, LinearScratch, Target};
+use crate::planes::Planes;
 use crate::quant::TILE_ROWS;
 use crate::qwen4::graph::Model;
-use crate::qwen4::weights::{Planes, WeightLoader};
+use crate::qwen4::weights::WeightLoader;
 
 /// Tokens of the text, the last one included, that must lie in a part for the
 /// draft to propose from it.

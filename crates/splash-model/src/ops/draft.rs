@@ -10,7 +10,7 @@ use splash_metal::{Buffer, CommandGraph, Device, Dispatch, Grid, PipelineKey, Si
 
 use super::{GROUP_THREADS, MAX_LANES, dispatch, lane_bindings};
 use crate::Result;
-use crate::qwen4::weights::Floats;
+use crate::planes::Floats;
 
 /// Rows of a proposal: the last token and those proposed after it.
 pub const DRAFT_ROWS: u32 = 8;

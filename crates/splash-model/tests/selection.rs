@@ -11,9 +11,9 @@ use splash_model::ops::{
     Block, BlockLists, MAX_PROMPT_ROWS, SelectionScratch, attention_block_lists, indexer_project,
     indexer_select, indexer_select_rows,
 };
+use splash_model::planes::Floats;
 use splash_model::qwen4::dimensions::{Dimensions, QWEN4_35B};
 use splash_model::qwen4::kv::{KvStates, KvStep};
-use splash_model::qwen4::weights::Floats;
 use splash_model::reference::{Attention, block_list, block_scores, select_blocks};
 
 const HEADS: usize = 4;

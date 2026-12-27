@@ -12,8 +12,9 @@ use crate::ops::{
     GdnPrefillScratch, Input, InputTable, LinearOps, LinearScratch, PACKED_STRIDE, Target,
     gdn_decode, gdn_prefill,
 };
+use crate::planes::Planes;
 use crate::qwen4::state::{GdnPrefill, GdnStep};
-use crate::qwen4::weights::{GdnWeights, Planes};
+use crate::qwen4::weights::GdnWeights;
 
 /// What the GDN layers of one command graph share.
 #[derive(Clone, Debug)]

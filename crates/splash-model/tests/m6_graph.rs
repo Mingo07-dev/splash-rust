@@ -12,10 +12,11 @@ mod common;
 use common::*;
 use splash_gguf::TensorType;
 use splash_model::float::bf16_round;
+use splash_model::planes::Planes;
 use splash_model::qwen4::dimensions::QWEN4_35B;
 use splash_model::qwen4::graph::{Model, Scratch, States, Step};
 use splash_model::qwen4::ple::PleTable;
-use splash_model::qwen4::weights::{HyperWeights, MixerWeights, Planes};
+use splash_model::qwen4::weights::{HyperWeights, MixerWeights};
 use splash_model::reference::{self, Attention, AttentionHistory, Gdn, GdnState, Ple};
 
 const STREAMS: usize = 4;

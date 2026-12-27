@@ -8,7 +8,7 @@ use splash_gguf::TensorType;
 use splash_metal::{Buffer, CommandGraph, PipelineKey, Size3};
 
 use super::{GROUP_THREADS, dispatch};
-use crate::qwen4::weights::Floats;
+use crate::planes::Floats;
 
 /// The staged kernel's limits; it normalizes a row on more threads.
 const STAGED_ROWS: u32 = 64;

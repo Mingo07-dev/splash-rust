@@ -16,8 +16,8 @@ use splash_model::affine::{dequantize_affine4, quantize_affine4};
 use splash_model::draft::DraftDimensions;
 use splash_model::draft::weights::DraftWeights;
 use splash_model::float::bf16_to_f32;
+use splash_model::planes::Planes;
 use splash_model::qwen4::dimensions::QWEN4_35B;
-use splash_model::qwen4::weights::Planes;
 use splash_model::safetensors::SafetensorsFile;
 
 /// Projects 1 to 33 rows through the tiles and checks some of the outputs.

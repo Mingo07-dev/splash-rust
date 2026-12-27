@@ -12,9 +12,10 @@ use splash_gguf::TensorType;
 use splash_metal::{Buffer, CommandGraph, Device, Dispatch, Grid, PipelineKey, Size3, Storage};
 
 use super::{GROUP_THREADS, Target, dispatch, float_projection};
+use crate::planes::{MlpWeights, Planes};
 use crate::quant::{QuantFormat, TILE_ROWS};
 use crate::qwen4::Dimensions;
-use crate::qwen4::weights::{MlpWeights, MoeWeights, Planes};
+use crate::qwen4::weights::MoeWeights;
 use crate::selection::{LANE_ROWS, RowMode, expert_tile_rows};
 use crate::{ModelError, Result};
 

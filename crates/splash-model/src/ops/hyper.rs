@@ -9,8 +9,9 @@
 use splash_metal::{Buffer, CommandGraph, Device, PipelineKey, Size3, Storage};
 
 use super::{GROUP_THREADS, InputTable, LinearScratch, dispatch};
+use crate::planes::Planes;
 use crate::quant::TILE_ROWS;
-use crate::qwen4::weights::{HyperWeights, Planes};
+use crate::qwen4::weights::HyperWeights;
 use crate::selection::LANE_ROWS;
 use crate::{ModelError, Result};
 

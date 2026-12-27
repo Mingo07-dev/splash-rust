@@ -14,7 +14,8 @@ use crate::ops::{
     FusedScratch, HyperMix, HyperOps, HyperScratch, Input, InputTable, LinearOps, LinearScratch,
     Target,
 };
-use crate::qwen4::weights::{HyperWeights, Planes};
+use crate::planes::Planes;
+use crate::qwen4::weights::HyperWeights;
 use crate::selection::RowMode;
 
 /// What the mixes of one command graph share.

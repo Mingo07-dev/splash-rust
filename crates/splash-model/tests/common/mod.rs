@@ -7,8 +7,9 @@ use splash_gguf::{GgufFile, TensorType, dequantize_to_vec};
 use splash_metal::{Buffer, CommandGraph, Device};
 use splash_model::float::{bf16_bits, bf16_round, bf16_to_f32};
 use splash_model::ops::{Input, LinearOps, LinearScratch, Target};
+use splash_model::planes::Planes;
 use splash_model::qwen4::dimensions::QWEN4_35B;
-use splash_model::qwen4::weights::{Planes, WeightLoader};
+use splash_model::qwen4::weights::WeightLoader;
 use splash_model::reference::{self, Attention, Expert, Gdn};
 use splash_model::selection::RowMode;
 

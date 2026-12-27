@@ -15,10 +15,11 @@ use splash_model::ops::{
     HyperMix, HyperOps, HyperScratch, Input, LinearOps, LinearScratch, PACKED_STRIDE, TARGET_PAIRS,
     Target, embed_iq4_nl, float_projection, rms_norm, target_rope_tables,
 };
+use splash_model::planes::{Floats, Planes};
 use splash_model::qwen4::Dimensions;
 use splash_model::qwen4::dimensions::QWEN4_35B;
 use splash_model::qwen4::layers::{MixLayer, Residual};
-use splash_model::qwen4::weights::{Floats, HyperWeights, MixerWeights, Planes};
+use splash_model::qwen4::weights::{HyperWeights, MixerWeights};
 use splash_model::reference;
 use splash_model::selection::RowMode;
 

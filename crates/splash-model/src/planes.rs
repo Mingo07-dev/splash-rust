@@ -1,0 +1,383 @@
+//! Tensors of a GGUF in GPU buffers, whatever the family: quantized rows
+//! repacked into planes, float rows as the kernels read them.
+//!
+//! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
+//! runtime/model/GgufImage.cpp and GgufPreparation.cpp (Apache-2.0; see
+//! NOTICE). Changes: only fused tensors, each loaded into a buffer of its own
+//! instead of a planned layer image.
+
+use std::ops::Range;
+
+use splash_gguf::{GgufFile, TensorType, TensorView, dequantize_to_vec};
+use splash_metal::{Buffer, CommandGraph, Device, Dispatch, Grid, PipelineKey, Size3, Storage};
+
+use crate::float::{bf16_bits, bf16_exact};
+use crate::quant::{GROUP, QuantFormat, TILE_ROWS};
+use crate::{ModelError, Result};
+
+/// Alignment of an image's sections.
+const SECTION: usize = 16 * 1024;
+const REPACK_THREADS: u32 = 64;
+
+/// A projection of `columns` inputs to `rows` outputs in the planes of its
+/// format.
+#[derive(Clone, Debug)]
+pub struct Planes {
+    pub format: &'static QuantFormat,
+    pub rows: u32,
+    pub columns: u32,
+    pub plane0: Buffer,
+    pub plane1: Option<Buffer>,
+    pub meta: Buffer,
+}
+
+impl Planes {
+    /// Weights as stored, `rows` of them in `native`, in the planes of `format`.
+    pub fn repacked(
+        device: &Device,
+        format: &'static QuantFormat,
+        rows: u32,
+        columns: u32,
+        native: &[u8],
+    ) -> Result<Self> {
+        if !rows.is_multiple_of(TILE_ROWS) || !columns.is_multiple_of(format.meta_groups * GROUP) {
+            return Err(ModelError::Unsupported(format!(
+                "{rows} x {columns} weights do not fill {} tiles",
+                format.name
+            )));
+        }
+        let layout = format.layout(rows, columns);
+        let plane1_at = layout.plane0.next_multiple_of(SECTION);
+        let meta_at = plane1_at + layout.plane1.next_multiple_of(SECTION);
+        let offset = |at: usize| {
+            u32::try_from(at)
+                .map_err(|_| ModelError::Unsupported("a projection over 4 GiB".to_owned()))
+        };
+        let params = RepackParams {
+            rows,
+            input_size: columns,
+            fmt: format.id,
+            src_row_bytes: offset(native.len() / rows as usize)?,
+            dst_plane1: offset(plane1_at)?,
+            dst_meta: offset(meta_at)?,
+        };
+        let image = device.buffer(meta_at + layout.meta, Storage::Private)?;
+        let mut graph = CommandGraph::new();
+        graph.push(Dispatch {
+            pipeline: PipelineKey::new("gguf_repack_apple7_8"),
+            buffers: vec![device.buffer_with(native)?, image.clone()],
+            params: Some(Dispatch::params_bytes(&params)),
+            addressed: Vec::new(),
+            grid: Grid::Threadgroups(Size3::linear(
+                (rows * (columns / GROUP)).div_ceil(REPACK_THREADS),
+            )),
+            threads_per_group: Size3::linear(REPACK_THREADS),
+        });
+        device.run(&graph)?;
+        Ok(Self {
+            format,
+            rows,
+            columns,
+            plane0: image.view(0, layout.plane0)?,
+            plane1: (layout.plane1 > 0)
+                .then(|| image.view(plane1_at, layout.plane1))
+                .transpose()?,
+            meta: image.view(meta_at, layout.meta)?,
+        })
+    }
+
+    /// The weights of the outputs in `kept`: whole tiles.
+    pub fn rows_in(&self, kept: Range<u32>) -> Result<Self> {
+        let Range { start, end } = kept;
+        let whole = start.is_multiple_of(TILE_ROWS) && end.is_multiple_of(TILE_ROWS);
+        if !whole || start >= end || end > self.rows {
+            return Err(ModelError::Unsupported(format!(
+                "outputs {start} to {end} of {}",
+                self.rows
+            )));
+        }
+        // Each plane holds the tiles in turn, all of one size.
+        let rows = end - start;
+        let at = self.format.layout(start, self.columns);
+        let held = self.format.layout(rows, self.columns);
+        let plane1 = self.plane1.as_ref();
+        Ok(Self {
+            format: self.format,
+            rows,
+            columns: self.columns,
+            plane0: self.plane0.view(at.plane0, held.plane0)?,
+            plane1: plane1
+                .map(|plane| plane.view(at.plane1, held.plane1))
+                .transpose()?,
+            meta: self.meta.view(at.meta, held.meta)?,
+        })
+    }
+
+    /// What binds as plane1: formats without one bind plane0 again.
+    pub fn plane1_slot(&self) -> Buffer {
+        self.plane1.as_ref().unwrap_or(&self.plane0).clone()
+    }
+}
+
+/// `rows` x `columns` values of a float type.
+#[derive(Clone, Debug)]
+pub struct Floats {
+    /// F32 or BF16.
+    pub dtype: TensorType,
+    pub rows: u32,
+    pub columns: u32,
+    pub buffer: Buffer,
+}
+
+impl Floats {
+    /// One row of F32 `values`.
+    pub fn row(device: &Device, values: &[f32]) -> Result<Self> {
+        Ok(Self {
+            dtype: TensorType::F32,
+            rows: 1,
+            columns: values.len() as u32,
+            buffer: device.buffer_with(values)?,
+        })
+    }
+}
+
+/// A gated MLP; the routed experts' rows follow each other in one projection.
+#[derive(Clone, Debug)]
+pub struct MlpWeights {
+    pub gate: Planes,
+    pub up: Planes,
+    pub down: Planes,
+}
+
+/// The order a tensor's rows are read in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Order {
+    Stored,
+    /// Rows from `from` on belong to value heads of `head_rows` rows, stored
+    /// as one repeat of all `key_heads` after another and read grouped by key
+    /// head.
+    ValueHeads {
+        from: u32,
+        head_rows: u32,
+        key_heads: u32,
+    },
+}
+
+/// Rows `[first, first + rows)` of a tensor of `tensor_rows`.
+pub(crate) struct RowRange<'a> {
+    tensor: &'a str,
+    tensor_rows: u32,
+    first: u32,
+    rows: u32,
+    order: Order,
+}
+
+impl<'a> RowRange<'a> {
+    pub fn whole(tensor: &'a str, rows: u32) -> Self {
+        Self {
+            tensor,
+            tensor_rows: rows,
+            first: 0,
+            rows,
+            order: Order::Stored,
+        }
+    }
+
+    pub fn part(tensor: &'a str, tensor_rows: u32, first: u32, rows: u32) -> Self {
+        Self {
+            tensor,
+            tensor_rows,
+            first,
+            rows,
+            order: Order::Stored,
+        }
+    }
+
+    pub fn ordered(mut self, order: Order) -> Self {
+        self.order = order;
+        self
+    }
+}
+
+/// How a float tensor reaches its kernel.
+#[derive(Clone, Copy)]
+pub(crate) enum FloatAs {
+    /// Widened (a quantized tensor dequantized) to F32.
+    F32,
+    /// BF16; an error where that rounds a value.
+    Bf16,
+    /// BF16 where that is exact, else F32.
+    Narrowest,
+}
+
+/// Loads tensors of a file by the shape a family gives them.
+#[derive(Clone, Copy)]
+pub(crate) struct TensorLoader<'a> {
+    pub device: &'a Device,
+    pub file: &'a GgufFile,
+}
+
+impl<'a> TensorLoader<'a> {
+    pub fn norm(&self, name: &str, width: u32) -> Result<Floats> {
+        self.float_rows(RowRange::whole(name, 1), width, FloatAs::F32)
+    }
+
+    pub fn planes(&self, name: &str, rows: u32, columns: u32) -> Result<Planes> {
+        self.plane_rows(RowRange::whole(name, rows), columns)
+    }
+
+    pub fn plane_rows(&self, range: RowRange<'_>, columns: u32) -> Result<Planes> {
+        self.plane_parts(&[range], columns)
+    }
+
+    /// The rows of `parts` one after another, repacked into one projection.
+    pub fn plane_parts(&self, parts: &[RowRange<'_>], columns: u32) -> Result<Planes> {
+        let first = self.tensor(parts[0].tensor, parts[0].tensor_rows, columns)?;
+        let format =
+            QuantFormat::of(first.dtype).ok_or_else(|| unloadable(&first, "a projection"))?;
+        let mut native = Vec::new();
+        for part in parts {
+            let tensor = self.tensor(part.tensor, part.tensor_rows, columns)?;
+            if tensor.dtype != first.dtype {
+                return Err(unloadable(&tensor, first.dtype.name()));
+            }
+            append_rows(&tensor, part, &mut native);
+        }
+        let rows = parts.iter().map(|p| p.rows).sum();
+        Planes::repacked(self.device, format, rows, columns, &native)
+    }
+
+    pub fn float_rows(&self, range: RowRange<'_>, columns: u32, load: FloatAs) -> Result<Floats> {
+        let values = self.values(&range, columns)?;
+        let exact = || values.iter().all(|&v| bf16_exact(v));
+        let narrow = match load {
+            FloatAs::F32 => false,
+            FloatAs::Narrowest => exact(),
+            FloatAs::Bf16 if exact() => true,
+            FloatAs::Bf16 => return Err(ModelError::InexactBf16(range.tensor.to_owned())),
+        };
+        let (dtype, buffer) = if narrow {
+            let bits: Vec<u16> = values.iter().map(|&v| bf16_bits(v)).collect();
+            (TensorType::BF16, self.device.buffer_with(&bits)?)
+        } else {
+            (TensorType::F32, self.device.buffer_with(&values)?)
+        };
+        Ok(Floats {
+            dtype,
+            rows: range.rows,
+            columns,
+            buffer,
+        })
+    }
+
+    /// The values of a range's rows, dequantized where they are quantized.
+    pub fn values(&self, range: &RowRange<'_>, columns: u32) -> Result<Vec<f32>> {
+        let tensor = self.tensor(range.tensor, range.tensor_rows, columns)?;
+        let mut native = Vec::new();
+        append_rows(&tensor, range, &mut native);
+        Ok(dequantize_to_vec(tensor.dtype, &native)?)
+    }
+
+    /// The tensor `name`, which holds `rows` rows of `columns` values.
+    pub fn tensor(&self, name: &str, rows: u32, columns: u32) -> Result<TensorView<'a>> {
+        let tensor = self
+            .file
+            .tensor(name)
+            .ok_or_else(|| ModelError::MissingTensor(name.to_owned()))?;
+        let elements: u64 = tensor.dims.iter().product();
+        // A block spans the first dimension, so blocks only divide into rows
+        // of that length.
+        let whole_rows = tensor.dtype.block_size() == 1 || tensor.dims[0] == u64::from(columns);
+        if elements != u64::from(rows) * u64::from(columns) || !whole_rows {
+            return Err(ModelError::Shape {
+                name: name.to_owned(),
+                expected: format!("{rows} x {columns}"),
+                found: format!("{:?}", tensor.dims),
+            });
+        }
+        Ok(tensor)
+    }
+}
+
+/// `GgufRepackParams` (abi/GgufRepack.h).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RepackParams {
+    rows: u32,
+    input_size: u32,
+    fmt: u32,
+    src_row_bytes: u32,
+    dst_plane1: u32,
+    dst_meta: u32,
+}
+
+pub(crate) fn unloadable(tensor: &TensorView<'_>, wanted: &'static str) -> ModelError {
+    ModelError::TensorType {
+        name: tensor.name.to_owned(),
+        dtype: tensor.dtype.name(),
+        wanted,
+    }
+}
+
+/// Appends the bytes of a range's rows, in its order.
+fn append_rows(tensor: &TensorView<'_>, range: &RowRange<'_>, to: &mut Vec<u8>) {
+    let row_bytes = tensor.bytes.len() / range.tensor_rows as usize;
+    to.reserve(range.rows as usize * row_bytes);
+    for row in 0..range.rows {
+        let source = range.first + source_row(range.order, range.rows, row);
+        let at = source as usize * row_bytes;
+        to.extend_from_slice(&tensor.bytes[at..at + row_bytes]);
+    }
+}
+
+/// The stored row of row `row` of a range of `rows`.
+fn source_row(order: Order, rows: u32, row: u32) -> u32 {
+    match order {
+        Order::ValueHeads {
+            from,
+            head_rows,
+            key_heads,
+        } if row >= from => {
+            let repeats = (rows - from) / head_rows / key_heads;
+            let head = (row - from) / head_rows;
+            // The kernels read head `key * repeats + repeat`; the file stores
+            // it at `repeat * key_heads + key`.
+            let stored = head % repeats * key_heads + head / repeats;
+            from + stored * head_rows + (row - from) % head_rows
+        }
+        _ => row,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn value_heads_are_read_grouped_by_key_head() {
+        let order = Order::ValueHeads {
+            from: 0,
+            head_rows: 1,
+            key_heads: 16,
+        };
+        let read: Vec<u32> = (0..32).map(|r| source_row(order, 32, r)).collect();
+        assert_eq!(read[..4], [0, 16, 1, 17]);
+        let mut all = read.clone();
+        all.sort_unstable();
+        assert_eq!(all, (0..32).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn rows_before_the_value_heads_stay_in_place() {
+        let order = Order::ValueHeads {
+            from: 4096,
+            head_rows: 128,
+            key_heads: 16,
+        };
+        let at = |row| source_row(order, 8192, row);
+        assert_eq!((at(0), at(4095), at(4096 + 5)), (0, 4095, 4096 + 5));
+        // Head 1 is key head 0's second repeat, stored as head 16.
+        assert_eq!(at(4096 + 128 + 5), 4096 + 16 * 128 + 5);
+        assert_eq!(at(8191), 8191);
+    }
+}

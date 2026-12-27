@@ -10,7 +10,7 @@ use splash_metal::{Buffer, CommandGraph, Device, PipelineKey, Size3, Storage};
 
 use super::{DRAFT_ROWS, GROUP_THREADS, MAX_LANES, dispatch};
 use crate::Result;
-use crate::qwen4::weights::Floats;
+use crate::planes::Floats;
 
 /// Tokens a proposal adds to its first row's.
 pub const PROPOSED: u32 = DRAFT_ROWS - 1;

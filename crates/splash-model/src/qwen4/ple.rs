@@ -11,7 +11,7 @@ use splash_gguf::{GgufFile, TensorType, prefetch};
 use splash_metal::{Buffer, CommandGraph, Device, Storage};
 
 use super::Dimensions;
-use super::dimensions::mismatch;
+use crate::metadata::mismatch;
 use crate::ops::{Block, MAX_BLOCK_ROWS, MAX_LANES, Tree, ngram_commit, path_rows};
 use crate::{ModelError, Result};
 
