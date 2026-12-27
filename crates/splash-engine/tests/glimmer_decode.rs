@@ -12,10 +12,7 @@
 mod common;
 
 use common::free::compare_free_run;
-use splash_gguf::GgufFile;
 use splash_metal::Device;
-use splash_model::glimmer::graph::Model;
-use splash_model::selection::RowMode;
 
 /// How far splash-m1's own tokens lie below the tool's best at most (0.132 when
 /// measured).
@@ -26,11 +23,9 @@ const NEAR_TIE: f64 = 0.15;
 #[test]
 #[ignore = "needs Glimmer's GGUF (SPLASH_RUST_GLIMMER_GGUF)"]
 fn free_runs_choose_the_tools_best_tokens() {
-    let path = std::env::var("SPLASH_RUST_GLIMMER_GGUF").expect("set SPLASH_RUST_GLIMMER_GGUF");
-    let file = GgufFile::open(&path).expect("Glimmer's GGUF opens");
+    let file = common::glimmer();
     let device = Device::new().unwrap();
-    let mut model = Model::load(&device, &file).unwrap();
-    model.mode = RowMode::Independent;
+    let model = common::load_glimmer(&device, &file);
     for (text, file) in common::teacher_of("glimmer/decode") {
         let Some(parting) = compare_free_run(&device, &model, &text, &file) else {
             continue;

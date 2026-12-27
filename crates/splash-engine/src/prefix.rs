@@ -1,10 +1,11 @@
 //! What a sequence can take up again for a prompt that begins as the one
 //! before: the tokens it has read and copies of its states on the way.
 
-/// Copies kept at most, each about 71 MiB with a draft.
+/// Copies kept at most, each about 71 MiB for Qwen4 with a draft and 78 MiB for
+/// Glimmer.
 const MOST: usize = 8;
-/// Tokens between two copies on the way through a prompt, which costs each
-/// about 15 ms: rereading so many takes about 12 s.
+/// Tokens between two copies on the way through a prompt, which costs Qwen4
+/// each about 15 ms: rereading so many takes it about 12 s.
 const APART: usize = 8192;
 
 /// The prompt a sequence has read, with copies `C` of its states.

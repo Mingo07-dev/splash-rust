@@ -3,6 +3,7 @@
 #![allow(dead_code, reason = "each test file uses a part of this")]
 
 pub mod free;
+pub mod resume;
 
 use std::ops::ControlFlow;
 use std::path::Path;
@@ -13,6 +14,7 @@ use splash_engine::decode::{Sequence, generate};
 use splash_gguf::GgufFile;
 use splash_metal::Device;
 use splash_model::draft::Draft;
+use splash_model::glimmer::graph::Model as Glimmer;
 use splash_model::qwen4::graph::Model;
 use splash_model::selection::RowMode;
 
@@ -132,6 +134,18 @@ pub fn mean(runs: &[Run]) -> String {
 pub fn m6() -> GgufFile {
     let path = std::env::var("SPLASH_RUST_M6_GGUF").expect("set SPLASH_RUST_M6_GGUF");
     GgufFile::open(&path).expect("the M6 GGUF opens")
+}
+
+pub fn glimmer() -> GgufFile {
+    let path = std::env::var("SPLASH_RUST_GLIMMER_GGUF").expect("set SPLASH_RUST_GLIMMER_GGUF");
+    GgufFile::open(&path).expect("Glimmer's GGUF opens")
+}
+
+/// Glimmer, as it decodes one sequence.
+pub fn load_glimmer(device: &Device, file: &GgufFile) -> Glimmer {
+    let mut model = Glimmer::load(device, file).unwrap();
+    model.mode = RowMode::Independent;
+    model
 }
 
 /// M6 and its draft, as they decode one sequence.

@@ -363,10 +363,12 @@ mod tests {
     mod gpu {
         use super::*;
         use crate::float::bf16_bits;
-        use crate::glimmer::kv::KvStates;
-        use crate::ops::Block;
+        use crate::glimmer::kv::{KvStates, RING_PAGES};
+        use crate::ops::{Block, Tree};
 
         const KINDS: [LayerKind; 2] = [LayerKind::Sliding, LayerKind::Full];
+        /// Pages of a ring that holds all of a lane.
+        const ALL: u32 = u32::MAX;
 
         /// `count` bf16 values of no regular pattern in about [-3, 3].
         fn noise(count: usize, seed: u64) -> Vec<u16> {
@@ -378,6 +380,126 @@ mod tests {
                 bf16_bits((state >> 40) as f32 / (1 << 23) as f32 * 3.0 - 3.0)
             };
             std::iter::repeat_with(value).take(count).collect()
+        }
+
+        /// A lane that takes rows of noise.
+        struct Lane<'a> {
+            device: &'a Device,
+            states: KvStates,
+            scratch: DenseAttentionScratch,
+            norm: Buffer,
+        }
+
+        impl<'a> Lane<'a> {
+            fn new(device: &'a Device, tokens: u32, ring: u32) -> Self {
+                let frequencies = [0.01; 64];
+                let states =
+                    KvStates::with_ring(device, &KINDS, &frequencies, 1, tokens, ring).unwrap();
+                Self {
+                    device,
+                    states,
+                    scratch: DenseAttentionScratch::new(device, 1, 2048, tokens).unwrap(),
+                    norm: device.buffer_with(&[1.5f32; HEAD as usize]).unwrap(),
+                }
+            }
+
+            /// The rows that each layer leaves of `step`, whose noise is that of
+            /// their position.
+            fn attend(&self, step: &KvStep) -> Vec<u16> {
+                let (graph, hidden) = self.graph(step);
+                self.device.run(&graph).unwrap();
+                let read = hidden.iter().map(|rows| rows.read::<u16>().unwrap());
+                read.collect::<Vec<_>>().concat()
+            }
+
+            /// What [`Self::attend`] runs, and where it leaves the rows.
+            fn graph(&self, step: &KvStep) -> (CommandGraph, [Buffer; 2]) {
+                let rows = step.block.rows();
+                let first = u64::from(step.lanes[0].committed);
+                let packed = noise((rows * DENSE_ATTENTION_PACKED) as usize, first);
+                let packed = self.device.buffer_with(&packed).unwrap();
+                let bytes = (rows * HIDDEN_WIDTH) as usize * 2;
+                let mut graph = CommandGraph::new();
+                step.rope_tables(&mut graph);
+                let hidden = KINDS.map(|_| self.device.buffer(bytes, Storage::Shared).unwrap());
+                for (layer, rows) in (0..).zip(&hidden) {
+                    let output = ProjectionInput { rows, table: None };
+                    let norms = [&self.norm; 2];
+                    let scratch = &self.scratch;
+                    dense_attention(&mut graph, step, layer, norms, &packed, output, scratch)
+                        .unwrap();
+                }
+                (graph, hidden)
+            }
+
+            fn prompt(&mut self, rows: u32) -> Vec<u16> {
+                let block = Block::prompt(self.device, rows).unwrap();
+                let step = self.states.prefill(self.device, 0, block).unwrap();
+                let left = self.attend(&step);
+                self.states.keep_prefill(&step);
+                left
+            }
+
+            fn step(&mut self, tree: &Tree) -> KvStep {
+                let block = Block::rows_apart(self.device, std::slice::from_ref(tree)).unwrap();
+                self.states.step(self.device, &[0], block).unwrap()
+            }
+
+            /// A step of eight rows, of which it keeps the last one's path in `tree`.
+            fn decode(&mut self, tree: &Tree) -> Vec<u16> {
+                let step = self.step(&Tree::chain(8).unwrap());
+                let left = self.attend(&step);
+                // The attention takes only chains, but its slots may be any tree's.
+                let step = self.step(tree);
+                let mut graph = CommandGraph::new();
+                let path = tree.path(tree.rows() - 1);
+                self.states
+                    .accept(self.device, &mut graph, &step, &[path])
+                    .unwrap();
+                self.device.run(&graph).unwrap();
+                left
+            }
+        }
+
+        #[test]
+        fn a_ring_leaves_the_rows_of_all_pages() {
+            let device = Device::new().unwrap();
+            let left = |ring, prompts: &[u32]| {
+                let mut lane = Lane::new(&device, 16_384, ring);
+                let mut left: Vec<Vec<u16>> = prompts.iter().map(|&p| lane.prompt(p)).collect();
+                // To past the ring's end, some of them moving what they keep.
+                let trees = [Tree::chain(8), Tree::after(&[0, 0, 2, 2, 4, 4, 6])];
+                for tree in trees.iter().cycle().take(8) {
+                    left.push(lane.decode(tree.as_ref().unwrap()));
+                }
+                left.push(lane.prompt(2048));
+                left
+            };
+            for prompts in [&[100][..], &[2048], &[2048; 4], &[100, 2048, 2048, 900]] {
+                let all = left(ALL, prompts);
+                assert!(left(RING_PAGES, prompts) == all, "after {prompts:?}");
+            }
+            // A ring too small for a step would be seen.
+            let prompts = [100, 2048, 2048, 900];
+            assert!(left(96, &prompts) != left(ALL, &prompts));
+        }
+
+        /// From a copy, as many tokens as write over all the ring.
+        #[test]
+        fn a_lane_goes_on_from_a_checkpoint_as_without_it() {
+            let device = Device::new().unwrap();
+            let mut lane = Lane::new(&device, 16_384, RING_PAGES);
+            lane.prompt(2048);
+            lane.prompt(2048);
+            lane.prompt(1111);
+            let checkpoint = lane.states.checkpoint(0).unwrap();
+            let mut go_on = || {
+                let mut left = vec![lane.decode(&Tree::chain(8).unwrap())];
+                left.extend([2048, 2048, 2048].map(|rows| lane.prompt(rows)));
+                (left, lane.states.restore(0, &checkpoint).unwrap()).0
+            };
+            let want = go_on();
+            assert!(go_on() == want);
         }
 
         /// Rows after three steps of a prompt, whole and in pieces.
