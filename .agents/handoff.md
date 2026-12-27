@@ -5,14 +5,14 @@
 
 ## Next
 
-**Autopilot run `p9-glimmer`, paused on 2026-12-28 at about 00:20 because the computer was switched off.** The user says "riprendiamo l'autopilot p9-glimmer" to go on: `mingo autopilot resume`, then read `.agents/autopilot/2026-12-27-p9-glimmer/brief.md` (limits, permissions, nothing to be asked again), its `log.md` and `.agents/plans/2026-12-19-rust-port/p9-glimmer.md`. The user is away during the run: park questions in `log.md`.
+**Autopilot run `p9-glimmer`, paused on 2026-12-28 at about 00:30 because the computer was switched off.** The user says "riprendiamo l'autopilot p9-glimmer" to go on: `mingo autopilot resume`, then read `.agents/autopilot/2026-12-27-p9-glimmer/brief.md` (limits, permissions, nothing to be asked again), its `log.md` and `.agents/plans/2026-12-19-rust-port/p9-glimmer.md`. The user is away during the run: park questions in `log.md`.
 
 Slices 1 to 5 are done and committed on `dev` (not pushed): Muse Glimmer runs with its draft through `splash generate`. Next is slice 6, in the order written there:
 
 1. Memory at 128K with the draft: about 21.4 GB computed, the limit is 20. Prompts to the draft in smaller parts, fewer prefix copies (`MOST` in `crates/splash-engine/src/prefix.rs`), then `glimmer_needle` and `glimmer_resume` with the draft.
-2. splash-m1 1.9.1 timed on the 20 texts with a free GPU: the true bar for check 3 (24.2 tok/s in slice 0's log, ours 23.2).
+2. Done on 2026-12-28: splash-m1 1.9.1 timed with a free GPU, **the bar of check 3 is 24.5 tok/s** (ours 23.2), 25.9 at 4K and 8K (ours 27.7 and 21.2). Its cycle is as long as ours (148.6 ms against 147.5); it keeps more tokens of each (3.65 against 3.44), as it tries trees of 8 rows and we only chains.
 3. Experiment A of `p9-speed-notes.md`: a wide tile for uniform Q4 blocks (A0 says at least 12 ms less of a 147 ms cycle).
-4. Spares beside the chain (+3 to +6 % simulated).
+4. Spares beside the chain (+3 to +6 % simulated): what the whole gap to splash-m1 comes from. Step 3 or this one alone should pass the bar narrowly, both by about 10 %.
 
 Then slice 7 (server: `p9-server-notes.md`) and slice 8 (images: `p9-vision.md`, with a focused security review of the image parsers), `report.md`, `mingo autopilot stop`, commit of the run files.
 

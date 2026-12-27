@@ -8,10 +8,11 @@ text to the last. A short request goes first: it starts LLMBar's model. The
 ``m6_speculate`` test times ours without a server on the same prompts. The LLMBar API key is
 read from its settings at run time and never printed or stored. Needs only the standard library.
 
-``--long`` times the prompts of ``dump_long.py`` and ``dump_use.py`` instead.
+``--long`` times the prompts of ``dump_long.py`` and ``dump_use.py`` instead. With ``--family
+glimmer`` it starts splash-m1 1.9.1-m1.1 on Muse Glimmer itself (``family.py``) and stops it.
 
-Usage: python3 -I scripts/oracle/time_decode.py [--port 8080] [--model local/qwen4-m6] [--eos]
-       [--long]
+Usage: python3 -I scripts/oracle/time_decode.py [--family m6|glimmer] [--port PORT]
+       [--model NAME] [--eos] [--long]
 """
 
 from __future__ import annotations
@@ -19,16 +20,15 @@ from __future__ import annotations
 import argparse
 import json
 import secrets
+import sys
 import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parents[2]
-ORACLE = ROOT / "testdata" / "oracle"
-PROMPTS = ORACLE / "decode" / "teacher"
-LONG = [ORACLE / "long" / "streams.json", ORACLE / "use" / "streams.json"]
-SETTINGS = Path.home() / "Library" / "Application Support" / "LLMBar" / "settings.json"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import family as families
+
 TOKENS = 257
 TIMEOUT_S = 600
 
@@ -71,33 +71,35 @@ def _speed(args: argparse.Namespace, key: str, tokens: list[int], count: int) ->
     return (written - 1) / (times[-1] - times[0])
 
 
-def _short() -> list[tuple[str, list[int]]]:
-    files = sorted(file for file in PROMPTS.glob("*.json") if file.name != "summary.json")
+def _short(directory: Path) -> list[tuple[str, list[int]]]:
+    folder = directory / "decode" / "teacher"
+    files = sorted(file for file in folder.glob("*.json") if file.name != "summary.json")
     prompts = [(file.stem, json.loads(file.read_text())) for file in files]
     return [(name, prompt["ids"][: prompt["prompt_len"]]) for name, prompt in prompts]
 
 
-def _long() -> list[tuple[str, list[int]]]:
-    streams = [json.loads(file.read_text())["streams"] for file in LONG if file.exists()]
+def _long(directory: Path) -> list[tuple[str, list[int]]]:
+    files = [directory / part / "streams.json" for part in ("long", "use")]
+    streams = [json.loads(file.read_text())["streams"] for file in files if file.exists()]
     return [(one["name"], one["prompt_tokens"]) for some in streams for one in some]
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--port", type=int, default=8080)
-    parser.add_argument("--model", type=str, default="local/qwen4-m6")
+    families.add_arguments(parser)
     parser.add_argument("--eos", action="store_true", help="stop at an end of text")
     parser.add_argument("--long", action="store_true", help="the long prompts")
     args = parser.parse_args()
-    prompts = _long() if args.long else _short()
+    family = families.resolve(args)
+    prompts = _long(family.directory) if args.long else _short(family.directory)
     if not prompts:
         parser.error("no prompts, run dump_teacher_logits.py, dump_long.py or dump_use.py first")
-    key = json.loads(SETTINGS.read_text())["apiKey"]
-    _speed(args, key, prompts[0][1], 16)
     speeds = []
-    for name, ids in prompts:
-        speeds.append(_speed(args, key, ids, TOKENS))
-        print(f"{name} ({len(ids)}): {speeds[-1]:.1f} tok/s", flush=True)
+    with families.serve(family, args) as key:
+        _speed(args, key, prompts[0][1], 16)
+        for name, ids in prompts:
+            speeds.append(_speed(args, key, ids, TOKENS))
+            print(f"{name} ({len(ids)}): {speeds[-1]:.1f} tok/s", flush=True)
     print(f"mean of {len(speeds)}: {sum(speeds) / len(speeds):.1f} tok/s")
 
 
