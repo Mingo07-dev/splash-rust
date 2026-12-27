@@ -6,7 +6,6 @@
 
 use splash_metal::{Buffer, CommandGraph, Device};
 
-use super::{Rows, linear_scratch, over_scratch};
 use crate::Result;
 use crate::ops::{
     Input, LinearOps, LinearScratch, Target, embed_iq4_nl, ngram_convolution, ngram_gate,
@@ -14,6 +13,7 @@ use crate::ops::{
 use crate::qwen4::Dimensions;
 use crate::qwen4::ple::PleStep;
 use crate::qwen4::weights::PleWeights;
+use crate::scratch::{Rows, linear_scratch, over_scratch};
 
 #[derive(Clone, Debug)]
 pub struct PleScratch {

@@ -7,7 +7,7 @@
 
 use splash_metal::{Buffer, CommandGraph, Device};
 
-use super::{MixerInput, Rows, linear_scratch, over_scratch};
+use super::MixerInput;
 use crate::ops::{
     ATTENTION_PACKED, AttentionScratch, BlockLists, Input, InputTable, LinearOps, LinearScratch,
     MAX_LANES, SelectionScratch, Target, attention_block_lists, attention_rows, float_projection,
@@ -18,6 +18,7 @@ use crate::planes::Planes;
 use crate::qwen4::Dimensions;
 use crate::qwen4::kv::KvStep;
 use crate::qwen4::weights::AttentionWeights;
+use crate::scratch::{Rows, linear_scratch, over_scratch};
 use crate::selection::LANE_ROWS;
 use crate::{ModelError, Result};
 

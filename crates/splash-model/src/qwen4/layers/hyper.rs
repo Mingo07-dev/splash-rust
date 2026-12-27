@@ -8,7 +8,6 @@
 
 use splash_metal::{Buffer, CommandGraph, Device};
 
-use super::{Rows, linear_scratch, over_scratch};
 use crate::Result;
 use crate::ops::{
     FusedScratch, HyperMix, HyperOps, HyperScratch, Input, InputTable, LinearOps, LinearScratch,
@@ -16,6 +15,7 @@ use crate::ops::{
 };
 use crate::planes::Planes;
 use crate::qwen4::weights::HyperWeights;
+use crate::scratch::{Rows, linear_scratch, over_scratch};
 use crate::selection::RowMode;
 
 /// What the mixes of one command graph share.

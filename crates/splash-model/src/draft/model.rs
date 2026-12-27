@@ -19,7 +19,7 @@ use crate::ops::{
 };
 use crate::planes::{MlpWeights, Planes};
 use crate::qwen4::graph::Model;
-use crate::qwen4::layers::{Rows, linear_scratch};
+use crate::scratch::{Rows, linear_scratch};
 use crate::selection::RowMode;
 use crate::target::TargetModel;
 use crate::{ModelError, Result};

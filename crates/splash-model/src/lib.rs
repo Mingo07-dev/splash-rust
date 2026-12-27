@@ -14,6 +14,7 @@ pub mod qwen4;
 pub mod reference;
 pub mod safetensors;
 pub mod sampling;
+mod scratch;
 pub mod selection;
 pub mod target;
 

@@ -6,7 +6,7 @@
 
 use splash_metal::{Buffer, CommandGraph, Device};
 
-use super::{MixerInput, Rows, linear_scratch, over_scratch};
+use super::MixerInput;
 use crate::Result;
 use crate::ops::{
     GdnPrefillScratch, Input, InputTable, LinearOps, LinearScratch, PACKED_STRIDE, Target,
@@ -15,6 +15,7 @@ use crate::ops::{
 use crate::planes::Planes;
 use crate::qwen4::state::{GdnPrefill, GdnStep};
 use crate::qwen4::weights::GdnWeights;
+use crate::scratch::{Rows, linear_scratch, over_scratch};
 
 /// What the GDN layers of one command graph share.
 #[derive(Clone, Debug)]

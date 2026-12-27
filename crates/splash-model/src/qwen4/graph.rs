@@ -11,7 +11,7 @@ use super::Dimensions;
 use super::kv::{KvCheckpoint, KvStates, KvStep};
 use super::layers::{
     AttentionLayer, AttentionLayerScratch, GdnLayer, GdnScratch, MixLayer, MixScratch, MixerInput,
-    MoeLayer, PleLayer, PleScratch, Residual, Rows, linear_scratch,
+    MoeLayer, PleLayer, PleScratch, Residual,
 };
 use super::ple::{PleCheckpoint, PleStates, PleStep, PleTable};
 use super::state::{GdnPrefill, GdnStates, GdnStep};
@@ -20,6 +20,7 @@ use crate::ops::{
     Block, HyperOps, Input, InputTable, LinearOps, LinearScratch, MAX_BLOCK_ROWS, MoeScratch,
     RowsAt, Target, Tree, copy_rows, embed_iq4_nl,
 };
+use crate::scratch::{Rows, linear_scratch};
 use crate::selection::RowMode;
 use crate::{ModelError, Result};
 
