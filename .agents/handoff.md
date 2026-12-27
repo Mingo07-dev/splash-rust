@@ -1,7 +1,11 @@
 # Handoff
 
-- **Date:** 2026-12-25
+- **Date:** 2026-12-27 (Next); the rest 2026-12-25
 - **Plan:** `.agents/plans/2026-12-19-rust-port/plan.md` (phases; local only), with one file a phase beside it.
+
+## Next
+
+The builds for objectives 2 and 3 are chosen: Muse Glimmer G1 (Unbound, INT4-Q4_K) and NemoChonk Nano R3 (LiberShift, IQ3_XXS), measures in `.agents/plans/2026-12-25-uncensored-builds/results.md`. Draft port plans: `p9-glimmer.md` and `p8-nemochonk.md` beside the rust-port plan. First the user's open decisions, listed at the end of both (order: Glimmer first is proposed), then slice 0 of the one chosen.
 
 ## Goal
 
