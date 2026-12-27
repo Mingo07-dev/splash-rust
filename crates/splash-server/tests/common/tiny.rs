@@ -2,7 +2,8 @@
 //! template in the shape of Qwen's: enough to see what the server renders.
 
 use splash_tokenizer::{
-    ChatTemplate, TOKEN_TYPE_CONTROL, TOKEN_TYPE_NORMAL, TOKEN_TYPE_USER_DEFINED, Tokenizer,
+    ChatTemplate, PreTokenizer, SpecialTokens, TOKEN_TYPE_CONTROL, TOKEN_TYPE_NORMAL,
+    TOKEN_TYPE_USER_DEFINED, Tokenizer,
 };
 
 /// Ids from 256 on, in this order; the flag says whether it is a control token.
@@ -59,7 +60,13 @@ pub fn tokenizer() -> Tokenizer {
             TOKEN_TYPE_USER_DEFINED
         });
     }
-    Tokenizer::new(tokens, types, &[], 256, None, None).expect("a valid vocabulary")
+    let special = SpecialTokens {
+        eos: 256,
+        pad: None,
+        bos: None,
+        adds_bos: false,
+    };
+    Tokenizer::new(PreTokenizer::Qwen4, tokens, types, &[], special).expect("a valid vocabulary")
 }
 
 pub fn template() -> ChatTemplate {

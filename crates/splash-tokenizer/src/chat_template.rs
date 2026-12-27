@@ -10,6 +10,16 @@
 /// GGUF metadata key holding the chat template.
 const KEY_CHAT_TEMPLATE: &str = "tokenizer.chat_template";
 
+/// GGUF metadata key holding the vocabulary.
+const KEY_TOKENS: &str = "tokenizer.ggml.tokens";
+
+/// The special tokens a template may name, and the metadata keys of their ids.
+const SPECIAL_TOKENS: [(&str, &str); 3] = [
+    ("bos_token", "tokenizer.ggml.bos_token_id"),
+    ("eos_token", "tokenizer.ggml.eos_token_id"),
+    ("pad_token", "tokenizer.ggml.padding_token_id"),
+];
+
 /// Pattern matching HF's `{% generation %}` and `{% endgeneration %}` block tags.
 const GENERATION_TAG_PATTERN: &str = r"\{%(-?)\s*(end)?generation\s*(-?)%\}";
 
@@ -75,13 +85,20 @@ impl ChatTemplate {
         Ok(ChatTemplate { env })
     }
 
-    /// Builds a chat template from GGUF metadata (`tokenizer.chat_template`).
+    /// Builds a chat template from GGUF metadata (`tokenizer.chat_template`),
+    /// which may name the model's special tokens, as in HF.
     pub fn from_metadata(md: &splash_gguf::Metadata) -> Result<ChatTemplate, ChatTemplateError> {
-        match md.get_str(KEY_CHAT_TEMPLATE) {
-            Ok(Some(source)) => ChatTemplate::new(source),
-            Ok(None) => Err(ChatTemplateError::MissingKey(KEY_CHAT_TEMPLATE)),
-            Err(_) => Err(ChatTemplateError::WrongType(KEY_CHAT_TEMPLATE)),
+        let mut template = match md.get_str(KEY_CHAT_TEMPLATE) {
+            Ok(Some(source)) => ChatTemplate::new(source)?,
+            Ok(None) => return Err(ChatTemplateError::MissingKey(KEY_CHAT_TEMPLATE)),
+            Err(_) => return Err(ChatTemplateError::WrongType(KEY_CHAT_TEMPLATE)),
+        };
+        for (name, key) in SPECIAL_TOKENS {
+            if let Some(token) = token_of(md, key) {
+                template.env.add_global(name, token);
+            }
         }
+        Ok(template)
     }
 
     /// Renders `messages` (a JSON array of chat messages) into a prompt string.
@@ -117,6 +134,13 @@ impl ChatTemplate {
             .render(value)
             .map_err(|err| ChatTemplateError::Render(format!("{err:#}")))
     }
+}
+
+/// The text of the token whose id `key` holds.
+fn token_of(md: &splash_gguf::Metadata, key: &str) -> Option<String> {
+    let id = usize::try_from(md.get(key)?.as_u64()?).ok()?;
+    let token = md.get(KEY_TOKENS)?.as_array()?.get(id)?;
+    token.as_str().map(str::to_owned)
 }
 
 /// Rewrites HF's `{% generation %}` / `{% endgeneration %}` block tags as Jinja

@@ -1,28 +1,45 @@
 //! Checks `splash_gguf::dequantize` against the gguf-py oracle, bit for bit.
 //!
-//! Run, in order:
+//! Run, in order (Muse Glimmer's variable and folder for its own test):
 //!
 //! 1. `scripts/fetch-oracle-tools.sh`
-//! 2. `.venv-oracle/bin/python -I scripts/oracle/dump_dequant.py --gguf "$SPLASH_RUST_M6_GGUF"`
-//! 3. `SPLASH_RUST_M6_GGUF=<path> cargo test -p splash-gguf --test m6_dequant_oracle -- --ignored`
+//! 2. `.venv-oracle/bin/python -I scripts/oracle/dump_dequant.py --gguf "$SPLASH_RUST_M6_GGUF"`,
+//!    for Muse Glimmer with `--out testdata/oracle/glimmer/dequant`
+//! 3. `SPLASH_RUST_M6_GGUF=<path> cargo test -p splash-gguf --test dequant_oracle -- --ignored`
 
 use std::collections::BTreeMap;
 use std::path::Path;
 
 use splash_gguf::{GgufFile, dequantize_to_vec};
 
-/// The eight tensor types the oracle covers; all must appear in `samples.tsv`.
-const ALL_TYPES: [&str; 8] = [
-    "F32", "F16", "BF16", "Q8_0", "Q4_K", "Q5_K", "Q6_K", "IQ4_NL",
-];
-
 #[test]
 #[ignore = "needs the M6 GGUF (SPLASH_RUST_M6_GGUF) and the gguf-py oracle output"]
-fn matches_gguf_py_bit_for_bit() {
-    let path = std::env::var("SPLASH_RUST_M6_GGUF").expect("set SPLASH_RUST_M6_GGUF");
-    let file = GgufFile::open(&path).expect("the M6 GGUF opens");
+fn m6_matches_gguf_py_bit_for_bit() {
+    let types = [
+        "F32", "F16", "BF16", "Q8_0", "Q4_K", "Q5_K", "Q6_K", "IQ4_NL",
+    ];
+    check("SPLASH_RUST_M6_GGUF", "dequant", &types);
+}
 
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/oracle/dequant");
+#[test]
+#[ignore = "needs a Muse Glimmer GGUF (SPLASH_RUST_GLIMMER_GGUF) and the gguf-py oracle output"]
+fn glimmer_matches_gguf_py_bit_for_bit() {
+    check(
+        "SPLASH_RUST_GLIMMER_GGUF",
+        "glimmer/dequant",
+        &["F32", "Q4_K"],
+    );
+}
+
+/// Dequantizes the blocks of `folder`'s `samples.tsv`, which must hold every
+/// type of `types`, from the GGUF that `variable` names.
+fn check(variable: &str, folder: &str, types: &[&str]) {
+    let path = std::env::var(variable).unwrap_or_else(|_| panic!("set {variable}"));
+    let file = GgufFile::open(&path).expect("the GGUF opens");
+
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../testdata/oracle")
+        .join(folder);
     let tsv_path = dir.join("samples.tsv");
     let tsv = std::fs::read_to_string(tsv_path)
         .expect("run scripts/oracle/dump_dequant.py to produce samples.tsv");
@@ -83,8 +100,8 @@ fn matches_gguf_py_bit_for_bit() {
 
     eprintln!("checked blocks per type: {checked:?}");
 
-    for t in ALL_TYPES {
-        assert!(checked.contains_key(t), "type {t} was not checked");
+    for t in types {
+        assert!(checked.contains_key(*t), "type {t} was not checked");
     }
 
     assert!(

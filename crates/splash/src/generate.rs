@@ -139,7 +139,7 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     let file = GgufFile::open(&options.model)?;
     let metadata = &file.header().metadata;
     let tokenizer = Tokenizer::from_metadata(metadata)?;
-    let prompt = tokenizer.encode(&options.prompt.read()?, true);
+    let prompt = tokenizer.encode_raw(&options.prompt.read()?);
     if prompt.is_empty() {
         return Err("the prompt is empty".into());
     }

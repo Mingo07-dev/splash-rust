@@ -1,9 +1,9 @@
 //! Byte-level BPE tokenizer built from GGUF metadata.
 //!
 //! The pipeline reproduces the HF `tokenizers` model that Splash derives
-//! from a Qwen4 GGUF: added tokens are split out first, then each segment
-//! goes through the `qwen4` pre-tokenizer, byte-level encoding and BPE
-//! with `ignore_merges`.
+//! from a GGUF: added tokens are split out first, then each segment goes
+//! through the pre-tokenizer the file names, byte-level encoding and BPE with
+//! `ignore_merges`.
 
 mod bpe;
 mod byte_level;
@@ -13,7 +13,7 @@ mod pretokenize;
 
 pub use chat_template::{ChatTemplate, ChatTemplateError, RenderOptions};
 pub use error::TokenizerError;
-pub use pretokenize::QWEN4_PATTERN;
+pub use pretokenize::PreTokenizer;
 
 use std::collections::HashMap;
 
@@ -46,6 +46,19 @@ const KEY_BOS_TOKEN_ID: &str = "tokenizer.ggml.bos_token_id";
 const KEY_ADD_BOS_TOKEN: &str = "tokenizer.ggml.add_bos_token";
 const KEY_ADD_EOS_TOKEN: &str = "tokenizer.ggml.add_eos_token";
 
+/// The special tokens a model declares.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SpecialTokens {
+    /// End of sequence.
+    pub eos: u32,
+    /// Padding, when the model declares it.
+    pub pad: Option<u32>,
+    /// Beginning of sequence, when the model declares it.
+    pub bos: Option<u32>,
+    /// Whether a raw text begins with `bos`; a chat template writes its own.
+    pub adds_bos: bool,
+}
+
 /// A byte-level BPE tokenizer built from GGUF metadata.
 #[derive(Debug)]
 pub struct Tokenizer {
@@ -58,29 +71,26 @@ pub struct Tokenizer {
     added_ids: Vec<u32>,
     regex: Regex,
     bytes: ByteLevel,
-    eos_id: u32,
-    pad_id: Option<u32>,
-    bos_id: Option<u32>,
+    special: SpecialTokens,
 }
 
 impl Tokenizer {
     /// Builds a tokenizer from raw parts, validating them.
     pub fn new(
+        pre: PreTokenizer,
         tokens: Vec<String>,
         token_types: Vec<i32>,
         merges: &[&str],
-        eos_id: u32,
-        pad_id: Option<u32>,
-        bos_id: Option<u32>,
+        special: SpecialTokens,
     ) -> Result<Tokenizer, TokenizerError> {
         let ids = build_ids(&tokens, &token_types)?;
         let bytes = ByteLevel::build();
         let byte_ids = build_byte_ids(&bytes, &ids)?;
         let bpe = Bpe::new(merges, &ids)?;
-        check_special_ids(eos_id, pad_id, bos_id, &token_types)?;
+        check_special_ids(&special, &token_types)?;
         let (added, added_ids) = build_added(&tokens, &token_types)?;
         let regex =
-            Regex::new(QWEN4_PATTERN).map_err(|error| TokenizerError::Regex(error.to_string()))?;
+            Regex::new(pre.pattern()).map_err(|error| TokenizerError::Regex(error.to_string()))?;
         Ok(Self {
             tokens,
             token_types,
@@ -91,25 +101,28 @@ impl Tokenizer {
             added_ids,
             regex,
             bytes,
-            eos_id,
-            pad_id,
-            bos_id,
+            special,
         })
     }
 
     /// Builds a tokenizer from GGUF metadata.
     pub fn from_metadata(md: &Metadata) -> Result<Tokenizer, TokenizerError> {
         require_str(KEY_MODEL, md, "gpt2")?;
-        require_str(KEY_PRE, md, "qwen4")?;
+        let pre = str_value(KEY_PRE, md)?;
+        let pre = PreTokenizer::named(pre).ok_or_else(|| unsupported(KEY_PRE, pre))?;
         let tokens = string_array(KEY_TOKENS, md)?;
         let token_types = token_type_array(KEY_TOKEN_TYPE, md)?;
         let merges = str_array(KEY_MERGES, md)?;
-        let eos_id = special_id(KEY_EOS_TOKEN_ID, md)?;
-        let pad_id = optional_special_id(KEY_PAD_TOKEN_ID, md)?;
-        let bos_id = optional_special_id(KEY_BOS_TOKEN_ID, md)?;
-        check_flag(md, KEY_ADD_BOS_TOKEN)?;
-        check_flag(md, KEY_ADD_EOS_TOKEN)?;
-        Self::new(tokens, token_types, &merges, eos_id, pad_id, bos_id)
+        let special = SpecialTokens {
+            eos: special_id(KEY_EOS_TOKEN_ID, md)?,
+            pad: optional_special_id(KEY_PAD_TOKEN_ID, md)?,
+            bos: optional_special_id(KEY_BOS_TOKEN_ID, md)?,
+            adds_bos: flag(KEY_ADD_BOS_TOKEN, md)?,
+        };
+        if flag(KEY_ADD_EOS_TOKEN, md)? {
+            return Err(unsupported(KEY_ADD_EOS_TOKEN, "true"));
+        }
+        Self::new(pre, tokens, token_types, &merges, special)
     }
 
     /// The bytes each token stands for, without building the rest.
@@ -131,6 +144,15 @@ impl Tokenizer {
         } else {
             self.encode_segment(text, &mut out);
         }
+        out
+    }
+
+    /// As `encode(text, true)`, after the token the model begins a raw text
+    /// with, if any.
+    pub fn encode_raw(&self, text: &str) -> Vec<u32> {
+        let first = self.special.bos.filter(|_| self.special.adds_bos);
+        let mut out = Vec::from_iter(first);
+        out.extend(self.encode(text, true));
         out
     }
 
@@ -222,17 +244,17 @@ impl Tokenizer {
 
     /// The end-of-sequence token id.
     pub fn eos_id(&self) -> u32 {
-        self.eos_id
+        self.special.eos
     }
 
     /// The padding token id, when the model declares one.
     pub fn pad_id(&self) -> Option<u32> {
-        self.pad_id
+        self.special.pad
     }
 
     /// The beginning-of-sequence token id, when the model declares one.
     pub fn bos_id(&self) -> Option<u32> {
-        self.bos_id
+        self.special.bos
     }
 
     /// Encodes one segment that holds no added token.
@@ -325,23 +347,20 @@ fn build_byte_ids(
     Ok(byte_ids)
 }
 
-/// Checks that `eos_id`, and the optional `pad_id` and `bos_id`, name control
-/// tokens.
+/// Checks that the declared special ids name control tokens.
 ///
 /// Returns [`TokenizerError::InvalidSpecial`] for an id that is not a control
 /// token.
-fn check_special_ids(
-    eos_id: u32,
-    pad_id: Option<u32>,
-    bos_id: Option<u32>,
-    token_types: &[i32],
-) -> Result<(), TokenizerError> {
-    check_special(eos_id, KEY_EOS_TOKEN_ID, token_types)?;
-    if let Some(id) = pad_id {
-        check_special(id, KEY_PAD_TOKEN_ID, token_types)?;
-    }
-    if let Some(id) = bos_id {
-        check_special(id, KEY_BOS_TOKEN_ID, token_types)?;
+fn check_special_ids(special: &SpecialTokens, token_types: &[i32]) -> Result<(), TokenizerError> {
+    let declared = [
+        (KEY_EOS_TOKEN_ID, Some(special.eos)),
+        (KEY_PAD_TOKEN_ID, special.pad),
+        (KEY_BOS_TOKEN_ID, special.bos),
+    ];
+    for (key, id) in declared {
+        if let Some(id) = id {
+            check_special(id, key, token_types)?;
+        }
     }
     Ok(())
 }
@@ -388,18 +407,25 @@ fn check_special(id: u32, key: &'static str, token_types: &[i32]) -> Result<(), 
     }
 }
 
+/// The error for a metadata value this tokenizer does not handle.
+fn unsupported(key: &'static str, value: &str) -> TokenizerError {
+    TokenizerError::Unsupported {
+        key,
+        value: value.to_owned(),
+    }
+}
+
+/// Reads `key` as a string.
+fn str_value<'a>(key: &'static str, md: &'a Metadata) -> Result<&'a str, TokenizerError> {
+    let value = md.get(key).ok_or(TokenizerError::MissingKey(key))?;
+    value.as_str().ok_or(TokenizerError::WrongType(key))
+}
+
 /// Checks that `key` holds the string `expected`.
-///
-/// Returns [`TokenizerError::MissingKey`] when the key is absent and
-/// [`TokenizerError::Unsupported`] when it holds a different value.
 fn require_str(key: &'static str, md: &Metadata, expected: &str) -> Result<(), TokenizerError> {
-    match md.get(key).and_then(Value::as_str) {
-        Some(value) if value == expected => Ok(()),
-        Some(other) => Err(TokenizerError::Unsupported {
-            key,
-            value: other.to_owned(),
-        }),
-        None => Err(TokenizerError::MissingKey(key)),
+    match str_value(key, md)? {
+        value if value == expected => Ok(()),
+        other => Err(unsupported(key, other)),
     }
 }
 
@@ -463,14 +489,12 @@ fn optional_special_id(key: &'static str, md: &Metadata) -> Result<Option<u32>, 
     special_id(key, md).map(Some)
 }
 
-/// Checks that an optional `add_*` flag is absent or `false`.
-fn check_flag(md: &Metadata, key: &'static str) -> Result<(), TokenizerError> {
+/// Reads an optional flag, `false` when absent.
+fn flag(key: &'static str, md: &Metadata) -> Result<bool, TokenizerError> {
     match md.get(key) {
-        None | Some(Value::Bool(false)) => Ok(()),
-        Some(other) => Err(TokenizerError::Unsupported {
-            key,
-            value: format!("{other:?}"),
-        }),
+        None => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => Err(TokenizerError::WrongType(key)),
     }
 }
 
@@ -508,10 +532,35 @@ mod tests {
         types
     }
 
+    /// The control token of [`tiny_types`] as the end and the beginning.
+    const TINY_SPECIAL: SpecialTokens = SpecialTokens {
+        eos: 261,
+        pad: None,
+        bos: Some(261),
+        adds_bos: false,
+    };
+
+    /// A tokenizer of [`tiny_tokens`] with some parts of its own.
+    fn build(
+        tokens: Vec<String>,
+        types: Vec<i32>,
+        merges: &[&str],
+    ) -> Result<Tokenizer, TokenizerError> {
+        Tokenizer::new(PreTokenizer::Qwen4, tokens, types, merges, TINY_SPECIAL)
+    }
+
     /// The tiny tokenizer shared by the unit tests.
     fn tiny() -> Tokenizer {
-        Tokenizer::new(tiny_tokens(), tiny_types(), &TINY_MERGES, 261, None, None)
-            .expect("the tiny tokenizer must be valid")
+        build(tiny_tokens(), tiny_types(), &TINY_MERGES).expect("the tiny tokenizer must be valid")
+    }
+
+    #[test]
+    fn a_raw_text_begins_with_the_bos_the_model_adds() {
+        let mut tok = tiny();
+        assert_eq!(tok.encode_raw("hello"), vec![259]);
+        tok.special.adds_bos = true;
+        assert_eq!(tok.encode_raw("hello"), vec![261, 259]);
+        assert_eq!(tok.encode("hello", true), vec![259]);
     }
 
     #[test]
@@ -597,14 +646,13 @@ mod tests {
         let mut types = tiny_types();
         tokens.push(tokens[0].clone());
         types.push(TOKEN_TYPE_NORMAL);
-        let error = Tokenizer::new(tokens, types, &TINY_MERGES, 261, None, None).unwrap_err();
+        let error = build(tokens, types, &TINY_MERGES).unwrap_err();
         assert!(matches!(error, TokenizerError::InvalidVocab(_)));
     }
 
     #[test]
     fn rejects_malformed_merges() {
-        let error =
-            Tokenizer::new(tiny_tokens(), tiny_types(), &["h"], 261, None, None).unwrap_err();
+        let error = build(tiny_tokens(), tiny_types(), &["h"]).unwrap_err();
         assert_eq!(
             error,
             TokenizerError::InvalidMerge {
@@ -612,8 +660,7 @@ mod tests {
                 merge: "h".to_owned()
             }
         );
-        let error =
-            Tokenizer::new(tiny_tokens(), tiny_types(), &["x q"], 261, None, None).unwrap_err();
+        let error = build(tiny_tokens(), tiny_types(), &["x q"]).unwrap_err();
         assert_eq!(
             error,
             TokenizerError::InvalidMerge {
@@ -627,8 +674,7 @@ mod tests {
     fn rejects_special_ids_of_the_wrong_type() {
         let mut types = tiny_types();
         types[261] = TOKEN_TYPE_NORMAL;
-        let error =
-            Tokenizer::new(tiny_tokens(), types, &TINY_MERGES, 261, None, None).unwrap_err();
+        let error = build(tiny_tokens(), types, &TINY_MERGES).unwrap_err();
         assert_eq!(
             error,
             TokenizerError::InvalidSpecial {
