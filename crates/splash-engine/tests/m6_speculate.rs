@@ -16,6 +16,7 @@ use common::{COUNT, Run, Text, compare, mean, run};
 use splash_engine::decode::Sequence;
 use splash_metal::Device;
 use splash_model::qwen4::dimensions::DEFAULT_SAMPLING;
+use splash_model::qwen4::graph::Model;
 use splash_model::sampling::Sampling;
 
 /// The likeliest token once those before it count.
@@ -50,7 +51,7 @@ fn a_draft_leaves_the_tokens_as_they_are() {
 
 /// `sequence` makes one for a prompt with a sampling, and with the draft or
 /// without.
-fn check_sampling<'a>(sequence: impl Fn(&[u32], Sampling, bool) -> Sequence<'a>) {
+fn check_sampling<'a>(sequence: impl Fn(&[u32], Sampling, bool) -> Sequence<'a, Model<'a>>) {
     let texts: Vec<Text> = common::teacher()
         .into_iter()
         .map(|(text, _)| text)

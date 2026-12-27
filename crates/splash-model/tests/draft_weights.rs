@@ -57,7 +57,7 @@ fn check_planes(m6: &M6, file: &SafetensorsFile, stems: &[(&str, usize)], planes
 fn projections_are_the_rounded_weights_and_floats_the_stored_ones() {
     let m6 = M6::open();
     let folder = PathBuf::from(std::env::var("SPLASH_RUST_DRAFT").expect("set SPLASH_RUST_DRAFT"));
-    let dims = DraftDimensions::read(&folder, &QWEN4_35B).unwrap();
+    let dims = DraftDimensions::read(&folder, QWEN4_35B.sizes()).unwrap();
     let start = std::time::Instant::now();
     let weights = DraftWeights::load(&m6.device, &folder, &dims).unwrap();
     println!("loaded in {:.2?}", start.elapsed());

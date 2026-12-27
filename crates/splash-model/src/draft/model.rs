@@ -21,6 +21,7 @@ use crate::qwen4::graph::Model;
 use crate::qwen4::layers::{Rows, linear_scratch};
 use crate::qwen4::weights::{MlpWeights, Planes};
 use crate::selection::RowMode;
+use crate::target::TargetModel;
 use crate::{ModelError, Result};
 
 /// A draft for one target, whose embedding and vocabulary head it shares.
@@ -131,7 +132,7 @@ impl Draft {
         file: &GgufFile,
         target: &Model<'_>,
     ) -> Result<Self> {
-        let dims = DraftDimensions::read(folder, &target.dims)?;
+        let dims = DraftDimensions::read(folder, target.sizes())?;
         let weights = DraftWeights::load(device, folder, &dims)?;
         let queries = dims.heads * dims.head;
         let layers = weights.layers.iter();
@@ -268,7 +269,7 @@ impl Draft {
         &self,
         graph: &mut CommandGraph,
         device: &Device,
-        target: &Model<'_>,
+        target: &impl TargetModel,
         context: &DraftContext,
         anchor: u32,
         scratch: &DraftScratch,

@@ -95,7 +95,7 @@ pub struct Run {
     pub a_step: f64,
 }
 
-pub fn run(mut sequence: Sequence<'_>, prompt: &[u32]) -> Run {
+pub fn run(mut sequence: Sequence<'_, Model<'_>>, prompt: &[u32]) -> Run {
     let (mut tokens, mut steps, mut first) = (Vec::new(), 0, None);
     let feed = |tokens: &[u32]| {
         steps += 1;

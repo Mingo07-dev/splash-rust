@@ -3,6 +3,7 @@
 use std::ops::ControlFlow;
 
 use splash_engine::decode::{Sequence, generate};
+use splash_model::target::TargetModel;
 use splash_model::{ModelError, sampling};
 use splash_server::Sampling;
 
@@ -12,8 +13,10 @@ use crate::load::random_seed;
 /// Tokens read, and then written, before the server is ready.
 const WARM_UP: u32 = 64;
 
-impl Decoder for Sequence<'_> {
+impl<M: TargetModel> Decoder for Sequence<'_, M> {
     type Error = ModelError;
+
+    const STOP_TOKENS: &'static [u32] = M::STOP_TOKENS;
 
     fn forget(&mut self) {
         self.forget_prompt();
@@ -35,7 +38,7 @@ impl Decoder for Sequence<'_> {
 
 /// Has the GPU take in the weights and build its programs, which would else
 /// keep the first client waiting for seconds.
-pub fn warm_up(sequence: &mut Sequence<'_>) -> Result<(), ModelError> {
+pub fn warm_up<M: TargetModel>(sequence: &mut Sequence<'_, M>) -> Result<(), ModelError> {
     let prompt: Vec<u32> = (0..WARM_UP).collect();
     sequence.resume(&prompt, sampling::Sampling::GREEDY, 0)?;
     let feed = |tokens: &[u32]| sequence.feed(tokens);

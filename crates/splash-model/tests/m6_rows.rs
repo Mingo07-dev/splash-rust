@@ -18,6 +18,7 @@ use splash_metal::CommandGraph;
 use splash_model::ops::{MAX_PROMPT_ROWS, Tree, path_rows};
 use splash_model::qwen4::graph::{Model, States};
 use splash_model::selection::RowMode;
+use splash_model::target::TargetModel;
 
 /// Tokens before the decode steps: few, just under what the dense attention
 /// reads (its 2051st is in the second step of eight), and past it.

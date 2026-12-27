@@ -68,8 +68,9 @@ impl Gguf {
     }
 }
 
-/// A file with a tokenizer and a chat template, but no tensors.
-fn model_without_tensors() -> Vec<u8> {
+/// A file of the family `architecture`, called `name`, with a tokenizer and a
+/// chat template, but no tensors. Returns its path.
+fn model_without_tensors(architecture: &str, name: &str) -> String {
     // GPT-2's printable stand-in for each byte, and a control token.
     let kept = |byte: &u32| matches!(byte, 33..=126 | 161..=172 | 174..=255);
     let mut tokens: Vec<String> = (33..=255u32)
@@ -81,8 +82,9 @@ fn model_without_tensors() -> Vec<u8> {
     tokens.push("<|endoftext|>".to_owned());
 
     let mut file = Gguf(b"GGUF".to_vec());
-    file.u32(3).length(0).length(7);
+    file.u32(3).length(0).length(8);
     for (key, value) in [
+        ("general.architecture", architecture),
         ("tokenizer.ggml.model", "gpt2"),
         ("tokenizer.ggml.pre", "qwen4"),
         ("tokenizer.chat_template", "{{ messages }}"),
@@ -101,7 +103,9 @@ fn model_without_tensors() -> Vec<u8> {
     file.array("tokenizer.ggml.merges", Gguf::STRING, 0);
     file.string("tokenizer.ggml.eos_token_id").u32(Gguf::U32);
     file.u32(end as u32);
-    file.0
+    let path = format!("{}/{name}.gguf", env!("CARGO_TARGET_TMPDIR"));
+    fs::write(&path, file.0).expect("written");
+    path
 }
 
 #[test]
@@ -112,15 +116,31 @@ fn a_file_that_is_no_model_is_an_error() {
 
 #[test]
 fn a_model_that_does_not_load_ends_the_process() {
-    let path = concat!(env!("CARGO_TARGET_TMPDIR"), "/no-tensors.gguf");
-    fs::write(path, model_without_tensors()).expect("written");
-    let Failure { stdout, .. } = fail_to_serve(path, &[]);
+    let path = model_without_tensors("qwen4exp", "no-tensors");
+    let Failure { stdout, .. } = fail_to_serve(&path, &[]);
     let lines: Vec<&str> = stdout
         .lines()
         .map(|line| line.split_once(' ').expect("a time").1)
         .collect();
     let ignored = "--mmproj is ignored: this server takes no images";
     assert_eq!(lines, ["Loading · model m6", ignored]);
+}
+
+#[test]
+fn a_family_it_does_not_run_is_named() {
+    let failure = fail_to_serve(&model_without_tensors("llama", "llama"), &[]);
+    let error = "the architecture llama is not supported, only qwen4exp";
+    assert!(failure.stderr.contains(error), "{}", failure.stderr);
+}
+
+#[test]
+fn a_context_longer_than_the_models_is_refused() {
+    let path = model_without_tensors("qwen4exp", "long-context");
+    let failure = fail_to_serve(&path, &["--max-context", "524289"]);
+    assert_eq!(
+        failure.stderr,
+        "error: --max-context 524289 exceeds 524288\n"
+    );
 }
 
 #[test]

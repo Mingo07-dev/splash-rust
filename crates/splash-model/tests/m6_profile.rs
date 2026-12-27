@@ -21,6 +21,7 @@ use splash_model::draft::Draft;
 use splash_model::ops::MAX_PROMPT_ROWS;
 use splash_model::qwen4::graph::{Model, States};
 use splash_model::selection::RowMode;
+use splash_model::target::TargetModel;
 
 /// Tokens before the cycle.
 const STARTS: [usize; 2] = [200, 6000];

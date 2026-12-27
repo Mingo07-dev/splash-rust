@@ -122,6 +122,7 @@ impl Sampler {
 #[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
 mod tests {
     use splash_model::ops::{CANDIDATES, Lattice, PROPOSED};
+    use splash_model::qwen4::graph::Model;
 
     use super::*;
     use crate::speculation::Trial;
@@ -256,7 +257,7 @@ mod tests {
         let mut cycle = |anchor: u32| {
             sampler.follow(&[anchor]).unwrap();
             let draws = sampler.draws().unwrap();
-            let trial = Trial::drawn(anchor, &lattice(anchor), 6, draws).unwrap();
+            let trial = Trial::drawn::<Model>(anchor, &lattice(anchor), 6, draws).unwrap();
             for (row, &token) in trial.tokens.iter().enumerate() {
                 let live = logits.view(row * VOCABULARY * 4, LIVE * 4).unwrap();
                 live.write(&shares(token, TARGET).map(f32::ln)).unwrap();

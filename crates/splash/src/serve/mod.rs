@@ -15,6 +15,9 @@ use std::{process, thread};
 use splash_engine::decode::Sequence;
 use splash_gguf::GgufFile;
 use splash_metal::Device;
+use splash_model::ModelError;
+use splash_model::draft::Draft;
+use splash_model::target::TargetModel;
 use splash_server::{Chat, Config, Log, Server};
 use splash_tokenizer::{ChatTemplate, Tokenizer};
 
@@ -23,7 +26,7 @@ pub use options::Options;
 use signals::EndSignals;
 use worker::{Inbox, Worker};
 
-use crate::load;
+use crate::load::{self, Family};
 
 /// How long the running job may take to stop: two steps of a prompt take 6 s,
 /// and LLMBar kills the process after 20.
@@ -56,19 +59,27 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     thread::spawn(move || server.serve());
     let stop_log = log.clone();
     thread::spawn(move || end_when_asked(&signals, &worker, &stop_log));
-    work(options, &file, inbox, || log.line(&ready))
+    let loaded = || log.line(&ready);
+    match Family::of(&file)? {
+        Family::Qwen4 => work(options, &file, load::qwen4, inbox, loaded),
+    }
 }
 
-/// Loads the model, says it is `loaded` and answers jobs with it.
-fn work(
+/// Loads the model with `load`, says it is `loaded` and answers jobs with it.
+fn work<'a, M: TargetModel>(
     options: &Options,
-    file: &GgufFile,
+    file: &'a GgufFile,
+    load: impl FnOnce(&Device, &'a GgufFile, Option<&str>) -> Result<(M, Option<Draft>), ModelError>,
     inbox: Inbox,
     loaded: impl FnOnce(),
 ) -> Result<(), Box<dyn Error>> {
+    let (context, most) = (options.context, M::MOST_TOKENS);
+    if context > most {
+        return Err(format!("--max-context {context} exceeds {most}").into());
+    }
     let device = Device::new()?;
-    let (model, draft) = load::model(&device, file, options.draft.as_deref())?;
-    let mut sequence = Sequence::new(&device, &model, options.context)?;
+    let (model, draft) = load(&device, file, options.draft.as_deref())?;
+    let mut sequence = Sequence::new(&device, &model, context)?;
     if let Some(draft) = &draft {
         sequence = sequence.with_draft(draft)?;
     }

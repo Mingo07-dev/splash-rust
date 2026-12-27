@@ -22,6 +22,7 @@ use splash_model::ops::{CANDIDATES, DRAFT_ROWS, Lattice, MAX_PROMPT_ROWS};
 use splash_model::qwen4::graph::{Model, States};
 use splash_model::reference::{self, AttentionHistory};
 use splash_model::safetensors::SafetensorsFile;
+use splash_model::target::TargetModel;
 
 /// The tokens before each of the oracle's proposals.
 const STARTS: [usize; 3] = [100, 700, 2040];

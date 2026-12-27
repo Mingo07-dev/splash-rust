@@ -9,7 +9,6 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use splash_engine::decode::{Finish, generate};
-use splash_model::qwen4::dimensions::STOP_TOKENS;
 use splash_server::{Engine, Event, FinishReason, Job, Sampling, SubmitError};
 
 /// Jobs that may wait for their turn, as upstream's.
@@ -18,6 +17,9 @@ const MOST_WAITING: usize = 32;
 /// What takes a job's tokens and chooses the next ones.
 pub trait Decoder {
     type Error: fmt::Display;
+
+    /// The tokens that end an answer.
+    const STOP_TOKENS: &'static [u32];
 
     /// Has the next job begin with nothing of those before.
     fn forget(&mut self);
@@ -183,7 +185,7 @@ fn decode<D: Decoder>(
     generate(
         &job.prompt[cached..],
         job.max_tokens as usize,
-        &STOP_TOKENS,
+        D::STOP_TOKENS,
         feed,
         emit,
     )
@@ -209,6 +211,8 @@ mod tests {
         Feed(Vec<u32>),
     }
 
+    const STOP_TOKENS: [u32; 2] = [98, 99];
+
     /// Chooses what the test says, and tells it what it is called with.
     struct Scripted {
         calls: Sender<Call>,
@@ -221,6 +225,8 @@ mod tests {
 
     impl Decoder for Scripted {
         type Error = &'static str;
+
+        const STOP_TOKENS: &'static [u32] = &STOP_TOKENS;
 
         fn forget(&mut self) {
             let _ = self.calls.send(Call::Forget);

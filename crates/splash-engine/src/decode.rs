@@ -8,9 +8,9 @@ use splash_model::draft::{Draft, DraftCheckpoint};
 use splash_model::ops::{
     Guesses, LaneRows, MAX_BLOCK_ROWS, MAX_LANES, MAX_PROMPT_ROWS, Tree, path_rows,
 };
-use splash_model::qwen4::graph::{Checkpoint, Model, Scratch, States, Step};
 use splash_model::sampling::Sampling;
 use splash_model::selection::RowMode;
+use splash_model::target::{TargetModel, TargetScratch, TargetStates};
 use splash_model::{ModelError, Result};
 
 use crate::prefix::Prefix;
@@ -33,26 +33,26 @@ pub enum Finish {
 }
 
 /// A sequence that takes tokens and chooses the next ones.
-pub struct Sequence<'a> {
+pub struct Sequence<'a, M: TargetModel> {
     device: &'a Device,
-    model: &'a Model<'a>,
-    scratch: Scratch,
-    states: States,
+    model: &'a M,
+    scratch: M::Scratch,
+    states: M::States,
     sampler: Sampler,
     /// Tokens it has room for.
     room: u32,
     /// The last decode step: the next graph puts what counts in the states.
-    stepped: Option<Stepped>,
+    stepped: Option<Stepped<M::Step>>,
     /// The draft of every prompt's speculation.
     draft: Option<&'a Draft>,
     speculation: Option<Speculation<'a>>,
     /// The prompt, for the next one to go on from.
-    prefix: Prefix<Copy>,
+    prefix: Prefix<Copy<M::States>>,
 }
 
 /// A decode step that ran.
-struct Stepped {
-    step: Step,
+struct Stepped<S> {
+    step: S,
     /// One a row.
     tokens: Vec<u32>,
     /// The rows that count, each after the one before it, as a mask.
@@ -60,21 +60,21 @@ struct Stepped {
 }
 
 /// The states after some of a prompt.
-struct Copy {
-    states: Checkpoint,
+struct Copy<S: TargetStates> {
+    states: S::Checkpoint,
     /// What the draft had read, if there is one.
     draft: Option<DraftCheckpoint>,
 }
 
-impl<'a> Sequence<'a> {
+impl<'a, M: TargetModel> Sequence<'a, M> {
     /// An empty greedy sequence with room for `tokens` tokens.
-    pub fn new(device: &'a Device, model: &'a Model<'a>, tokens: u32) -> Result<Self> {
+    pub fn new(device: &'a Device, model: &'a M, tokens: u32) -> Result<Self> {
         Ok(Self {
             device,
             model,
             scratch: model.scratch(device, 1, step_rows(tokens), tokens)?,
-            states: States::new(device, &model.dims, 1, tokens)?,
-            sampler: Sampler::new(device, model.dims.vocabulary, Sampling::GREEDY, 0)?,
+            states: model.states(device, 1, tokens)?,
+            sampler: Sampler::new(device, model.sizes().vocabulary, Sampling::GREEDY, 0)?,
             room: tokens,
             stepped: None,
             draft: None,
@@ -86,7 +86,7 @@ impl<'a> Sequence<'a> {
     /// The sequence, still empty, choosing its tokens as `sampling` asks; the
     /// same `seed` draws the same ones.
     pub fn with_sampling(mut self, sampling: Sampling, seed: u64) -> Result<Self> {
-        self.sampler = Sampler::new(self.device, self.model.dims.vocabulary, sampling, seed)?;
+        self.sampler = Sampler::new(self.device, self.model.sizes().vocabulary, sampling, seed)?;
         Ok(self)
     }
 
@@ -118,7 +118,7 @@ impl<'a> Sequence<'a> {
     pub fn resume(&mut self, prompt: &[u32], sampling: Sampling, seed: u64) -> Result<usize> {
         let (device, model) = (self.device, self.model);
         self.stepped = None;
-        self.sampler = Sampler::new(device, model.dims.vocabulary, sampling, seed)?;
+        self.sampler = Sampler::new(device, model.sizes().vocabulary, sampling, seed)?;
         let Some((tokens, copy)) = self.prefix.resume(prompt) else {
             self.states.reset()?;
             let rows = step_rows(self.room);
@@ -171,7 +171,7 @@ impl<'a> Sequence<'a> {
         if let ([anchor], Some(_)) = (tokens, &self.speculation) {
             return self.speculate(*anchor);
         }
-        let most = match self.model.mode {
+        let most = match self.model.mode() {
             RowMode::Shared => MAX_BLOCK_ROWS as usize,
             RowMode::Independent => MAX_LANES,
         };
@@ -237,18 +237,18 @@ impl<'a> Sequence<'a> {
     /// chooses the next token.
     fn start_prompt(&mut self, tokens: &[u32], left: usize) -> Result<Running> {
         let (device, states) = (self.device, &mut self.states);
-        let mut step = self.model.prompt(device, states, 0, tokens)?;
-        step.captured = self.speculation.is_some();
+        let start = states.committed(0);
+        let step = self.model.prompt(device, states, 0, tokens)?;
         let mut graph = CommandGraph::new();
         self.model.decode(&mut graph, &step, &self.scratch)?;
         // The draft reads every row: any of them may be in a copy's window.
         if let Some(speculation) = &mut self.speculation {
-            speculation.follow(&mut graph, device, &self.scratch, &step, tokens)?;
+            speculation.follow(&mut graph, device, &self.scratch, start, tokens)?;
         }
         if left == 0 {
             let row = LaneRows { first: 0, rows: 1 };
             self.sampler
-                .select(&mut graph, device, &self.scratch.logits, row, None)?;
+                .select(&mut graph, device, self.scratch.logits(), row, None)?;
         }
         let running = device.start(graph, SubmitOptions::default())?;
         states.keep_prompt(&step);
@@ -280,7 +280,7 @@ impl<'a> Sequence<'a> {
         self.model.decode_rest(&mut graph, &step, &self.scratch)?;
         if let Some(rows) = choice {
             self.sampler
-                .select(&mut graph, device, &self.scratch.logits, rows, guesses)?;
+                .select(&mut graph, device, self.scratch.logits(), rows, guesses)?;
         }
         device.run(&graph)?;
         first.wait()?;
@@ -298,13 +298,14 @@ impl<'a> Sequence<'a> {
         let Some(Stepped { step, tokens, path }) = self.stepped.take() else {
             return Ok(());
         };
+        let start = self.states.committed(0);
         self.states.accept(self.device, graph, &step, &[path])?;
         let Some(speculation) = &mut self.speculation else {
             return Ok(());
         };
         let tokens: Vec<u32> = path_rows(path).map(|row| tokens[row as usize]).collect();
         speculation.gather(graph, &self.scratch, path)?;
-        speculation.follow(graph, self.device, &self.scratch, &step, &tokens)
+        speculation.follow(graph, self.device, &self.scratch, start, &tokens)
     }
 
     /// Appends `anchor` and what the draft guesses right of the tokens after
@@ -312,7 +313,7 @@ impl<'a> Sequence<'a> {
     fn speculate(&mut self, anchor: u32) -> Result<Vec<u32>> {
         let mut graph = CommandGraph::new();
         self.commit(&mut graph)?;
-        let room = self.room.saturating_sub(self.states.kv.committed(0) + 1) as usize;
+        let room = self.room.saturating_sub(self.states.committed(0) + 1) as usize;
         let Some(speculation) = &self.speculation else {
             return Err(ModelError::Unsupported("a guess without a draft".into()));
         };
@@ -322,11 +323,11 @@ impl<'a> Sequence<'a> {
             tree,
             drawn,
         } = match self.sampler.draws() {
-            Some(draws) => Trial::drawn(anchor, &lattice, room, draws)?,
+            Some(draws) => Trial::drawn::<M>(anchor, &lattice, room, draws)?,
             // Rows that share a tile round with their neighbours: a chain's.
             None => {
-                let spares = self.model.mode == RowMode::Independent;
-                Trial::greedy(anchor, &lattice, room, spares)?
+                let spares = self.model.mode() == RowMode::Independent;
+                Trial::greedy::<M>(anchor, &lattice, room, spares)?
             }
         };
         let guesses = Guesses {

@@ -4,14 +4,9 @@ use splash_metal::{Buffer, CommandGraph, Device};
 use splash_model::draft::{
     Draft, DraftCheckpoint, DraftContext, DraftScratch, Guess, drawn_chain, greedy_guesses,
 };
-use splash_model::ops::{DRAFT_ROWS, Drawn, Lattice, RowsAt, Tree, copy_rows, path_rows};
-use splash_model::qwen4::dimensions::STOP_TOKENS;
-use splash_model::qwen4::graph::{Model, Scratch, Step};
+use splash_model::ops::{Drawn, Lattice, RowsAt, Tree, copy_rows, path_rows};
+use splash_model::target::{TargetModel, TargetScratch};
 use splash_model::{ModelError, Result};
-
-/// Milliseconds of a cycle that tries 0, 1, ... guesses, on an M1 Max after a
-/// few hundred tokens.
-const CYCLE_COSTS: [f32; DRAFT_ROWS as usize] = [27.4, 30.7, 33.3, 35.0, 36.6, 38.1, 39.6, 41.3];
 
 /// The logistic fit of how often a drawn token is kept by the logit of its
 /// share: 9948 tokens after the oracle's 20 prompts, by the model's default
@@ -51,7 +46,7 @@ impl<'a> Speculation<'a> {
     pub(crate) fn gather(
         &self,
         graph: &mut CommandGraph,
-        scratch: &Scratch,
+        scratch: &impl TargetScratch,
         path: u32,
     ) -> Result<()> {
         let dims = &self.draft.dims;
@@ -70,16 +65,16 @@ impl<'a> Speculation<'a> {
         Ok(())
     }
 
-    /// Reads the first rows of `step`, those of `tokens`, which `scratch` captured.
+    /// Reads the first rows that `scratch` captured, those of `tokens`, the first
+    /// of them at `start`.
     pub(crate) fn follow(
         &mut self,
         graph: &mut CommandGraph,
         device: &Device,
-        scratch: &Scratch,
-        step: &Step,
+        scratch: &impl TargetScratch,
+        start: u32,
         tokens: &[u32],
     ) -> Result<()> {
-        let start = step.kv.lanes[0].committed;
         let (context, captured) = (&mut self.context, captured(scratch)?);
         self.draft.follow(
             graph,
@@ -98,7 +93,7 @@ impl<'a> Speculation<'a> {
         &self,
         mut graph: CommandGraph,
         device: &Device,
-        model: &Model<'_>,
+        model: &impl TargetModel,
         anchor: u32,
     ) -> Result<Lattice> {
         let (context, scratch) = (&self.context, &self.scratch);
@@ -110,10 +105,9 @@ impl<'a> Speculation<'a> {
 }
 
 /// The target's rows that a draft reads.
-fn captured(scratch: &Scratch) -> Result<&Buffer> {
-    let captures = scratch.captures();
-    let captures = captures.ok_or(ModelError::Unsupported("a draft without rows".into()))?;
-    Ok(&captures.rows)
+fn captured(scratch: &impl TargetScratch) -> Result<&Buffer> {
+    let captured = scratch.captured();
+    captured.ok_or(ModelError::Unsupported("a draft without rows".into()))
 }
 
 /// A token and what a draft guesses after it, for a step to verify.
@@ -131,18 +125,18 @@ impl Trial {
     /// The likeliest guesses of `lattice` after `anchor`, up to `room`, as far
     /// as trying them is worth its time; without `spares`, only those that
     /// follow each other.
-    pub(crate) fn greedy(
+    pub(crate) fn greedy<M: TargetModel>(
         anchor: u32,
         lattice: &Lattice,
         room: usize,
         spares: bool,
     ) -> Result<Self> {
-        let mut guesses = greedy_guesses(lattice, &STOP_TOKENS);
+        let mut guesses = greedy_guesses(lattice, M::STOP_TOKENS);
         guesses.retain(|guess| spares || !guess.spare);
         // A guess is as likely as the one it follows at most, and of two alike
         // the earlier stays before the other: what is left follows what is left.
         guesses.sort_by(|a, b| b.chance.total_cmp(&a.chance));
-        guesses.truncate(worth_trying(&guesses).min(room));
+        guesses.truncate(worth_trying::<M>(&guesses).min(room));
         // What goes on is the last row of its position.
         guesses.sort_by_key(|guess| (guess.position, !guess.spare));
         let mut parents: Vec<u32> = Vec::new();
@@ -164,14 +158,14 @@ impl Trial {
 
     /// Guesses of `lattice` after `anchor`, up to `room`, each drawn at
     /// `temperature` with `noise`, as far as trying them is worth its time.
-    pub(crate) fn drawn(
+    pub(crate) fn drawn<M: TargetModel>(
         anchor: u32,
         lattice: &Lattice,
         room: usize,
         (temperature, noise): (f32, u64),
     ) -> Result<Self> {
         let mut drawn = drawn_chain(lattice, temperature, noise);
-        let tried = worth_following(&drawn).min(room);
+        let tried = worth_following::<M>(&drawn).min(room);
         let tokens = drawn[..tried].iter().map(Drawn::token);
         let tokens: Vec<u32> = [anchor].into_iter().chain(tokens).collect();
         // The last row tests the guess after it even if no row tries it: left
@@ -187,11 +181,11 @@ impl Trial {
 
 /// How many of `guesses`, the likeliest first, to try for the most tokens in
 /// the same time.
-fn worth_trying(guesses: &[Guess]) -> usize {
+fn worth_trying<M: TargetModel>(guesses: &[Guess]) -> usize {
     // The model's own next token comes whatever is tried.
     let mut tokens = 1.0;
-    let mut best = (0, tokens / CYCLE_COSTS[0]);
-    for (tried, (guess, cost)) in (1..).zip(guesses.iter().zip(&CYCLE_COSTS[1..])) {
+    let mut best = (0, tokens / M::CYCLE_COSTS[0]);
+    for (tried, (guess, cost)) in (1..).zip(guesses.iter().zip(&M::CYCLE_COSTS[1..])) {
         tokens += guess.chance;
         if tokens / cost > best.1 {
             best = (tried, tokens / cost);
@@ -204,14 +198,14 @@ fn worth_trying(guesses: &[Guess]) -> usize {
 /// it and on those before it alone: decided by a later one, which is tested
 /// only in a row that is run, that one would come more or less often than the
 /// model has it.
-fn worth_following(chain: &[Drawn]) -> usize {
+fn worth_following<M: TargetModel>(chain: &[Drawn]) -> usize {
     let (mut tokens, mut chance) = (1.0, 1.0);
-    let costs = CYCLE_COSTS.windows(2).map(|cost| cost[1] / cost[0]);
+    let costs = M::CYCLE_COSTS.windows(2).map(|cost| cost[1] / cost[0]);
     let worth = |(drawn, dearer): &(&Drawn, f32)| {
         chance *= keep_chance(drawn.shares[drawn.place]);
         let before = tokens;
         tokens += chance;
-        tokens > before * dearer && !STOP_TOKENS.contains(&drawn.token())
+        tokens > before * dearer && !M::STOP_TOKENS.contains(&drawn.token())
     };
     chain.iter().zip(costs).take_while(worth).count()
 }
@@ -227,6 +221,8 @@ fn keep_chance(share: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use splash_model::ops::{CANDIDATES, PROPOSED};
+    use splash_model::qwen4::dimensions::STOP_TOKENS;
+    use splash_model::qwen4::graph::Model;
 
     use super::*;
 
@@ -238,7 +234,7 @@ mod tests {
             spare: false,
         };
         let guesses: Vec<Guess> = chances.iter().map(guess).collect();
-        worth_trying(&guesses)
+        worth_trying::<Model>(&guesses)
     }
 
     /// Position `p`'s candidate `c` is token `100 p + c`. The first two of the
@@ -259,7 +255,7 @@ mod tests {
     }
 
     fn greedy(close: &[usize], room: usize, spares: bool) -> (Vec<u32>, Tree) {
-        let trial = Trial::greedy(9, &lattice(close), room, spares).unwrap();
+        let trial = Trial::greedy::<Model>(9, &lattice(close), room, spares).unwrap();
         assert!(trial.drawn.is_empty());
         (trial.tokens, trial.tree)
     }
@@ -311,6 +307,10 @@ mod tests {
         let chances = [0.08; 7];
         assert_eq!(tried(&chances[..1]), 0);
         assert_eq!(tried(&chances), 7);
+    }
+
+    fn worth_following(chain: &[Drawn]) -> usize {
+        super::worth_following::<Model>(chain)
     }
 
     /// A chain of tokens drawn with such shares.

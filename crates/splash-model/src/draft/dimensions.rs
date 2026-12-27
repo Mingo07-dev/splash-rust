@@ -9,7 +9,7 @@ use crate::ops::{
     CANDIDATES, CONV_GROUP, CONV_TAPS, DRAFT_HEAD, DRAFT_HEADS, DRAFT_KV_HEADS, DRAFT_ROWS,
     DRAFT_WINDOW, SELECTOR_RANK,
 };
-use crate::qwen4::Dimensions;
+use crate::target::TargetSizes;
 use crate::{ModelError, Result};
 
 const ARCHITECTURE: &str = "DFlash2DraftModel";
@@ -41,7 +41,7 @@ pub struct DraftDimensions {
 
 impl DraftDimensions {
     /// The dimensions of the draft in `folder`, which must fit the target's.
-    pub fn read(folder: &Path, target: &Dimensions) -> Result<Self> {
+    pub fn read(folder: &Path, target: TargetSizes) -> Result<Self> {
         let path = folder.join("config.json");
         let unreadable = |error: String| {
             ModelError::Unsupported(format!("cannot read {}: {error}", path.display()))
@@ -58,7 +58,7 @@ impl DraftDimensions {
         (0..pairs).map(frequency).collect()
     }
 
-    fn from_config(config: &Value, target: &Dimensions) -> Result<Self> {
+    fn from_config(config: &Value, target: TargetSizes) -> Result<Self> {
         let draft = &config["dflash_config"];
         let dims = Self {
             layers: number(config, "num_hidden_layers")?,
@@ -125,7 +125,7 @@ impl DraftDimensions {
         Ok(())
     }
 
-    fn fits(&self, target: &Dimensions) -> Result<()> {
+    fn fits(&self, target: TargetSizes) -> Result<()> {
         let fits = self.hidden == target.hidden
             && self.vocabulary == target.vocabulary
             && self.mask_token < target.vocabulary
@@ -196,7 +196,7 @@ mod tests {
 
     #[test]
     fn a_config_gives_the_dimensions() {
-        let dims = DraftDimensions::from_config(&config(), &QWEN4_35B).unwrap();
+        let dims = DraftDimensions::from_config(&config(), QWEN4_35B.sizes()).unwrap();
         assert_eq!((dims.layers, dims.block, dims.window), (5, 8, 2048));
         assert_eq!(dims.captured_layers, [19, 23, 27, 31, 35]);
         assert_eq!((dims.rope_theta, dims.norm_epsilon), (1e7, 1e-6));
@@ -226,7 +226,7 @@ mod tests {
         ] {
             let mut config = config();
             *config.pointer_mut(at).expect(at) = value;
-            let read = DraftDimensions::from_config(&config, &QWEN4_35B);
+            let read = DraftDimensions::from_config(&config, QWEN4_35B.sizes());
             assert!(read.is_err(), "{at}");
         }
     }

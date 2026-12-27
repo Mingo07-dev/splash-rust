@@ -14,6 +14,7 @@ use common::*;
 use splash_model::qwen4::graph::{Model, States};
 use splash_model::qwen4::kv::MOST_TOKENS;
 use splash_model::reference::argmax;
+use splash_model::target::TargetModel;
 
 /// Tokens of the long context, whose pages take three extents.
 const LONG: u32 = MOST_TOKENS;

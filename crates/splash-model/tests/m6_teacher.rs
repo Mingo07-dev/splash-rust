@@ -19,6 +19,7 @@ use splash_metal::CommandGraph;
 use splash_model::ops::MAX_PROMPT_ROWS;
 use splash_model::qwen4::graph::{Model, States};
 use splash_model::reference::argmax;
+use splash_model::target::TargetModel;
 
 /// The most rows of a prompt, which takes one step.
 const PROMPT_ROWS: usize = 512;

@@ -15,6 +15,7 @@ use splash_gguf::GgufFile;
 use splash_metal::{CommandGraph, Device, Running, SubmitOptions};
 use splash_model::ops::MAX_PROMPT_ROWS;
 use splash_model::qwen4::graph::{Model, States};
+use splash_model::target::TargetModel;
 
 /// Tokens of a prompt, and how many times it is timed.
 const RUNS: [(usize, usize); 4] = [(2048, 5), (8192, 3), (32_768, 2), (131_072, 2)];

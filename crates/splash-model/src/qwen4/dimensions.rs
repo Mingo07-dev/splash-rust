@@ -6,6 +6,7 @@
 use splash_gguf::header::Metadata;
 
 use crate::sampling::Sampling;
+use crate::target::TargetSizes;
 use crate::{ModelError, Result};
 
 #[derive(Clone, Debug, PartialEq)]
@@ -44,6 +45,9 @@ pub struct Dimensions {
     pub ple_heads_per_ngram: u32,
     pub ple_head: u32,
 }
+
+/// What a GGUF of this family names as its `general.architecture`.
+pub const ARCHITECTURE: &str = "qwen4exp";
 
 /// The tokens that end a text: `<|endoftext|>` and `<|im_end|>` (upstream's
 /// `stopTokens` in `runtime/model/Qwen4Exp.hpp`).
@@ -94,8 +98,8 @@ impl Dimensions {
     pub fn from_metadata(metadata: &Metadata) -> Result<Self> {
         let d = QWEN4_35B;
         let arch = metadata.get_str("general.architecture")?;
-        if arch != Some("qwen4exp") {
-            return Err(mismatch("general.architecture", "qwen4exp", arch));
+        if arch != Some(ARCHITECTURE) {
+            return Err(mismatch("general.architecture", ARCHITECTURE, arch));
         }
         // The file counts its MTP layers as blocks.
         let mtp = metadata
@@ -172,6 +176,14 @@ impl Dimensions {
             ));
         }
         Ok(())
+    }
+
+    pub fn sizes(&self) -> TargetSizes {
+        TargetSizes {
+            layers: self.layers,
+            hidden: self.hidden,
+            vocabulary: self.vocabulary,
+        }
     }
 
     pub fn is_full_attention(&self, layer: u32) -> bool {

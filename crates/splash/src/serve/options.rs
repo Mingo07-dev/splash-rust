@@ -1,8 +1,7 @@
 //! The command line of `splash serve`: upstream's, as far as LLMBar uses it.
 
 use std::fmt;
-
-use splash_model::qwen4::kv::MOST_TOKENS;
+use std::num::NonZeroU32;
 
 use crate::generate::number;
 
@@ -56,7 +55,7 @@ impl Options {
                     value()?;
                     projector = true;
                 }
-                "--max-context" => context = context_length(&flag, &value()?)?,
+                "--max-context" => context = number::<NonZeroU32>(&flag, &value()?)?.get(),
                 "--host" => host = value()?,
                 "--port" => port = Some(number(&flag, &value()?)?),
                 "--api-key" => api_key = Some(ApiKey(value()?)),
@@ -80,13 +79,6 @@ impl Options {
                 .or(name)
                 .ok_or("--served-model-name is missing")?,
         })
-    }
-}
-
-fn context_length(flag: &str, text: &str) -> Result<u32, String> {
-    match number(flag, text)? {
-        tokens @ 1..=MOST_TOKENS => Ok(tokens),
-        tokens => Err(format!("{flag} {tokens} is not in 1 to {MOST_TOKENS}")),
     }
 }
 
@@ -167,23 +159,11 @@ mod tests {
     }
 
     #[test]
-    fn the_context_has_a_longest() {
-        for tokens in [1, 524_288] {
-            let options = with(&["--max-context", &tokens.to_string()]);
-            assert_eq!(options.unwrap().context, tokens);
-        }
-    }
-
-    #[test]
     fn options_are_checked() {
         for (args, error) in [
             (
                 ["--max-context", "0"],
-                "--max-context 0 is not in 1 to 524288",
-            ),
-            (
-                ["--max-context", "524289"],
-                "--max-context 524289 is not in 1 to 524288",
+                "--max-context: 0 is not a number it takes",
             ),
             (
                 ["--max-context", "128K"],

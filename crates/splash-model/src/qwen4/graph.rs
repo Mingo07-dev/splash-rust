@@ -71,8 +71,6 @@ pub struct Step {
     pub gdn: GdnRows,
     pub kv: KvStep,
     pub ple: PleStep,
-    /// Whether it leaves its rows in the scratch's captures, if it has them.
-    pub captured: bool,
     tokens: Buffer,
 }
 
@@ -327,7 +325,6 @@ impl<'a> Model<'a> {
                 .ple
                 .step(device, table, lanes, &tokens, block.clone())?,
             tokens: device.buffer_with(&tokens)?,
-            captured: true,
             block,
         })
     }
@@ -352,7 +349,6 @@ impl<'a> Model<'a> {
                 .ple
                 .prefill(device, table, lane, tokens, block.clone())?,
             tokens: device.buffer_with(tokens)?,
-            captured: true,
             block,
         })
     }
@@ -364,14 +360,8 @@ impl<'a> Model<'a> {
         }
     }
 
-    /// The logits of every row of a decode step, or of a prompt's last.
-    pub fn decode(&self, graph: &mut CommandGraph, step: &Step, scratch: &Scratch) -> Result<()> {
-        self.decode_first(graph, step, scratch)?;
-        self.decode_rest(graph, step, scratch)
-    }
-
-    /// What of [`Self::decode`] the GPU can run while [`Self::decode_rest`] is
-    /// put together: the embedding and [`FIRST_LAYERS`].
+    /// What the GPU can run while [`Self::decode_rest`] is put together: the
+    /// embedding and [`FIRST_LAYERS`].
     pub fn decode_first(
         &self,
         graph: &mut CommandGraph,
@@ -442,7 +432,7 @@ impl<'a> Model<'a> {
         let mix = |graph: &mut CommandGraph, table: Option<InputTable<'_>>| {
             let mix = self.mix(&layer.mixer_hyper);
             mix.decode(graph, rows, residual, combines, mixed, table, &scratch.mix)?;
-            if let Some(captures) = scratch.captures.as_ref().filter(|_| step.captured) {
+            if let Some(captures) = &scratch.captures {
                 self.capture(graph, index as u32, mixed, captures, rows);
             }
             Ok::<_, ModelError>(MixerInput {

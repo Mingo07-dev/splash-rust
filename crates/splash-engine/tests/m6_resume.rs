@@ -34,7 +34,7 @@ const COPIED: usize = 8192;
 
 /// The tokens chosen after the `rest` of a prompt, all that `sequence` lacks of
 /// it, and in how many calls.
-fn decode(sequence: &mut Sequence<'_>, rest: &[u32]) -> (Vec<u32>, usize) {
+fn decode(sequence: &mut Sequence<'_, Model<'_>>, rest: &[u32]) -> (Vec<u32>, usize) {
     let (mut tokens, mut calls) = (Vec::new(), 0);
     let feed = |fed: &[u32]| {
         calls += 1;
@@ -49,14 +49,19 @@ fn decode(sequence: &mut Sequence<'_>, rest: &[u32]) -> (Vec<u32>, usize) {
 }
 
 /// Goes on to `prompt` from its first `cached` tokens.
-fn resume(sequence: &mut Sequence<'_>, prompt: &[u32], sampling: Sampling, cached: usize) {
+fn resume(
+    sequence: &mut Sequence<'_, Model<'_>>,
+    prompt: &[u32],
+    sampling: Sampling,
+    cached: usize,
+) {
     let start = Instant::now();
     assert_eq!(sequence.resume(prompt, sampling, SEED).unwrap(), cached);
     println!("resumed in {:.1} ms", start.elapsed().as_secs_f64() * 1e3);
 }
 
 /// Has `prompt` cancelled before its step `steps`, from 0 on.
-fn give_up(sequence: &mut Sequence<'_>, prompt: &[u32], steps: u32) {
+fn give_up(sequence: &mut Sequence<'_, Model<'_>>, prompt: &[u32], steps: u32) {
     let asked = Cell::new(0);
     let cancelled = || asked.replace(asked.get() + 1) == steps;
     let chosen = sequence.feed_unless(prompt, &cancelled).unwrap();
@@ -94,13 +99,13 @@ fn a_used_sequence_chooses_a_new_ones_tokens() {
 }
 
 /// Prompts with nothing in common.
-fn other_prompts<'a>(new: &impl Fn(usize, Sampling) -> Sequence<'a>) {
+fn other_prompts<'a>(new: &impl Fn(usize, Sampling) -> Sequence<'a, Model<'a>>) {
     let long = &common::long()[0].prompt;
     let texts = common::teacher();
     let [first, second] = [&texts[0].0.prompt, &texts[1].0.prompt];
     let room = long.len() + COUNT;
     let mut used = new(room, Sampling::GREEDY);
-    let check = |used: &mut Sequence<'_>, prompt: &[u32], sampling, when: &str| {
+    let check = |used: &mut Sequence<'_, Model<'_>>, prompt: &[u32], sampling, when: &str| {
         resume(used, prompt, sampling, 0);
         let want = decode(&mut new(room, sampling), prompt);
         assert_eq!(decode(used, prompt), want, "{when}");
@@ -120,7 +125,7 @@ fn other_prompts<'a>(new: &impl Fn(usize, Sampling) -> Sequence<'a>) {
 /// Prompts that go on from a copy. One kept at the end of a step gives a new
 /// sequence's very tokens; after a prompt's end the steps are others, and round
 /// otherwise.
-fn prompts_that_begin_alike<'a>(new: &impl Fn(usize, Sampling) -> Sequence<'a>) {
+fn prompts_that_begin_alike<'a>(new: &impl Fn(usize, Sampling) -> Sequence<'a, Model<'a>>) {
     let texts = common::long();
     let whole = [&texts[1].prompt[..], &texts[0].prompt[..2500]].concat();
     let mut edited = whole.clone();

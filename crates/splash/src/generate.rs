@@ -11,12 +11,13 @@ use std::time::Instant;
 use splash_engine::decode::{Finish, Sequence, generate};
 use splash_gguf::GgufFile;
 use splash_metal::Device;
-use splash_model::qwen4::dimensions::{DEFAULT_SAMPLING, STOP_TOKENS};
-use splash_model::qwen4::kv::MOST_TOKENS;
+use splash_model::ModelError;
+use splash_model::draft::Draft;
 use splash_model::sampling::Sampling;
+use splash_model::target::TargetModel;
 use splash_tokenizer::Tokenizer;
 
-use crate::load;
+use crate::load::{self, Family};
 
 /// Where the text to go on from is.
 #[derive(Debug, PartialEq, Eq)]
@@ -38,6 +39,34 @@ impl Prompt {
     }
 }
 
+/// What is asked of the sampling; the rest is as the model's default.
+#[derive(Debug, Default, PartialEq)]
+struct Asked {
+    temperature: Option<f32>,
+    top_p: Option<f32>,
+    top_k: Option<u32>,
+    min_p: Option<f32>,
+    repetition: Option<f32>,
+    presence: Option<f32>,
+    frequency: Option<f32>,
+}
+
+impl Asked {
+    /// The sampling of a model with this `default`.
+    fn or(&self, default: Sampling) -> Result<Sampling, String> {
+        let sampling = Sampling {
+            temperature: self.temperature.unwrap_or(default.temperature),
+            top_p: self.top_p.unwrap_or(default.top_p),
+            top_k: self.top_k.unwrap_or(default.top_k),
+            min_p: self.min_p.unwrap_or(default.min_p),
+            repetition: self.repetition.unwrap_or(default.repetition),
+            presence: self.presence.unwrap_or(default.presence),
+            frequency: self.frequency.unwrap_or(default.frequency),
+        };
+        sampling.requested()
+    }
+}
+
 /// What `splash generate` is asked for.
 #[derive(Debug, PartialEq)]
 pub struct Options {
@@ -48,18 +77,17 @@ pub struct Options {
     max_tokens: usize,
     /// Tokens to make room for; what the request needs if not given.
     context: Option<u32>,
-    sampling: Sampling,
+    sampling: Asked,
     /// Of the random numbers; a random one if not given.
     seed: Option<u64>,
 }
 
 impl Options {
-    /// Reads the flags, each with its value. The last prompt given counts, and
-    /// what is not said of the sampling is the model's default.
+    /// Reads the flags, each with its value. The last prompt given counts.
     pub fn parse(mut args: impl Iterator<Item = String>) -> Result<Self, String> {
         let (mut model, mut draft, mut prompt) = (None, None, None);
         let (mut max_tokens, mut context) = (256, None);
-        let (mut sampling, mut seed) = (DEFAULT_SAMPLING, None);
+        let (mut sampling, mut seed) = (Asked::default(), None);
         while let Some(flag) = args.next() {
             let mut value = || args.next().ok_or(format!("{flag} needs a value"));
             match flag.as_str() {
@@ -69,24 +97,26 @@ impl Options {
                 "--prompt-file" => prompt = Some(Prompt::File(value()?)),
                 "--max-tokens" => max_tokens = number(&flag, &value()?)?,
                 "--context" => context = Some(number(&flag, &value()?)?),
-                "--temperature" => sampling.temperature = number(&flag, &value()?)?,
-                "--top-p" => sampling.top_p = number(&flag, &value()?)?,
-                "--top-k" => sampling.top_k = number(&flag, &value()?)?,
-                "--min-p" => sampling.min_p = number(&flag, &value()?)?,
-                "--repetition-penalty" => sampling.repetition = number(&flag, &value()?)?,
-                "--presence-penalty" => sampling.presence = number(&flag, &value()?)?,
-                "--frequency-penalty" => sampling.frequency = number(&flag, &value()?)?,
+                "--temperature" => sampling.temperature = Some(number(&flag, &value()?)?),
+                "--top-p" => sampling.top_p = Some(number(&flag, &value()?)?),
+                "--top-k" => sampling.top_k = Some(number(&flag, &value()?)?),
+                "--min-p" => sampling.min_p = Some(number(&flag, &value()?)?),
+                "--repetition-penalty" => sampling.repetition = Some(number(&flag, &value()?)?),
+                "--presence-penalty" => sampling.presence = Some(number(&flag, &value()?)?),
+                "--frequency-penalty" => sampling.frequency = Some(number(&flag, &value()?)?),
                 "--seed" => seed = Some(number(&flag, &value()?)?),
                 _ => return Err(format!("unknown option {flag}")),
             }
         }
+        // Whether a value is one it takes does not depend on the model.
+        sampling.or(Sampling::GREEDY)?;
         Ok(Self {
             model: model.ok_or("--model is missing")?,
             draft,
             prompt: prompt.ok_or("--prompt or --prompt-file is missing")?,
             max_tokens,
             context,
-            sampling: sampling.requested()?,
+            sampling,
             seed,
         })
     }
@@ -134,9 +164,20 @@ impl Pending {
     }
 }
 
-/// Writes the text to stdout as it comes, and how fast it came to stderr.
+/// Continues the text with the model asked for, whatever its family.
 pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     let file = GgufFile::open(&options.model)?;
+    match Family::of(&file)? {
+        Family::Qwen4 => go_on(options, &file, load::qwen4),
+    }
+}
+
+/// Writes the text to stdout as it comes, and how fast it came to stderr.
+fn go_on<'a, M: TargetModel>(
+    options: &Options,
+    file: &'a GgufFile,
+    load: impl FnOnce(&Device, &'a GgufFile, Option<&str>) -> Result<(M, Option<Draft>), ModelError>,
+) -> Result<(), Box<dyn Error>> {
     let metadata = &file.header().metadata;
     let tokenizer = Tokenizer::from_metadata(metadata)?;
     let prompt = tokenizer.encode_raw(&options.prompt.read()?);
@@ -147,14 +188,14 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         prompt.len(),
         options.max_tokens,
         options.context,
-        MOST_TOKENS,
+        M::MOST_TOKENS,
     )?;
+    let sampling = options.sampling.or(M::DEFAULT_SAMPLING)?;
 
     let device = Device::new()?;
-    let (model, draft) = load::model(&device, &file, options.draft.as_deref())?;
+    let (model, draft) = load(&device, file, options.draft.as_deref())?;
     let seed = options.seed.unwrap_or_else(load::random_seed);
-    let mut sequence =
-        Sequence::new(&device, &model, room)?.with_sampling(options.sampling, seed)?;
+    let mut sequence = Sequence::new(&device, &model, room)?.with_sampling(sampling, seed)?;
     if let Some(draft) = &draft {
         sequence = sequence.with_draft(draft)?;
     }
@@ -172,7 +213,7 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         steps += 1;
         sequence.feed(tokens)
     };
-    let finish = generate(&prompt, options.max_tokens, &STOP_TOKENS, feed, |token| {
+    let finish = generate(&prompt, options.max_tokens, M::STOP_TOKENS, feed, |token| {
         if count == 0 {
             first = Instant::now();
         }
@@ -193,7 +234,7 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
         Finish::Length => "token limit",
         Finish::Cancelled => "a failed write",
     };
-    let choice = match options.sampling.samples() {
+    let choice = match sampling.samples() {
         true => format!("seed {seed}"),
         false => "greedy".to_owned(),
     };
@@ -222,7 +263,7 @@ mod tests {
             prompt: Prompt::Text("Hi".into()),
             max_tokens: 5,
             context: None,
-            sampling: DEFAULT_SAMPLING,
+            sampling: Asked::default(),
             seed: None,
         };
         let mut args = vec!["--max-tokens", "5", "--prompt", "Hi", "--draft", "d"];
@@ -297,8 +338,31 @@ mod tests {
             presence: 0.5,
             frequency: -0.25,
         };
-        assert_eq!(options.sampling, want);
+        assert_eq!(options.sampling.or(Sampling::GREEDY), Ok(want));
         assert_eq!(options.seed, Some(u64::MAX));
+    }
+
+    #[test]
+    fn what_is_not_asked_of_the_sampling_is_the_models_default() {
+        let default = Sampling {
+            temperature: 0.7,
+            top_p: 0.8,
+            top_k: 40,
+            min_p: 0.05,
+            repetition: 1.1,
+            presence: 0.5,
+            frequency: -0.25,
+        };
+        let sampling = |more: &[&str]| {
+            let least = ["--model", "m", "--prompt", "Hi"];
+            parse(&[&least, more].concat()).unwrap().sampling
+        };
+        assert_eq!(sampling(&[]).or(default), Ok(default));
+        let greedy = Sampling {
+            temperature: 0.0,
+            ..default
+        };
+        assert_eq!(sampling(&["--temperature", "0"]).or(default), Ok(greedy));
     }
 
     #[test]

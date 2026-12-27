@@ -12,5 +12,6 @@ pub mod reference;
 pub mod safetensors;
 pub mod sampling;
 pub mod selection;
+pub mod target;
 
 pub use error::{ModelError, Result};

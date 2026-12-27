@@ -1,0 +1,172 @@
+//! What the engine and a draft use of a model, whatever its family: each one
+//! implements it for its own.
+
+use splash_metal::{Buffer, CommandGraph, Device};
+
+use crate::Result;
+use crate::ops::Tree;
+use crate::sampling::Sampling;
+use crate::selection::RowMode;
+
+/// A model that takes tokens in and leaves logits, whose tokens a draft may
+/// guess.
+pub trait TargetModel {
+    /// What its lanes carry from step to step.
+    type States: TargetStates<Step = Self::Step>;
+    /// A decode step of some lanes, or a part of one's prompt.
+    type Step;
+    /// What the layers of a command graph share, and what they leave.
+    type Scratch: TargetScratch;
+
+    /// The tokens that end a text.
+    const STOP_TOKENS: &'static [u32];
+    /// How tokens are chosen when a request does not say.
+    const DEFAULT_SAMPLING: Sampling;
+    /// The most tokens a lane may hold.
+    const MOST_TOKENS: u32;
+    /// Milliseconds of a cycle that tries 0, 1, ... guesses, as measured.
+    const CYCLE_COSTS: &'static [f32];
+
+    fn sizes(&self) -> TargetSizes;
+
+    /// How the rows of its steps are computed.
+    fn mode(&self) -> RowMode;
+
+    /// Empty states of `lanes` lanes, each for up to `tokens` tokens.
+    fn states(&self, device: &Device, lanes: usize, tokens: u32) -> Result<Self::States>;
+
+    /// Scratch for steps of up to `lanes` lanes of up to `tokens` tokens, and
+    /// `rows` rows in all, or prompts of as many.
+    fn scratch(
+        &self,
+        device: &Device,
+        lanes: usize,
+        rows: u32,
+        tokens: u32,
+    ) -> Result<Self::Scratch>;
+
+    /// Has the steps leave the outputs of `layers` in `scratch`, one of
+    /// [`Self::scratch`] for as many `rows`.
+    fn capturing(
+        &self,
+        device: &Device,
+        scratch: Self::Scratch,
+        layers: &[u32],
+        rows: u32,
+    ) -> Result<Self::Scratch>;
+
+    /// The next step of `lanes`, each of which takes its `tokens`, which follow
+    /// one another as its tree has them: of any other than a chain in
+    /// [`RowMode::Independent`] alone. Until [`TargetStates::accept`], another
+    /// step of a lane replaces this one.
+    fn step_trees(
+        &self,
+        device: &Device,
+        states: &mut Self::States,
+        lanes: &[usize],
+        tokens: &[&[u32]],
+        trees: &[Tree],
+    ) -> Result<Self::Step>;
+
+    /// The next `tokens` of a lane's prompt, as many as the scratch has rows.
+    /// The lane must take one ([`TargetStates::takes_prompt`]). Until
+    /// [`TargetStates::keep_prompt`], another step of the lane replaces this
+    /// one.
+    fn prompt(
+        &self,
+        device: &Device,
+        states: &mut Self::States,
+        lane: usize,
+        tokens: &[u32],
+    ) -> Result<Self::Step>;
+
+    /// The logits of every row of a decode step, or of a prompt's last.
+    fn decode(
+        &self,
+        graph: &mut CommandGraph,
+        step: &Self::Step,
+        scratch: &Self::Scratch,
+    ) -> Result<()> {
+        self.decode_first(graph, step, scratch)?;
+        self.decode_rest(graph, step, scratch)
+    }
+
+    /// What of [`Self::decode`] the GPU can run while [`Self::decode_rest`] is
+    /// put together.
+    fn decode_first(
+        &self,
+        graph: &mut CommandGraph,
+        step: &Self::Step,
+        scratch: &Self::Scratch,
+    ) -> Result<()>;
+
+    /// What comes after [`Self::decode_first`], to the logits.
+    fn decode_rest(
+        &self,
+        graph: &mut CommandGraph,
+        step: &Self::Step,
+        scratch: &Self::Scratch,
+    ) -> Result<()>;
+
+    /// The embedded `tokens`, bf16.
+    fn embed_tokens(&self, graph: &mut CommandGraph, tokens: &Buffer, output: &Buffer, rows: u32);
+}
+
+/// The sizes of a model that a draft must have been made for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TargetSizes {
+    pub layers: u32,
+    pub hidden: u32,
+    pub vocabulary: u32,
+}
+
+/// What the lanes of a [`TargetModel`] carry from step to step.
+pub trait TargetStates {
+    type Step;
+    /// What a lane carries on after some tokens.
+    type Checkpoint;
+
+    /// Tokens the lane has accepted: the position of its next step's first row.
+    fn committed(&self, lane: usize) -> u32;
+
+    /// Empties the lanes, which keep their room. No step may be running.
+    fn reset(&mut self) -> Result<()>;
+
+    /// What brings a lane back to the tokens it holds with [`Self::restore`]:
+    /// not after a decode step, nor while a step is running.
+    fn checkpoint(&self, lane: usize) -> Result<Self::Checkpoint>;
+
+    /// Goes back to a [`Self::checkpoint`] of the lane, which since then has
+    /// taken only tokens after it: going back to one ends those after it. No
+    /// step may be running.
+    fn restore(&mut self, lane: usize, checkpoint: &Self::Checkpoint) -> Result<()>;
+
+    /// Whether the lane takes a [`TargetModel::prompt`]: not after a decode
+    /// step.
+    fn takes_prompt(&self, lane: usize) -> bool;
+
+    /// Goes on from the rows of the last [`TargetModel::prompt`], whose graph
+    /// writes all they leave: it must have been started, and may still run.
+    fn keep_prompt(&mut self, step: &Self::Step);
+
+    /// Keeps rows of each lane of the last step, a bit each: the path to one of
+    /// them. `graph` must run after the step's own and before the next step's.
+    fn accept(
+        &mut self,
+        device: &Device,
+        graph: &mut CommandGraph,
+        step: &Self::Step,
+        paths: &[u32],
+    ) -> Result<()>;
+}
+
+/// What the steps of a [`TargetModel`] leave.
+pub trait TargetScratch {
+    /// f32, a row of the vocabulary for each row of a decode step, or one for
+    /// a prompt's last row.
+    fn logits(&self) -> &Buffer;
+
+    /// bf16, for each row of a step the outputs of the layers it captures one
+    /// after the other: only after [`TargetModel::capturing`].
+    fn captured(&self) -> Option<&Buffer>;
+}
