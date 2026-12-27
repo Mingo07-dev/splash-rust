@@ -5,7 +5,9 @@
 
 ## Next
 
-The builds for objectives 2 and 3 are chosen: Muse Glimmer G1 (Unbound, INT4-Q4_K) and NemoChonk Nano R3 (LiberShift, IQ3_XXS), measures in `.agents/plans/2026-12-25-uncensored-builds/results.md`. Draft port plans: `p9-glimmer.md` and `p8-nemochonk.md` beside the rust-port plan. The user settled the order on 2026-12-27: Glimmer first, NemoChonk decided when it is finished. Its decisions are settled (a trait per family, faster than splash-m1, images included) and its slice 0 is done: the Glimmer references are in `testdata/oracle/glimmer/`, made by the dumps of `scripts/oracle/` with `--family glimmer`. Next: slice 1 of `p9-glimmer.md` (tokenizer, template, Q4_K dequant against them).
+The builds for objectives 2 and 3 are chosen: Muse Glimmer G1 (Unbound, INT4-Q4_K) and NemoChonk Nano R3 (LiberShift, IQ3_XXS), measures in `.agents/plans/2026-12-25-uncensored-builds/results.md`. Draft port plans: `p9-glimmer.md` and `p8-nemochonk.md` beside the rust-port plan. The user settled the order on 2026-12-27: Glimmer first, NemoChonk decided when it is finished. Its decisions are settled (a trait per family, faster than splash-m1, images included) and its slice 0 is done: the Glimmer references are in `testdata/oracle/glimmer/`, made by the dumps of `scripts/oracle/` with `--family glimmer`.
+
+**Autopilot run paused** on 2026-12-27, before any code: the user updates the suite first, then goes on in a new session. The intake is done, nothing is to be asked again: goal (slices 1 to 8, images included), limits and permissions are in `.agents/autopilot/2026-12-27-p9-glimmer/brief.md`. When the user says to go on: `mingo autopilot resume`, read the brief and its `log.md`, then start slice 1 of `p9-glimmer.md` (tokenizer, template, Q4_K dequant against the references). Seen so far: `Tokenizer::from_metadata` (`crates/splash-tokenizer/src/lib.rs`) takes only the `qwen4` pre-tokenizer, so Glimmer's needs its own pattern; the models to copy for the tests are `m6_oracle.rs` there and `m6_dequant_oracle.rs` in `splash-gguf`. The projector for slice 8 is in `~/models/glimmer/mmproj-meta-int4/`, sha256 as published.
 
 ## Goal
 
@@ -36,6 +38,6 @@ Not investigated:
 
 .:
 - Branch: `dev` and `main` at the same commit, both ahead of GitHub (400cacc): pushing is left to the user
-- Uncommitted: nothing
+- Uncommitted: the run folders `2026-12-27-nemochonk-choice` (finished) and `2026-12-27-p9-glimmer` (paused) in `.agents/autopilot/`
 
 reference/ clones: untouched, clean.
