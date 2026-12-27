@@ -108,8 +108,15 @@ impl DraftDimensions {
         stated(config, "tie_word_embeddings", &|v| v == false)?;
         stated(config, "use_sliding_window", &|v| v == true)?;
         stated(config, "layer_types", &all_sliding)?;
+        stated(config, "draft_vocab_size", &|v| *v == target.vocabulary)?;
+        for rotation in [config, &config["rope_parameters"]] {
+            stated(rotation, "partial_rotary_factor", &|v| *v == 1.0)?;
+        }
+        stated(draft, "attention_mode", &|v| v == "gqa")?;
+        stated(draft, "input_embedding_scale", &|v| *v == 1.0)?;
         stated(draft, "output_multiplier", &|v| *v == 1.0)?;
         stated(draft, "final_logit_softcapping", &Value::is_null)?;
+        stated(draft, "valid_vocab_size", &|v| *v == target.vocabulary)?;
         dims.fits(target)?;
         dims.fits_kernels()?;
         Ok(dims)
@@ -241,12 +248,13 @@ mod tests {
             "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 128,
             "intermediate_size": 6144, "rms_norm_eps": 1e-6, "rope_theta": 10_000_000,
             "sliding_window": 2048, "hidden_act": "silu", "attention_bias": false,
-            "is_causal": true,
+            "is_causal": true, "draft_vocab_size": 248_320, "partial_rotary_factor": 1.0,
             "dflash_config": {
                 "block_size": 8, "target_layer_ids": [19, 23, 27, 31, 35],
                 "mask_token_id": 248_077, "conv_kernel_size": 2, "conv_group_size": 16,
                 "selector_rank": 256, "selector_top_k": 16, "output_multiplier": 1.0,
-                "final_logit_softcapping": null,
+                "final_logit_softcapping": null, "attention_mode": "gqa",
+                "input_embedding_scale": 1.0, "valid_vocab_size": 248_320,
             },
         })
     }
@@ -257,7 +265,9 @@ mod tests {
             "hidden_size": 6656, "vocab_size": 202_048, "num_hidden_layers": 5,
             "num_attention_heads": 32, "num_key_value_heads": 8, "head_dim": 128,
             "intermediate_size": 19968, "rms_norm_eps": 1e-5,
-            "rope_parameters": {"rope_theta": 500_000.0, "rope_type": "default"},
+            "rope_parameters": {
+                "rope_theta": 500_000.0, "rope_type": "default", "partial_rotary_factor": 1.0,
+            },
             "sliding_window": 2048, "use_sliding_window": true, "hidden_act": "silu",
             "attention_bias": false, "is_causal": false, "tie_word_embeddings": false,
             "num_target_layers": 52, "layer_types": vec!["sliding_attention"; 5],
@@ -315,6 +325,11 @@ mod tests {
             ("/dflash_config/mask_token_id", json!(248_320)),
             ("/dflash_config/output_multiplier", json!(0.5)),
             ("/dflash_config/final_logit_softcapping", json!(30.0)),
+            ("/dflash_config/attention_mode", json!("mha")),
+            ("/dflash_config/input_embedding_scale", json!(2.0)),
+            ("/dflash_config/valid_vocab_size", json!(248_000)),
+            ("/draft_vocab_size", json!(32_000)),
+            ("/partial_rotary_factor", json!(0.5)),
         ] {
             assert!(
                 changed(config(), at, value, QWEN4_35B.sizes()).is_err(),
@@ -329,6 +344,7 @@ mod tests {
             ("/layer_types", json!("sliding_attention")),
             ("/rope_parameters/rope_type", json!("yarn")),
             ("/rope_parameters/rope_theta", Value::Null),
+            ("/rope_parameters/partial_rotary_factor", json!(0.5)),
             ("/num_key_value_heads", json!(4)),
             ("/quantization_config/quant_method", json!("gptq")),
             ("/quantization_config/bits", json!(8)),

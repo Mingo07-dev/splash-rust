@@ -340,8 +340,9 @@ mod tests {
     #[test]
     fn the_ring_is_dealt_to_more_parts_where_cores_would_wait() {
         let splits = |heads, cores| DraftAttention::new(heads, cores).unwrap().splits;
-        assert_eq!((splits(M6, 32), splits(M6, 16)), (8, 4));
-        assert_eq!((splits(GLIMMER, 32), splits(GLIMMER, 38)), (4, 8));
+        assert_eq!([16, 24, 32].map(|cores| splits(M6, cores)), [4, 8, 8]);
+        let glimmer = [24, 32, 38].map(|cores| splits(GLIMMER, cores));
+        assert_eq!(glimmer, [4, 4, 8]);
     }
 
     #[test]
