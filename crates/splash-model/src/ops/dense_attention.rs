@@ -37,6 +37,9 @@ const SEQUENCE_SPLITS: u32 = 256;
 /// Rows times tokens they see that one dispatch computes of a prompt: macOS
 /// aborts a command that keeps the display waiting.
 const PIECE_PAIRS: u64 = 1 << 23;
+/// Such dispatches in a row before their command buffer ends, for the same
+/// reason.
+const BUFFER_PIECES: usize = 4;
 
 /// Splits of each of the `tiles` tiles that a dispatch computes of a sequence
 /// of `tokens` tokens, its rows with them.
@@ -288,7 +291,10 @@ fn push(
         sequence_rows,
     ];
     let reduce = reduce.map(Buffer::clone).to_vec();
-    for piece in plan.pieces() {
+    for (number, piece) in plan.pieces().enumerate() {
+        if number > 0 && number.is_multiple_of(BUFFER_PIECES) {
+            graph.cut();
+        }
         graph.push(dispatch(
             PipelineKey::new(format!("attention_bf16_split_sgf_kv2_g16_d128{window}")),
             split.clone(),
@@ -500,6 +506,24 @@ mod tests {
             };
             let want = go_on();
             assert!(go_on() == want);
+        }
+
+        #[test]
+        fn a_long_history_ends_command_buffers_between_pieces() {
+            let device = Device::new().unwrap();
+            let mut lane = Lane::new(&device, 34_816, RING_PAGES);
+            let block = || Block::prompt(&device, 2048).unwrap();
+            for _ in 0..16 {
+                let step = lane.states.prefill(&device, 0, block()).unwrap();
+                lane.states.keep_prefill(&step);
+            }
+            let step = lane.states.prefill(&device, 0, block()).unwrap();
+            let (graph, _) = lane.graph(&step);
+            // Pieces of 128 rows of the full layer, the sliding one whole.
+            assert_eq!(
+                device.run(&graph).unwrap().command_buffers,
+                16 / BUFFER_PIECES
+            );
         }
 
         /// Rows after three steps of a prompt, whole and in pieces.
