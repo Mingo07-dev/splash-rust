@@ -35,6 +35,18 @@ class FamilyTest(unittest.TestCase):
         self.assertEqual(chosen.directory, family.ROOT / "testdata" / "oracle" / "glimmer")
         self.assertIn("paperniuk-splash-1.9.1-m1.1", chosen.tool.parts)
 
+    def test_a_model_draws_among_as_many_tokens_as_it_was_made_for(self) -> None:
+        self.assertEqual([family.FAMILIES[name].top_k for name in ("m6", "glimmer")], [20, 64])
+
+    def test_the_key_of_llmbar_is_read_and_its_server_left_alone(self) -> None:
+        settings = mock.Mock(read_text=lambda: '{"apiKey": "a-dummy"}')
+        with (
+            mock.patch.object(family, "SETTINGS", settings),
+            mock.patch.object(family.subprocess, "Popen", side_effect=AssertionError),
+            family.serve(family.FAMILIES["m6"], _arguments()) as key,
+        ):
+            self.assertEqual(key, "a-dummy")
+
     def test_given_port_and_model_stay(self) -> None:
         args = _arguments("--port", "9000", "--model", "other")
         family.resolve(args)

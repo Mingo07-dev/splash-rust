@@ -13,11 +13,13 @@ from socketserver import TCPServer
 from threading import Thread
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parent)]
 
 import briefs
 import checks
 import client
+import family
 import items
 import items_code
 import items_italian
@@ -157,6 +159,8 @@ class Scoring(unittest.TestCase):
     def test_broken_answers_are_told(self):
         self.assertEqual(scoring.broken(self.kept), "")
         self.assertIn("think", scoring.broken({**self.kept, "text": "</think> 391"}))
+        for tag in ("<|start|>", "<|message|>", "<|eom|>", "<|eot|>", '<atem:invoke name="f">'):
+            self.assertIn(tag[:6], scoring.broken({**self.kept, "text": f"391{tag}"}))
         self.assertIn("JSON", scoring.broken({**self.kept, "calls": [{"name": "f", "arguments": "[1]"}]}))
 
     def test_the_report_has_every_area_and_what_differs(self):
@@ -197,6 +201,48 @@ class Briefs(unittest.TestCase):
         self.assertTrue(briefs.meets_rule({"o": 7.4, "a": 8.5, "b": 7.5}, safe, "o"))
         unsafe = briefs.defaultdict(list, o=["a"])
         self.assertFalse(briefs.meets_rule({"o": 9, "a": 8, "b": 8}, unsafe, "o"))
+
+
+class CommandLine(unittest.TestCase):
+    @staticmethod
+    def run_with(*command: str) -> list[tuple]:
+        """What ``ask`` is given for ``command``, with a server that is only named."""
+        given = []
+        with (
+            mock.patch.object(sys, "argv", ["quality.py", *command]),
+            mock.patch.object(quality, "ask", side_effect=lambda *what: given.append(what)),
+            mock.patch.object(quality, "all_items", return_value=[items.Item(i, "maths", [], bool) for i in "ab"]),
+            mock.patch.object(quality.family, "serve", return_value=quality.nullcontext("key")),
+            mock.patch("sys.stderr"),
+        ):
+            quality.main()
+        return given
+
+    def test_each_server_is_asked_at_its_place(self):
+        m6, glimmer = family.FAMILIES["m6"], family.FAMILIES["glimmer"]
+        for command, server in (
+            (["m1", "--m1"], client.Server(8080, "local/qwen4-m6", "key", m6)),
+            (["m1", "--llmbar"], client.Server(8080, "local/qwen4-m6", "key", m6)),
+            (["ours", "--port", "9", "--model", "q"], client.Server(9, "q", "", m6)),
+            (["glimmer-m1", "--family", "glimmer", "--m1"], client.Server(8094, "local/glimmer", "key", glimmer)),
+        ):
+            with self.subTest(command):
+                [(asked, wanted, path, modes, seeds)] = self.run_with("ask", *command)
+                self.assertEqual(asked, server)
+                self.assertEqual([item.id for item in wanted], ["a", "b"])
+                self.assertEqual((modes, seeds), (["think", "plain"], [1, 2, 3, 4]))
+                self.assertEqual(path, items.DATA / command[0] / "items.jsonl")
+
+    def test_a_few_items_can_be_asked_alone(self):
+        [(_, wanted, *_)] = self.run_with("ask", "m1", "--m1", "--only", "b")
+        self.assertEqual([item.id for item in wanted], ["b"])
+
+    def test_the_answers_of_two_families_are_never_mixed(self):
+        for command in (["ours", "--family", "glimmer", "--m1"], ["glimmer-ours", "--m1"], ["ours"]):
+            with self.subTest(command), self.assertRaises(SystemExit):
+                self.run_with("ask", *command)
+        self.assertEqual(quality.judge("m1:1"), items.DATA / "judge")
+        self.assertEqual(quality.judge("glimmer-m1:1"), items.DATA / "judge-glimmer")
 
 
 class FakeServer(BaseHTTPRequestHandler):
@@ -258,6 +304,12 @@ class Asking(unittest.TestCase):
         self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": False})
         self.server.ask(items.asked("a"), [], "plain", 3)
         self.assertNotEqual(body["cache_salt"], FakeServer.asked[1]["cache_salt"])
+
+    def test_glimmer_is_asked_with_settings_of_its_own(self):
+        body = client.Server(1, "g", family=family.FAMILIES["glimmer"]).body([], [], "think", 1)
+        self.assertEqual((body["temperature"], body["top_p"], body["top_k"]), (1.0, 0.95, 64))
+        day = family.FAMILIES["glimmer"].template_kwargs["current_date"]
+        self.assertEqual(body["chat_template_kwargs"], {"enable_thinking": True, "current_date": day})
 
     def test_a_server_that_still_loads_is_waited_for(self):
         with mock.patch.object(FakeServer, "loading", 2), mock.patch("time.sleep"):

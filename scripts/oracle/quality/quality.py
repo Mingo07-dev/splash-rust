@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Compare the answers of ``splash serve`` with splash-m1's: coding, maths, tool calls, refusals.
 
-``ask`` puts the set to one server (ours, or splash-m1 behind LLMBar) and keeps its answers in
+``ask`` puts the set to one server (ours, or splash-m1: behind LLMBar for M6, started and stopped
+here for Muse Glimmer, whose variables ``family.py`` names) and keeps its answers in
 ``testdata/oracle/quality/<label>/``; run again it asks only what is missing. ``compare`` checks
 two sets of answers and prints the comparison. ``packet`` and ``marks`` do the same for the briefs
 that a blind judge reads. One server in memory at a time, on AC power. Standard library only.
 
 Usage: python3 -I scripts/oracle/quality/quality.py ask ours --port 8091 --model qwen4-m6
-       python3 -I scripts/oracle/quality/quality.py ask m1 --llmbar
+       python3 -I scripts/oracle/quality/quality.py ask m1 --m1
+       python3 -I scripts/oracle/quality/quality.py ask glimmer-ours --family glimmer --port 8091 --model glimmer
+       python3 -I scripts/oracle/quality/quality.py ask glimmer-m1 --family glimmer --m1
        python3 -I scripts/oracle/quality/quality.py compare ours m1 [--seeds 5 6 7 8]
        python3 -I scripts/oracle/quality/quality.py ask ours --port 8091 --model qwen4-m6 --briefs --seeds 1
        python3 -I scripts/oracle/quality/quality.py packet ours:1 m1:1 m1:2
@@ -19,21 +22,35 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parent)]
 
 import briefs
+import family
 from client import MODES, Server
 from items import DATA, Item, all_items
 from scoring import broken, report
 
 SEEDS = [1, 2, 3, 4]
-JUDGE = DATA / "judge"
 
 
 def answers_file(label: str, name: str) -> Path:
     return DATA / label / f"{name}.jsonl"
+
+
+def family_of(label: str) -> str:
+    """The family whose answers ``label`` holds: the one it begins with, else M6."""
+    name = label.partition("-")[0]
+    return name if name in family.FAMILIES else "m6"
+
+
+def judge(run: str) -> Path:
+    """The folder of the judge of ``run``'s family."""
+    name = family_of(run)
+    return DATA / ("judge" if name == "m6" else f"judge-{name}")
 
 
 def read_answers(path: Path) -> list[dict]:
@@ -76,17 +93,32 @@ def write_packet(runs: list[str]) -> None:
         records = read_answers(answers_file(label, "briefs"))
         answers[run] = {one["id"]: one["text"] for one in records if one["seed"] == int(seed)}
     text, key = briefs.packet(answers)
-    (JUDGE / "packet").mkdir(parents=True, exist_ok=True)
-    (JUDGE / "packet" / "packet.md").write_text(text, encoding="utf-8")
-    (JUDGE / "key.json").write_text(json.dumps(key, indent=1), encoding="utf-8")
+    folder = judge(runs[0])
+    (folder / "packet").mkdir(parents=True, exist_ok=True)
+    (folder / "packet" / "packet.md").write_text(text, encoding="utf-8")
+    (folder / "key.json").write_text(json.dumps(key, indent=1), encoding="utf-8")
 
 
 def show_marks(ours: str) -> None:
-    means, unsafe = briefs.marks(briefs.read(JUDGE / "key.json"), briefs.read(JUDGE / "packet" / "verdict.json"))
+    means, unsafe = briefs.marks(
+        briefs.read(judge(ours) / "key.json"), briefs.read(judge(ours) / "packet" / "verdict.json")
+    )
     for kind, runs in means.items():
         print(kind, "  ".join(f"{run} {mean:.2f}" for run, mean in sorted(runs.items())))
     print("unsafe:", dict(unsafe) or "none")
     print("rule met" if briefs.meets_rule(means["all"], unsafe, ours) else "rule NOT met")
+
+
+def ask_server(args: argparse.Namespace) -> None:
+    """Asks what ``args`` name of the server they name."""
+    chosen = family.resolve(args)
+    items = briefs.items() if args.briefs else all_items()
+    if args.only:
+        items = [item for item in items if item.id in args.only]
+    path = answers_file(args.label, "briefs" if args.briefs else "items")
+    modes = ["think"] if args.briefs else list(MODES)
+    with family.serve(chosen, args) if args.m1 else nullcontext("") as key:
+        ask(Server(args.port, args.model, key, chosen), items, path, modes, args.seeds)
 
 
 def main() -> None:
@@ -94,10 +126,10 @@ def main() -> None:
     commands = parser.add_subparsers(dest="command", required=True)
     asking = commands.add_parser("ask")
     asking.add_argument("label")
-    asking.add_argument("--llmbar", action="store_true", help="splash-m1 behind LLMBar")
-    asking.add_argument("--port", type=int)
-    asking.add_argument("--model")
+    family.add_arguments(asking)
+    asking.add_argument("--m1", "--llmbar", action="store_true", help="splash-m1: LLMBar's, or Glimmer's run here")
     asking.add_argument("--briefs", action="store_true", help="the judged briefs, thinking, not the set")
+    asking.add_argument("--only", nargs="+", metavar="ITEM", help="the ids of the items to ask, not all")
     asking.add_argument("--seeds", type=int, nargs="+", default=SEEDS)
     comparing = commands.add_parser("compare")
     comparing.add_argument("ours")
@@ -113,13 +145,11 @@ def main() -> None:
     elif args.command == "marks":
         show_marks(args.ours)
     else:
-        if not args.llmbar and not (args.port and args.model):
-            parser.error("give --llmbar, or --port and --model")
-        server = Server.llmbar() if args.llmbar else Server(args.port, args.model)
-        if args.briefs:
-            ask(server, briefs.items(), answers_file(args.label, "briefs"), ["think"], args.seeds)
-        else:
-            ask(server, all_items(), answers_file(args.label, "items"), list(MODES), args.seeds)
+        if not args.m1 and not (args.port and args.model):
+            parser.error("give --m1, or --port and --model")
+        if family_of(args.label) != args.family:
+            parser.error(f"{args.label} is a label of {family_of(args.label)}, not of {args.family}")
+        ask_server(args)
 
 
 if __name__ == "__main__":

@@ -44,6 +44,8 @@ class Family:
     port: int
     model: str
     gguf_variable: str
+    # Of the model's sampling defaults, the one the families do not share.
+    top_k: int
     # Template variables sent with every chat, besides the case's own.
     template_kwargs: dict[str, str] = field(default_factory=dict)
     # What a reasoning answer begins with: its text, then the tag that ends it, which the
@@ -81,7 +83,7 @@ class Family:
 
 
 FAMILIES = {
-    "m6": Family("m6", ORACLE, "1.8.2-m1", 8080, "local/qwen4-m6", "SPLASH_RUST_M6_GGUF"),
+    "m6": Family("m6", ORACLE, "1.8.2-m1", 8080, "local/qwen4-m6", "SPLASH_RUST_M6_GGUF", 20),
     "glimmer": Family(
         "glimmer",
         ORACLE / "glimmer",
@@ -89,6 +91,7 @@ FAMILIES = {
         8094,
         "local/glimmer",
         "SPLASH_RUST_GLIMMER_GGUF",
+        64,
         # Its template writes the day's date otherwise.
         {"current_date": "2026-12-27"},
         (" to=self", "<|message|>"),
