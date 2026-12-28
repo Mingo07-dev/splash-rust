@@ -18,6 +18,7 @@ use crate::engine::Engine;
 use crate::error::ApiError;
 use crate::http::{self, IDLE_TIMEOUT, RequestReader, Response, Timed};
 use crate::log::{self, Log};
+use crate::memory::{self, Memory};
 
 const MOST_CONNECTIONS: usize = 64;
 /// Threads that tell further clients the server is busy; past them a
@@ -55,6 +56,7 @@ struct State {
     chat: Chat,
     engine: Arc<dyn Engine>,
     log: Log,
+    memory: Memory,
     /// The generations the engine took, each known in the log by its number.
     requests: AtomicU64,
 }
@@ -92,6 +94,7 @@ impl Server {
             chat,
             engine,
             log,
+            memory: Memory::new(memory::MOST_BYTES),
             requests: AtomicU64::new(0),
         };
         Ok(Self {

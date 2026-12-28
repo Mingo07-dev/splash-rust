@@ -3,7 +3,8 @@
 //!
 //! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
 //! server/server.py (Apache-2.0; see NOTICE). Changes: an own parser in place
-//! of Python's, UTF-8 bodies only, no chunked or compressed bodies, 32 MiB at most.
+//! of Python's, UTF-8 bodies only, no chunked or compressed bodies, 32 MiB at
+//! most where they hold no pictures, the parsed values counted.
 
 mod events;
 
@@ -12,15 +13,20 @@ use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 use crate::error::ApiError;
+use crate::memory::{Memory, Reserved};
 pub(crate) use events::EventStream;
 
 const MOST_HEAD_BYTES: usize = 64 * 1024;
-/// Several times what the longest context takes with every character escaped.
-const MOST_BODY_BYTES: usize = 32 * 1024 * 1024;
+/// The longest body without pictures: several times what the longest context
+/// takes with every character escaped.
+pub(crate) const MOST_TEXT_BYTES: usize = 32 * 1024 * 1024;
 const MOST_JSON_DEPTH: usize = 128;
+/// What a parsed value counts for beside its text. An array or object that
+/// grew holds room for up to twice its values.
+const VALUE_BYTES: usize = 2 * size_of::<Value>();
 /// How long a client may make no progress; also how long it has for the head.
 pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 /// A body gets `IDLE_TIMEOUT` and the time it takes at this rate.
@@ -51,6 +57,19 @@ impl Head {
         let mut values = self.header_values(name);
         values.next().filter(|_| values.next().is_none())
     }
+}
+
+/// A body announced and let in, with the memory it takes as sent and parsed.
+pub(crate) struct Admitted {
+    length: usize,
+    held: Reserved,
+}
+
+/// The JSON object a request sent.
+#[derive(Debug)]
+pub(crate) struct Body {
+    pub fields: Map<String, Value>,
+    _held: [Reserved; 2],
 }
 
 /// A source of request bytes whose time limit can be moved.
@@ -134,15 +153,24 @@ impl<S: Source> RequestReader<S> {
         Ok(head)
     }
 
-    /// The body of `head`, which must be a JSON object.
-    pub fn json_body(&mut self, head: &Head) -> Result<Value, ApiError> {
-        let length = body_length(head)?;
+    /// Reads and parses the body let in, which must be a JSON object.
+    pub fn json_body(&mut self, admitted: Admitted, memory: &Memory) -> Result<Body, ApiError> {
+        let Admitted { length, held } = admitted;
         let upload = Duration::from_secs((length / UPLOAD_BYTES_PER_SECOND) as u64);
         self.source.allow(IDLE_TIMEOUT + upload);
+        // To the byte: a buffer that grows by itself takes up to twice that.
+        let missing = length.saturating_sub(self.buffered.len());
+        self.buffered.reserve_exact(missing);
         while self.buffered.len() < length {
             self.fill(65_536.min(length - self.buffered.len()))?;
         }
-        parse_object(&self.buffered[..length])
+        // Not kept past the parsing: the answer may be long in coming.
+        let text = std::mem::take(&mut self.buffered);
+        let (fields, values) = parse_object(&text[..length], memory)?;
+        Ok(Body {
+            fields,
+            _held: [held, values],
+        })
     }
 
     /// Appends at most `most` bytes; the end of the stream is an error.
@@ -274,8 +302,23 @@ fn check_framing(head: &Head) -> Result<(), ApiError> {
     Ok(())
 }
 
-/// The length of a JSON body `head` announces, checked before any of it is read.
-pub(crate) fn body_length(head: &Head) -> Result<usize, ApiError> {
+/// Lets in the JSON body `head` announces, of at most `most` bytes, before any
+/// of it is read.
+pub(crate) fn admit_body(head: &Head, most: usize, memory: &Memory) -> Result<Admitted, ApiError> {
+    let length = body_length(head)?;
+    if length > most {
+        return Err(ApiError::new(
+            413,
+            "request_too_large",
+            format!("request body is larger than {most} bytes"),
+        ));
+    }
+    let held = memory.reserve(2 * length, "request body")?;
+    Ok(Admitted { length, held })
+}
+
+/// The length of the JSON body `head` announces.
+fn body_length(head: &Head) -> Result<usize, ApiError> {
     let unsupported = |message| ApiError::new(415, "unsupported_media_type", message);
     let mut encodings = head.header_values("content-encoding");
     let identity = encodings
@@ -295,13 +338,6 @@ pub(crate) fn body_length(head: &Head) -> Result<usize, ApiError> {
     if length == 0 {
         return Err(ApiError::invalid("request body must not be empty"));
     }
-    if length > MOST_BODY_BYTES {
-        return Err(ApiError::new(
-            413,
-            "request_too_large",
-            format!("request body is larger than {MOST_BODY_BYTES} bytes"),
-        ));
-    }
     Ok(length)
 }
 
@@ -311,25 +347,27 @@ fn is_json_type(content_type: &str) -> bool {
     kind == "application/json" || (kind.starts_with("application/") && kind.ends_with("+json"))
 }
 
-fn parse_object(bytes: &[u8]) -> Result<Value, ApiError> {
+/// The object `bytes` write, and the memory its values take beside their text.
+fn parse_object(bytes: &[u8], memory: &Memory) -> Result<(Map<String, Value>, Reserved), ApiError> {
     let invalid = || ApiError::invalid("invalid JSON request body");
-    if nests_past(bytes, MOST_JSON_DEPTH) {
-        return Err(invalid());
-    }
+    let values = count_values(bytes, MOST_JSON_DEPTH).ok_or_else(invalid)?;
+    let held = memory.reserve(values * VALUE_BYTES, "request body")?;
     let mut parser = serde_json::Deserializer::from_slice(bytes);
     // The depth is bounded above; the parser's own bound is one level short.
     parser.disable_recursion_limit();
     let value = Value::deserialize(&mut parser).map_err(|_| invalid())?;
     parser.end().map_err(|_| invalid())?;
-    if !value.is_object() {
-        return Err(ApiError::invalid("request body must be an object"));
+    match value {
+        Value::Object(fields) => Ok((fields, held)),
+        _ => Err(ApiError::invalid("request body must be an object")),
     }
-    Ok(value)
 }
 
-/// Whether arrays and objects nest deeper than `most`, read without recursion.
-fn nests_past(json: &[u8], most: usize) -> bool {
+/// The most values and keys `json` can hold; `None` if its arrays and objects
+/// nest deeper than `most_depth`. Read without recursion.
+fn count_values(json: &[u8], most_depth: usize) -> Option<usize> {
     let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
+    let mut count = 1;
     for &byte in json {
         if in_string {
             in_string = escaped || byte != b'"';
@@ -338,15 +376,19 @@ fn nests_past(json: &[u8], most: usize) -> bool {
         }
         match byte {
             b'"' => in_string = true,
-            b'[' | b'{' => depth += 1,
+            b'[' | b'{' => {
+                depth += 1;
+                count += 1;
+            }
             b']' | b'}' => depth = depth.saturating_sub(1),
+            b',' | b':' => count += 1,
             _ => {}
         }
-        if depth > most {
-            return true;
+        if depth > most_depth {
+            return None;
         }
     }
-    false
+    Some(count)
 }
 
 /// A complete answer: a status and a JSON body.

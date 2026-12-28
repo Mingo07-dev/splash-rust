@@ -13,20 +13,24 @@ fn head_of(text: &str) -> Result<Head, ApiError> {
 }
 
 /// The body of a POST with these header lines and `body` after the head.
-fn body_of(headers: &str, body: &[u8]) -> Result<Value, ApiError> {
+fn body_of(headers: &str, body: &[u8]) -> Result<Body, ApiError> {
+    read_body(headers, body, &Memory::new(1 << 30))
+}
+
+fn read_body(headers: &str, body: &[u8], memory: &Memory) -> Result<Body, ApiError> {
     let mut bytes = format!("POST /tokenize HTTP/1.1\r\n{headers}\r\n").into_bytes();
     bytes.extend_from_slice(body);
     let mut reader = RequestReader::new(Cursor::new(bytes));
     let head = reader.head()?;
-    reader.json_body(&head)
+    reader.json_body(admit_body(&head, MOST_TEXT_BYTES, memory)?, memory)
 }
 
-fn json_post(body: &[u8]) -> Result<Value, ApiError> {
-    let headers = format!(
-        "Content-Type: application/json\r\nContent-Length: {}\r\n",
-        body.len()
-    );
-    body_of(&headers, body)
+fn json_post(body: &[u8]) -> Result<Body, ApiError> {
+    body_of(&json_headers(body.len()), body)
+}
+
+fn json_headers(length: usize) -> String {
+    format!("Content-Type: application/json\r\nContent-Length: {length}\r\n")
 }
 
 fn status<T: std::fmt::Debug>(result: Result<T, ApiError>) -> u16 {
@@ -80,7 +84,7 @@ fn a_head_past_64_kib_is_refused() {
 
 #[test]
 fn a_json_object_body_is_read() {
-    assert_eq!(json_post(br#"{"a":1}"#).unwrap()["a"], 1);
+    assert_eq!(json_post(br#"{"a":1}"#).unwrap().fields["a"], 1);
     let headers = "content-type: application/vnd.x+json; charset=utf-8\r\ncontent-length: 2\r\n";
     assert!(body_of(headers, b"{}").is_ok());
 }
@@ -114,6 +118,32 @@ fn a_body_that_is_not_a_json_object_is_refused() {
     for body in [&b"{"[..], b"{} {}", b"[1]", b"1", b"{\"a\":NaN}", b"\xff"] {
         assert_eq!(status(json_post(body)), 400, "{body:?}");
     }
+}
+
+#[test]
+fn a_body_takes_twice_its_length_and_the_room_of_its_values() {
+    let left = |memory: &Memory, bytes| {
+        memory.reserve(bytes, "test").is_ok() && memory.reserve(bytes + 1, "test").is_err()
+    };
+    let body = br#"{"a":["b,[:",1]}"#;
+    let headers = json_headers(body.len());
+    // Two containers, a key, two values.
+    let taken = 2 * body.len() + 5 * VALUE_BYTES;
+    let memory = Memory::new(taken + 10);
+    let read = read_body(&headers, body, &memory).unwrap();
+    assert!(left(&memory, 10));
+    let refused = read_body(&headers, body, &memory).unwrap_err();
+    assert_eq!((refused.status, refused.code), (503, "frontend_overloaded"));
+    assert_eq!(
+        refused.message,
+        "request body capacity is exhausted; retry shortly"
+    );
+    drop(read);
+    assert!(left(&memory, taken + 10));
+    // Its text fits, but not its values.
+    let memory = Memory::new(taken - 1);
+    assert_eq!(status(read_body(&headers, body, &memory)), 503);
+    assert!(left(&memory, taken - 1));
 }
 
 #[test]

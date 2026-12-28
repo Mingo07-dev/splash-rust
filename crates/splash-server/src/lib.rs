@@ -11,6 +11,7 @@ mod error;
 mod fields;
 mod http;
 mod log;
+mod memory;
 pub mod output;
 mod server;
 #[cfg(test)]

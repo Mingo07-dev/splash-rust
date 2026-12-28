@@ -13,7 +13,7 @@ use super::request::Request;
 use super::{State, generation};
 use crate::answer::Kind;
 use crate::error::ApiError;
-use crate::http::{self, Head, RequestReader, Response, Source};
+use crate::http::{self, Body, Head, RequestReader, Response, Source};
 
 enum Route<'a> {
     Health,
@@ -71,14 +71,14 @@ pub(super) fn answer(
             ..refusal.into()
         }));
     }
-    let mut body = || read_body(head, reader, client);
+    let mut body = || read_body(state, head, reader, client);
     Ok(Some(match route {
         Route::Health => readiness(state, "ok"),
         Route::Ready => readiness(state, "ready"),
         Route::Models => Response::ok(json!({"object": "list", "data": [model(state)]})),
         Route::Model(name) => one_model(state, name)?,
-        Route::Tokenize => tokenize(state, &body()?)?,
-        Route::ApplyTemplate => apply_template(state, &body()?)?,
+        Route::Tokenize => tokenize(state, &body()?.fields)?,
+        Route::ApplyTemplate => apply_template(state, &body()?.fields)?,
         Route::Chat => return complete(state, Kind::Chat, body()?, client),
         Route::Text => return complete(state, Kind::Text, body()?, client),
     }))
@@ -89,7 +89,7 @@ pub(super) fn answer(
 fn complete(
     state: &State,
     kind: Kind,
-    body: Map<String, Value>,
+    body: Body,
     client: &TcpStream,
 ) -> Result<Option<Response>, ApiError> {
     match generate(state, kind, body, Client::new(client)) {
@@ -103,30 +103,29 @@ fn complete(
 fn generate(
     state: &State,
     kind: Kind,
-    body: Map<String, Value>,
+    body: Body,
     mut client: Client,
 ) -> Result<Option<Response>, Interruption> {
-    check_model(state, &body)?;
-    let request = Request::read(kind, &state.chat, state.engine.context_length(), &body)?;
+    check_model(state, &body.fields)?;
+    let context = state.engine.context_length();
+    let request = Request::read(kind, &state.chat, context, &body.fields)?;
     drop(body);
     client.waits(request.generation.timeout);
     generation::run(state, request, client)
 }
 
-/// The JSON object of a request that names the model served, or none.
+/// The JSON object a request sent.
 fn read_body(
+    state: &State,
     head: &Head,
     reader: &mut RequestReader<impl Source>,
     mut client: &TcpStream,
-) -> Result<Map<String, Value>, ApiError> {
+) -> Result<Body, ApiError> {
     // A body that will be refused is not asked for.
-    http::body_length(head)?;
+    let admitted = http::admit_body(head, http::MOST_TEXT_BYTES, &state.memory)?;
     // Where the invitation cannot be sent, the read says what went wrong.
     let _ = http::invite_body(head, &mut client);
-    match reader.json_body(head)? {
-        Value::Object(body) => Ok(body),
-        _ => Err(ApiError::invalid("request body must be an object")),
-    }
+    reader.json_body(admitted, &state.memory)
 }
 
 fn readiness(state: &State, ready: &str) -> Response {
