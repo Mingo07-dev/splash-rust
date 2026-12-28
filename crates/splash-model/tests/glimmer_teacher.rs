@@ -30,7 +30,7 @@ const LOGIT_ERROR: f64 = 1e-4;
 const APART_ERROR: f64 = 0.1;
 /// The most that the oracle's best token may lead by in a row where such steps
 /// have another (0.132 when measured, in 24 of 5,028 rows).
-const NEAR_TIE: f32 = 0.25;
+const NEAR_TIE: f32 = 0.15;
 
 /// The long texts, by the tokens before their last row.
 const LONG_TEXTS: [&str; 4] = ["end_4096", "end_8192", "end_32768", "end_131072"];
