@@ -23,13 +23,19 @@ const CYCLE_COSTS: [f32; DRAFT_ROWS as usize] =
 /// Layers of a step the GPU starts on while the others are put together.
 const FIRST_LAYERS: usize = 2;
 
-impl DraftTarget for Model {
+impl DraftTarget for Model<'_> {
     fn sizes(&self) -> TargetSizes {
         self.dims.sizes()
     }
 
-    fn embed_tokens(&self, graph: &mut CommandGraph, tokens: &Buffer, output: &Buffer, rows: u32) {
-        self.embed_tokens(graph, tokens, output, rows);
+    fn embed_tokens(
+        &self,
+        graph: &mut CommandGraph,
+        device: &Device,
+        tokens: &[u32],
+        output: &Buffer,
+    ) -> Result<()> {
+        self.embed_tokens(graph, device, tokens, output)
     }
 
     fn inverse_frequencies(&self, theta: f32, pairs: u32) -> Vec<f32> {
@@ -41,7 +47,7 @@ impl DraftTarget for Model {
     }
 }
 
-impl TargetModel for Model {
+impl TargetModel for Model<'_> {
     type States = KvStates;
     type Step = Step;
     type Scratch = Scratch;
@@ -99,7 +105,7 @@ impl TargetModel for Model {
         check_tokens(&tokens, self.dims.vocabulary)?;
         Ok(Step {
             kv: states.step(device, lanes, block.clone())?,
-            tokens: device.buffer_with(&tokens)?,
+            tokens: self.embedding.rows(device, &tokens)?,
             block,
         })
     }
@@ -115,7 +121,7 @@ impl TargetModel for Model {
         let block = Block::prompt(device, tokens.len() as u32)?;
         Ok(Step {
             kv: states.prefill(device, lane, block.clone())?,
-            tokens: device.buffer_with(tokens)?,
+            tokens: self.embedding.rows(device, tokens)?,
             block,
         })
     }

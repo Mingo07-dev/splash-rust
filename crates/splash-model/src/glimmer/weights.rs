@@ -3,14 +3,18 @@
 //! Translated in part from paperniuk/splash 1.9.1-m1.1 (353ce8f3),
 //! runtime/model/MuseGlimmerGguf.cpp and GgufPreparation.cpp (Apache-2.0; see
 //! NOTICE). Changes: the gate rows of each query head follow its query rows,
-//! as the attention kernels here read them, not those of every head.
+//! as the attention kernels here read them, not those of every head; the
+//! embedding's rows are copied from the mapped file as steps need them, never
+//! the table.
 
-use splash_gguf::{GgufFile, TensorType};
-use splash_metal::{Buffer, Device};
+use splash_gguf::{GgufFile, TensorType, prefetch};
+use splash_metal::{Buffer, Device, Storage};
 
 use super::Dimensions;
 use crate::Result;
-use crate::planes::{Floats, MlpWeights, Order, Planes, RowRange, TensorLoader, unloadable};
+use crate::planes::{
+    Floats, MlpWeights, Order, Planes, RowRange, TensorLoader, tensor_of, unloadable,
+};
 
 #[derive(Clone, Debug)]
 pub struct AttentionWeights {
@@ -35,12 +39,55 @@ pub struct LayerWeights {
 }
 
 #[derive(Clone, Debug)]
-pub struct EmbeddingWeights {
-    /// The table's Q4_K rows as stored.
-    pub tokens: Buffer,
+pub struct EmbeddingWeights<'a> {
+    /// The table, 756 MB, left in the mapped file.
+    table: &'a [u8],
+    row_bytes: usize,
     /// The norm its rows pass before the first layer: ones, as it has no
     /// weights.
     pub norm: Floats,
+}
+
+/// The embedding table's rows of some tokens.
+#[derive(Clone, Debug)]
+pub struct TokenRows {
+    /// Q4_K rows as stored, one a token.
+    pub table: Buffer,
+    /// Which of them is each token's: u32.
+    pub places: Buffer,
+    pub count: u32,
+}
+
+impl<'a> EmbeddingWeights<'a> {
+    pub fn open(device: &Device, file: &'a GgufFile, dims: &Dimensions) -> Result<Self> {
+        let tensor = tensor_of(file, "token_embd.weight", dims.vocabulary, dims.hidden)?;
+        if tensor.dtype != TensorType::Q4_K {
+            return Err(unloadable(&tensor, "embedding rows"));
+        }
+        Ok(Self {
+            table: tensor.bytes,
+            row_bytes: tensor.bytes.len() / dims.vocabulary as usize,
+            norm: Floats::row(device, &vec![1.0; dims.hidden as usize])?,
+        })
+    }
+
+    /// The rows of `tokens`, all of the vocabulary. Some may still be on the
+    /// disk, so all are asked for before the first is read.
+    pub fn rows(&self, device: &Device, tokens: &[u32]) -> Result<TokenRows> {
+        let row_bytes = self.row_bytes;
+        let row = |&token: &u32| &self.table[token as usize * row_bytes..][..row_bytes];
+        tokens.iter().map(row).for_each(prefetch);
+        let table = device.buffer(tokens.len() * row_bytes, Storage::Shared)?;
+        for (place, row) in tokens.iter().map(row).enumerate() {
+            table.view(place * row_bytes, row_bytes)?.write(row)?;
+        }
+        let count = tokens.len() as u32;
+        Ok(TokenRows {
+            table,
+            places: device.buffer_with(&(0..count).collect::<Vec<_>>())?,
+            count,
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -59,21 +106,6 @@ impl<'a> WeightLoader<'a> {
     pub fn new(device: &'a Device, file: &'a GgufFile, dims: &'a Dimensions) -> Self {
         let tensors = TensorLoader { device, file };
         Self { tensors, dims }
-    }
-
-    pub fn embedding(&self) -> Result<EmbeddingWeights> {
-        let d = self.dims;
-        let device = self.tensors.device;
-        let tensor = self
-            .tensors
-            .tensor("token_embd.weight", d.vocabulary, d.hidden)?;
-        if tensor.dtype != TensorType::Q4_K {
-            return Err(unloadable(&tensor, "embedding rows"));
-        }
-        Ok(EmbeddingWeights {
-            tokens: device.buffer_with(tensor.bytes)?,
-            norm: Floats::row(device, &vec![1.0; d.hidden as usize])?,
-        })
     }
 
     pub fn head(&self) -> Result<HeadWeights> {

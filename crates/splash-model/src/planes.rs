@@ -328,25 +328,34 @@ impl<'a> TensorLoader<'a> {
         Ok(dequantize_to_vec(tensor.dtype, &native.concat())?)
     }
 
-    /// The tensor `name`, which holds `rows` rows of `columns` values.
+    /// [`tensor_of`] the file.
     pub fn tensor(&self, name: &str, rows: u32, columns: u32) -> Result<TensorView<'a>> {
-        let tensor = self
-            .file
-            .tensor(name)
-            .ok_or_else(|| ModelError::MissingTensor(name.to_owned()))?;
-        let elements: u64 = tensor.dims.iter().product();
-        // A block spans the first dimension, so blocks only divide into rows
-        // of that length.
-        let whole_rows = tensor.dtype.block_size() == 1 || tensor.dims[0] == u64::from(columns);
-        if elements != u64::from(rows) * u64::from(columns) || !whole_rows {
-            return Err(ModelError::Shape {
-                name: name.to_owned(),
-                expected: format!("{rows} x {columns}"),
-                found: format!("{:?}", tensor.dims),
-            });
-        }
-        Ok(tensor)
+        tensor_of(self.file, name, rows, columns)
     }
+}
+
+/// The tensor `name` of `file`, which holds `rows` rows of `columns` values.
+pub(crate) fn tensor_of<'a>(
+    file: &'a GgufFile,
+    name: &str,
+    rows: u32,
+    columns: u32,
+) -> Result<TensorView<'a>> {
+    let tensor = file
+        .tensor(name)
+        .ok_or_else(|| ModelError::MissingTensor(name.to_owned()))?;
+    let elements: u64 = tensor.dims.iter().product();
+    // A block spans the first dimension, so blocks only divide into rows of
+    // that length.
+    let whole_rows = tensor.dtype.block_size() == 1 || tensor.dims[0] == u64::from(columns);
+    if elements != u64::from(rows) * u64::from(columns) || !whole_rows {
+        return Err(ModelError::Shape {
+            name: name.to_owned(),
+            expected: format!("{rows} x {columns}"),
+            found: format!("{:?}", tensor.dims),
+        });
+    }
+    Ok(tensor)
 }
 
 /// `GgufRepackParams` (abi/GgufRepack.h).

@@ -16,29 +16,41 @@ use std::path::PathBuf;
 use common::draft::{STARTS, Upstream, assert_agrees, propose};
 use common::glimmer::{Glimmer, HIDDEN};
 use common::ids_of;
-use splash_metal::{Buffer, CommandGraph};
+use splash_metal::{Buffer, CommandGraph, Device};
+use splash_model::Result;
 use splash_model::draft::Draft;
 use splash_model::glimmer::dimensions::{GLIMMER_30B, inverse_frequencies};
-use splash_model::glimmer::weights::{EmbeddingWeights, HeadWeights};
+use splash_model::glimmer::weights::{EmbeddingWeights, HeadWeights, TokenRows};
 use splash_model::ops::{MAX_PROMPT_ROWS, embed_q4_k};
 use splash_model::planes::Planes;
 use splash_model::target::{DraftTarget, TargetSizes};
 
 /// What the draft shares with its target, without the layers between.
-struct Ends {
-    embedding: EmbeddingWeights,
+struct Ends<'a> {
+    embedding: EmbeddingWeights<'a>,
     head: HeadWeights,
 }
 
-impl DraftTarget for Ends {
+impl DraftTarget for Ends<'_> {
     fn sizes(&self) -> TargetSizes {
         GLIMMER_30B.sizes()
     }
 
-    fn embed_tokens(&self, graph: &mut CommandGraph, tokens: &Buffer, output: &Buffer, rows: u32) {
-        let (table, sizes) = (&self.embedding.tokens, self.sizes());
-        let (vocabulary, hidden) = (sizes.vocabulary, sizes.hidden);
-        embed_q4_k(graph, tokens, table, output, rows, vocabulary, hidden);
+    fn embed_tokens(
+        &self,
+        graph: &mut CommandGraph,
+        device: &Device,
+        tokens: &[u32],
+        output: &Buffer,
+    ) -> Result<()> {
+        let TokenRows {
+            table,
+            places,
+            count,
+        } = &self.embedding.rows(device, tokens)?;
+        let hidden = GLIMMER_30B.hidden;
+        embed_q4_k(graph, places, table, output, *count, *count, hidden);
+        Ok(())
     }
 
     fn inverse_frequencies(&self, theta: f32, pairs: u32) -> Vec<f32> {
@@ -58,7 +70,7 @@ fn the_draft_proposes_upstreams_tokens() {
     let folder = std::env::var("SPLASH_RUST_GLIMMER_DRAFT").expect("set SPLASH_RUST_GLIMMER_DRAFT");
     let loader = glimmer.loader();
     let target = Ends {
-        embedding: loader.embedding().unwrap(),
+        embedding: EmbeddingWeights::open(device, &glimmer.file, &GLIMMER_30B).unwrap(),
         head: loader.head().unwrap(),
     };
     let draft = Draft::load(device, &PathBuf::from(folder), &glimmer.file, &target).unwrap();

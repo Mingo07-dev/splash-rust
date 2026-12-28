@@ -11,7 +11,7 @@ use splash_metal::{Buffer, CommandGraph, Device};
 use super::Dimensions;
 use super::kv::{KvStates, KvStep, LayerKind};
 use super::layer::{Layer, LayerScratch, Projection, Reader};
-use super::weights::{EmbeddingWeights, HeadWeights, LayerWeights, WeightLoader};
+use super::weights::{EmbeddingWeights, HeadWeights, LayerWeights, TokenRows, WeightLoader};
 use crate::Result;
 use crate::ops::{
     Block, LinearOps, LogitFinish, MAX_BLOCK_ROWS, RowsAt, StreamRows, Target, copy_stream_rows,
@@ -21,13 +21,13 @@ use crate::scratch::Rows;
 use crate::selection::RowMode;
 
 #[derive(Debug)]
-pub struct Model {
+pub struct Model<'a> {
     pub dims: Dimensions,
     pub layers: Vec<LayerWeights>,
     pub head: HeadWeights,
     /// Of the steps, their scratch and their graphs alike.
     pub mode: RowMode,
-    embedding: EmbeddingWeights,
+    pub(super) embedding: EmbeddingWeights<'a>,
     cores: u32,
 }
 
@@ -36,7 +36,7 @@ pub struct Model {
 pub struct Step {
     pub block: Block,
     pub kv: KvStep,
-    pub(super) tokens: Buffer,
+    pub(super) tokens: TokenRows,
 }
 
 /// The streams after some layers, kept for a draft.
@@ -65,8 +65,8 @@ impl Scratch {
     }
 }
 
-impl Model {
-    pub fn load(device: &Device, file: &GgufFile) -> Result<Self> {
+impl<'a> Model<'a> {
+    pub fn load(device: &Device, file: &'a GgufFile) -> Result<Self> {
         let dims = Dimensions::from_metadata(&file.header().metadata)?;
         let loader = WeightLoader::new(device, file, &dims);
         Ok(Self {
@@ -75,7 +75,7 @@ impl Model {
                 .collect::<Result<_>>()?,
             head: loader.head()?,
             mode: RowMode::default(),
-            embedding: loader.embedding()?,
+            embedding: EmbeddingWeights::open(device, file, &dims)?,
             cores: device.capabilities().gpu_cores,
             dims,
         })
@@ -121,17 +121,17 @@ impl Model {
     /// takes it, and the tables the layers with a window share.
     pub fn embed(&self, graph: &mut CommandGraph, step: &Step, scratch: &Scratch) -> Result<()> {
         let stream = scratch.layers.stream(&self.dims, step.block.rows());
-        let (weights, dims) = (&self.embedding, &self.dims);
+        let tokens = &step.tokens;
         embed_q4_k_f32(
             graph,
-            &step.tokens,
-            &weights.tokens,
+            &tokens.places,
+            &tokens.table,
             stream.buffer,
             stream.rows,
-            dims.vocabulary,
-            dims.hidden,
+            tokens.count,
+            self.dims.hidden,
         );
-        norm_tokens(graph, stream, &weights.norm.buffer);
+        norm_tokens(graph, stream, &self.embedding.norm.buffer);
         step.kv.rope_tables(graph);
         self.layer(0)
             .reader()
@@ -143,13 +143,25 @@ impl Model {
     pub fn embed_tokens(
         &self,
         graph: &mut CommandGraph,
-        tokens: &Buffer,
+        device: &Device,
+        tokens: &[u32],
         output: &Buffer,
-        rows: u32,
-    ) {
-        let (weights, dims) = (&self.embedding.tokens, &self.dims);
-        let (vocabulary, hidden) = (dims.vocabulary, dims.hidden);
-        embed_q4_k(graph, tokens, weights, output, rows, vocabulary, hidden);
+    ) -> Result<()> {
+        let TokenRows {
+            table,
+            places,
+            count,
+        } = &self.embedding.rows(device, tokens)?;
+        embed_q4_k(
+            graph,
+            places,
+            table,
+            output,
+            *count,
+            *count,
+            self.dims.hidden,
+        );
+        Ok(())
     }
 
     /// Runs a layer after the one before it. The last one of a decode step

@@ -283,8 +283,7 @@ impl Draft {
     ) -> Result<()> {
         let mut tokens = [self.dims.mask_token; DRAFT_ROWS as usize];
         tokens[0] = anchor;
-        let tokens = device.buffer_with(&tokens)?;
-        target.embed_tokens(graph, &tokens, &scratch.hidden, DRAFT_ROWS);
+        target.embed_tokens(graph, device, &tokens, &scratch.hidden)?;
         let tables = self.tables(graph, device, context.length, DRAFT_ROWS)?;
         for (layer, ring) in self.weights.layers.iter().zip(&context.rings) {
             let rotation = tables.rotation();

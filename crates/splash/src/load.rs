@@ -50,11 +50,11 @@ pub fn qwen4<'a>(
 }
 
 /// The same of the Muse Glimmer model in `file`.
-pub fn glimmer(
+pub fn glimmer<'a>(
     device: &Device,
-    file: &GgufFile,
+    file: &'a GgufFile,
     draft: Option<&str>,
-) -> Result<(Glimmer, Option<Draft>)> {
+) -> Result<(Glimmer<'a>, Option<Draft>)> {
     let mut model = Glimmer::load(device, file)?;
     model.mode = RowMode::Independent;
     let draft = draft_of(device, file, &model, draft)?;

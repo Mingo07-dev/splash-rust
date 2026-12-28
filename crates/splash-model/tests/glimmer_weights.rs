@@ -17,7 +17,7 @@ use splash_metal::CommandGraph;
 use splash_model::float::bf16_round;
 use splash_model::glimmer::Dimensions;
 use splash_model::glimmer::dimensions::GLIMMER_30B;
-use splash_model::glimmer::weights::LayerWeights;
+use splash_model::glimmer::weights::{EmbeddingWeights, LayerWeights};
 use splash_model::ops::{embed_q4_k, embed_q4_k_f32};
 use splash_model::planes::{Floats, Planes};
 use splash_model::reference;
@@ -146,21 +146,21 @@ fn the_file_has_the_models_dimensions() {
 #[ignore = "needs a Muse Glimmer GGUF (SPLASH_RUST_GLIMMER_GGUF)"]
 fn embedding_rows_are_the_stored_rows() {
     let glimmer = Glimmer::open();
-    let weights = glimmer.loader().embedding().unwrap();
+    let weights = EmbeddingWeights::open(&glimmer.device, &glimmer.file, &GLIMMER_30B).unwrap();
     let ones: Vec<f32> = weights.norm.buffer.read().unwrap();
     assert_eq!(ones, vec![1.0; HIDDEN]);
 
     let tokens = [0u32, 1, 1234, 100_000, 202_047];
     let count = tokens.len() * HIDDEN;
     let device = &glimmer.device;
-    let ids = device.buffer_with(&tokens).unwrap();
     let wide = device.buffer_with(&vec![f32::NAN; count]).unwrap();
     let narrow = device.buffer_with(&vec![0x7FC0u16; count]).unwrap();
-    let (rows, vocabulary) = (tokens.len() as u32, GLIMMER_30B.vocabulary);
+    let rows = weights.rows(device, &tokens).unwrap();
+    let (places, table, count) = (&rows.places, &rows.table, rows.count);
     let mut graph = CommandGraph::new();
-    let (table, hidden) = (&weights.tokens, GLIMMER_30B.hidden);
-    embed_q4_k_f32(&mut graph, &ids, table, &wide, rows, vocabulary, hidden);
-    embed_q4_k(&mut graph, &ids, table, &narrow, rows, vocabulary, hidden);
+    let hidden = GLIMMER_30B.hidden;
+    embed_q4_k_f32(&mut graph, places, table, &wide, count, count, hidden);
+    embed_q4_k(&mut graph, places, table, &narrow, count, count, hidden);
     device.run(&graph).unwrap();
     let rows = tokens.iter().map(|&token| token as usize);
     let want = stored(&glimmer.file, "token_embd.weight", HIDDEN, rows);

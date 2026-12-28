@@ -24,8 +24,16 @@ impl DraftTarget for Model<'_> {
         self.dims.sizes()
     }
 
-    fn embed_tokens(&self, graph: &mut CommandGraph, tokens: &Buffer, output: &Buffer, rows: u32) {
-        self.embed_tokens(graph, tokens, output, rows);
+    fn embed_tokens(
+        &self,
+        graph: &mut CommandGraph,
+        device: &Device,
+        tokens: &[u32],
+        output: &Buffer,
+    ) -> Result<()> {
+        let rows = tokens.len() as u32;
+        self.embed_tokens(graph, &device.buffer_with(tokens)?, output, rows);
+        Ok(())
     }
 
     fn inverse_frequencies(&self, theta: f32, pairs: u32) -> Vec<f32> {

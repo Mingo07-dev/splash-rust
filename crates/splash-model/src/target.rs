@@ -16,7 +16,13 @@ pub trait DraftTarget {
     fn sizes(&self) -> TargetSizes;
 
     /// The embedded `tokens`, bf16.
-    fn embed_tokens(&self, graph: &mut CommandGraph, tokens: &Buffer, output: &Buffer, rows: u32);
+    fn embed_tokens(
+        &self,
+        graph: &mut CommandGraph,
+        device: &Device,
+        tokens: &[u32],
+        output: &Buffer,
+    ) -> Result<()>;
 
     /// The inverse frequency of each of `pairs` rotated pairs of base `theta`,
     /// by the roundings of the family's upstream.

@@ -155,14 +155,14 @@ pub fn glimmer() -> GgufFile {
 }
 
 /// Glimmer, as it decodes one sequence.
-pub fn load_glimmer(device: &Device, file: &GgufFile) -> Glimmer {
+pub fn load_glimmer<'a>(device: &Device, file: &'a GgufFile) -> Glimmer<'a> {
     let mut model = Glimmer::load(device, file).unwrap();
     model.mode = RowMode::Independent;
     model
 }
 
 /// Glimmer's draft, made for `model`, the one in `file`.
-pub fn glimmer_draft(device: &Device, file: &GgufFile, model: &Glimmer) -> Draft {
+pub fn glimmer_draft(device: &Device, file: &GgufFile, model: &Glimmer<'_>) -> Draft {
     let folder = std::env::var("SPLASH_RUST_GLIMMER_DRAFT").expect("set SPLASH_RUST_GLIMMER_DRAFT");
     Draft::load(device, Path::new(&folder), file, model).unwrap()
 }

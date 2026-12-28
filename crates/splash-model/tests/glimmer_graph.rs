@@ -40,7 +40,7 @@ const LAYER_ERROR: f32 = 5e-3;
 /// The reference of the first layers of a model, for the tokens of one lane.
 struct Chain<'a> {
     glimmer: &'a Glimmer,
-    model: &'a Model,
+    model: &'a Model<'a>,
     attention: Vec<(GlimmerAttention, AttentionHistory)>,
 }
 
