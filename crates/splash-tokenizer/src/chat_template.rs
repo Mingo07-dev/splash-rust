@@ -29,6 +29,12 @@ const GENERATION_TAG_PATTERN: &str = r"\{%(-?)\s*(end)?generation\s*(-?)%\}";
 /// The most bytes a date a template asks for may take.
 const MOST_DATE_BYTES: usize = 256;
 
+/// The most work of one rendering, about one an instruction: some 10 s. Muse
+/// Glimmer's template goes over all messages again for each tool's result: this
+/// allows about 3,000 calls, more than fit in its context, and keeps a request
+/// with many more from holding a thread for hours.
+const MOST_WORK: u64 = 500_000_000;
+
 /// Template variables besides `messages`, as HF passes them.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RenderOptions {
@@ -87,6 +93,7 @@ impl ChatTemplate {
         env.add_filter("tojson", tojson);
         env.add_function("raise_exception", raise_exception);
         env.add_function("strftime_now", strftime_now);
+        env.set_fuel(Some(MOST_WORK));
         env.add_template_owned("chat", source)
             .map_err(|err| ChatTemplateError::Compile(format!("{err:#}")))?;
         Ok(ChatTemplate { env })
@@ -354,8 +361,8 @@ fn python_float_repr(f: f64) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        ChatTemplate, ChatTemplateError, MOST_DATE_BYTES, RenderOptions, formatted, local,
-        python_float_repr,
+        ChatTemplate, ChatTemplateError, MOST_DATE_BYTES, MOST_WORK, RenderOptions, formatted,
+        local, python_float_repr,
     };
     use serde_json::json;
 
@@ -452,6 +459,20 @@ mod tests {
             render("a\n", json!([]), &RenderOptions::default()).unwrap(),
             "a"
         );
+    }
+
+    #[test]
+    fn a_rendering_that_takes_too_much_work_fails() {
+        let source = "{% for a in messages %}{% for b in messages %}{% endfor %}{% endfor %}";
+        let mut template = ChatTemplate::new(source).unwrap();
+        assert_eq!(template.env.fuel(), Some(MOST_WORK));
+        template.env.set_fuel(Some(10_000));
+        let render = |count| template.render(&json!(vec![1; count]), &RenderOptions::default());
+        assert_eq!(render(10), Ok(String::new()));
+        let Err(ChatTemplateError::Render(said)) = render(1_000) else {
+            panic!("it went on");
+        };
+        assert!(said.contains("ran out of fuel"), "{said}");
     }
 
     #[test]
