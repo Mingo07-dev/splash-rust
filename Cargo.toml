@@ -2,6 +2,7 @@
 resolver = "3"
 members = [
     "crates/splash-gguf",
+    "crates/splash-image",
     "crates/splash-metal",
     "crates/splash-model",
     "crates/splash-engine",

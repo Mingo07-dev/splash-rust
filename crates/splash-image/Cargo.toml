@@ -1,0 +1,15 @@
+[package]
+name = "splash-image"
+description = "Pictures of a request, prepared as Muse Glimmer's processor prepares them"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints]
+workspace = true

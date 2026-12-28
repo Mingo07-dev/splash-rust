@@ -299,6 +299,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "splash-image"
+version = "0.0.1"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "splash-metal"
 version = "0.0.1"
 dependencies = [
