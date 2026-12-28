@@ -1,8 +1,12 @@
 //! Byte-level BPE merge application (HF `ignore_merges`).
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 
 use crate::error::TokenizerError;
+
+/// Stands for a symbol merged into the one before it; no token has this id.
+const GONE: u32 = u32::MAX;
 
 /// Merge table: an adjacent symbol pair maps to its rank and merged id.
 #[derive(Debug)]
@@ -56,27 +60,37 @@ impl Bpe {
     }
 
     /// Applies merges until no adjacent pair can merge: the pair with the
-    /// lowest rank wins, leftmost on equal rank.
+    /// lowest rank wins, leftmost on equal rank. The time grows about as the
+    /// length does, for one word may be as long as a request.
     pub(crate) fn merge(&self, mut symbols: Vec<u32>) -> Vec<u32> {
-        loop {
-            if symbols.len() < 2 {
-                break;
+        let count = symbols.len();
+        // The places before and after each one, without those merged away.
+        let mut before: Vec<usize> = (0..count).map(|at| at.wrapping_sub(1)).collect();
+        let mut after: Vec<usize> = (1..=count).collect();
+        let pair = |symbols: &[u32], left: usize, right: usize| {
+            let (&a, &b) = (symbols.get(left)?, symbols.get(right)?);
+            let &(rank, merged) = self.table.get(&(a, b))?;
+            Some(Reverse((rank, left, merged)))
+        };
+        let first = (1..count).filter_map(|right| pair(&symbols, right - 1, right));
+        let mut pairs: BinaryHeap<_> = first.collect();
+        while let Some(best) = pairs.pop() {
+            let Reverse((_, left, merged)) = best;
+            let right = after[left];
+            if pair(&symbols, left, right) != Some(best) {
+                // One of the two has been merged with another since.
+                continue;
             }
-            let mut best: Option<(usize, u32, u32)> = None;
-            for i in 0..symbols.len() - 1 {
-                let Some(&(rank, merged_id)) = self.table.get(&(symbols[i], symbols[i + 1])) else {
-                    continue;
-                };
-                if best.is_none_or(|(_, best_rank, _)| rank < best_rank) {
-                    best = Some((i, rank, merged_id));
-                }
+            symbols[left] = merged;
+            symbols[right] = GONE;
+            after[left] = after[right];
+            if let Some(before) = before.get_mut(after[left]) {
+                *before = left;
             }
-            let Some((i, _, merged_id)) = best else {
-                break;
-            };
-            symbols[i] = merged_id;
-            symbols.remove(i + 1);
+            pairs.extend(pair(&symbols, before[left], left));
+            pairs.extend(pair(&symbols, left, after[left]));
         }
+        symbols.retain(|&symbol| symbol != GONE);
         symbols
     }
 }
@@ -104,5 +118,53 @@ mod tests {
     fn chains_merges_until_no_pair_remains() {
         let bpe = table(&[(104, 101, 0, 256), (108, 108, 1, 257), (256, 257, 2, 258)]);
         assert_eq!(bpe.merge(vec![104, 101, 108, 108]), vec![258]);
+    }
+
+    /// The rule as it reads: the best pair of all, again and again.
+    fn merge_by_the_rule(bpe: &Bpe, mut symbols: Vec<u32>) -> Vec<u32> {
+        let rank_at = |symbols: &[u32], left: usize| {
+            let found = bpe.table.get(&(symbols[left], symbols[left + 1]));
+            found.map(|&(rank, merged)| (rank, left, merged))
+        };
+        while let Some((_, left, merged)) = (1..symbols.len())
+            .filter_map(|right| rank_at(&symbols, right - 1))
+            .min()
+        {
+            symbols[left] = merged;
+            symbols.remove(left + 1);
+        }
+        symbols
+    }
+
+    #[test]
+    fn every_word_is_merged_by_the_rule() {
+        // Merges of three letters and of what comes of them.
+        let bpe = table(&[
+            (0, 1, 4, 3),
+            (1, 1, 1, 4),
+            (2, 0, 3, 5),
+            (3, 2, 0, 6),
+            (4, 4, 5, 7),
+            (0, 0, 2, 8),
+            (8, 8, 6, 9),
+            (5, 6, 7, 10),
+        ]);
+        for length in 0..=9 {
+            for word in 0..3_u32.pow(length) {
+                let letters = (0..length).map(|at| word / 3_u32.pow(at) % 3);
+                let letters: Vec<u32> = letters.collect();
+                let want = merge_by_the_rule(&bpe, letters.clone());
+                assert_eq!(bpe.merge(letters.clone()), want, "{letters:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_word_as_long_as_a_request_is_merged() {
+        let bpe = table(&[(0, 0, 0, 1), (1, 1, 1, 2), (2, 2, 2, 3)]);
+        assert_eq!(
+            bpe.merge(vec![0; 800_004]),
+            [vec![3; 100_000], vec![2]].concat()
+        );
     }
 }
