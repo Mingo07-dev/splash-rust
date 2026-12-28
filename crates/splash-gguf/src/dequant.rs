@@ -91,6 +91,7 @@ fn block_layout(dtype: TensorType) -> Option<(usize, usize)> {
         | TensorType::F16
         | TensorType::BF16
         | TensorType::Q8_0
+        | TensorType::Q4_1
         | TensorType::IQ4_NL
         | TensorType::Q4_K
         | TensorType::Q5_K
@@ -108,6 +109,7 @@ fn dequant_block(dtype: TensorType, block: &[u8], y: &mut [f32]) -> Result<()> {
         TensorType::F16 => dequant_f16_block(block, y),
         TensorType::BF16 => dequant_bf16_block(block, y),
         TensorType::Q8_0 => dequant_q8_0_block(block, y),
+        TensorType::Q4_1 => dequant_q4_1_block(block, y),
         TensorType::IQ4_NL => dequant_iq4_nl_block(block, y),
         TensorType::Q4_K => dequant_q4_k_block(block, y),
         TensorType::Q5_K => dequant_q5_k_block(block, y),
@@ -133,6 +135,15 @@ fn dequant_q8_0_block(block: &[u8], y: &mut [f32]) {
     let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
     for (y, &q) in y.iter_mut().zip(&block[2..34]) {
         *y = d * (q as i8 as f32);
+    }
+}
+
+fn dequant_q4_1_block(block: &[u8], y: &mut [f32]) {
+    let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+    let m = f16_to_f32(u16::from_le_bytes([block[2], block[3]]));
+    for (j, &q) in block[4..20].iter().enumerate() {
+        y[j] = d * f32::from(q & 0xF) + m;
+        y[j + 16] = d * f32::from(q >> 4) + m;
     }
 }
 
@@ -310,6 +321,23 @@ mod tests {
         for j in 0..16 {
             assert_eq!(out[j], KVALUES_IQ4NL[j] as f32, "low half {j}");
             assert_eq!(out[j + 16], KVALUES_IQ4NL[15 - j] as f32, "high half {j}");
+        }
+    }
+
+    #[test]
+    fn q4_1_matches_ggml() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&0x3800u16.to_le_bytes()); // d = 0.5
+        bytes.extend_from_slice(&0xC000u16.to_le_bytes()); // m = -2.0
+        for j in 0..16u8 {
+            bytes.push(j | ((15 - j) << 4));
+        }
+        assert_blocks(TensorType::Q4_1, &bytes, 1);
+        let out = dequantize_to_vec(TensorType::Q4_1, &bytes).unwrap();
+        assert_eq!(out.len(), 32);
+        for j in 0..16 {
+            assert_eq!(out[j], 0.5 * j as f32 - 2.0, "low half {j}");
+            assert_eq!(out[j + 16], 0.5 * (15 - j) as f32 - 2.0, "high half {j}");
         }
     }
 

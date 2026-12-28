@@ -1,10 +1,11 @@
 //! Checks `splash_gguf::dequantize` against the gguf-py oracle, bit for bit.
 //!
-//! Run, in order (Muse Glimmer's variable and folder for its own test):
+//! Run, in order (Muse Glimmer's variables and folders for its own tests):
 //!
 //! 1. `scripts/fetch-oracle-tools.sh`
 //! 2. `.venv-oracle/bin/python -I scripts/oracle/dump_dequant.py --gguf "$SPLASH_RUST_M6_GGUF"`,
-//!    for Muse Glimmer with `--out testdata/oracle/glimmer/dequant`
+//!    for Muse Glimmer with `--out testdata/oracle/glimmer/dequant`, for its projector with
+//!    `--blocks 16 --out testdata/oracle/glimmer/vision/dequant`
 //! 3. `SPLASH_RUST_M6_GGUF=<path> cargo test -p splash-gguf --test dequant_oracle -- --ignored`
 
 use std::collections::BTreeMap;
@@ -28,6 +29,16 @@ fn glimmer_matches_gguf_py_bit_for_bit() {
         "SPLASH_RUST_GLIMMER_GGUF",
         "glimmer/dequant",
         &["F32", "Q4_K"],
+    );
+}
+
+#[test]
+#[ignore = "needs Muse Glimmer's projector (SPLASH_RUST_GLIMMER_MMPROJ) and the gguf-py oracle output"]
+fn glimmer_projector_matches_gguf_py_bit_for_bit() {
+    check(
+        "SPLASH_RUST_GLIMMER_MMPROJ",
+        "glimmer/vision/dequant",
+        &["F32", "BF16", "Q8_0", "Q4_1"],
     );
 }
 

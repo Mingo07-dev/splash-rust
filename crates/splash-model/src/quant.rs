@@ -3,7 +3,7 @@
 //!
 //! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
 //! runtime/metal/abi/QuantFormat.h and runtime/model/GgufImageLayout.hpp
-//! (Apache-2.0; see NOTICE). Changes: only the formats M6 Cyber stores.
+//! (Apache-2.0; see NOTICE). Changes: only the formats the models here store.
 
 use splash_gguf::TensorType;
 
@@ -36,12 +36,13 @@ pub struct QuantFormat {
 }
 
 #[rustfmt::skip]
-const FORMATS: [QuantFormat; 7] = [
+const FORMATS: [QuantFormat; 8] = [
     QuantFormat { id: 0,  dtype: Some(TensorType::Q4_K),   name: "q4k",   plane0: 16, plane1: 0, meta: 16, meta_groups: 8, register: true, sums: true, wide: false },
     QuantFormat { id: 2,  dtype: Some(TensorType::IQ4_NL), name: "iq4nl", plane0: 16, plane1: 0, meta: 2,  meta_groups: 1, register: true, sums: false, wide: false },
     QuantFormat { id: 3,  dtype: Some(TensorType::Q5_K),   name: "q5k",   plane0: 16, plane1: 4, meta: 16, meta_groups: 8, register: true, sums: true, wide: false },
     QuantFormat { id: 4,  dtype: Some(TensorType::Q6_K),   name: "q6k",   plane0: 16, plane1: 8, meta: 20, meta_groups: 8, register: true, sums: true, wide: false },
     QuantFormat { id: 6,  dtype: Some(TensorType::Q8_0),   name: "q80",   plane0: 32, plane1: 0, meta: 2,  meta_groups: 1, register: true, sums: false, wide: true },
+    QuantFormat { id: 16, dtype: Some(TensorType::Q4_1),   name: "q41",   plane0: 16, plane1: 0, meta: 4,  meta_groups: 1, register: true, sums: true, wide: false },
     QuantFormat { id: 41, dtype: Some(TensorType::BF16),   name: "bf16",  plane0: 64, plane1: 0, meta: 4,  meta_groups: 8, register: true, sums: false, wide: false },
     QuantFormat { id: 42, dtype: Some(TensorType::F16),    name: "f16",   plane0: 64, plane1: 0, meta: 4,  meta_groups: 8, register: false, sums: false, wide: true },
 ];
@@ -174,6 +175,21 @@ mod tests {
                 meta: 64 * 20
             }
         );
+    }
+
+    #[test]
+    fn q4_1_keeps_a_scale_and_a_minimum_for_each_group() {
+        let q41 = QuantFormat::of(TensorType::Q4_1).unwrap();
+        // One tile of one Muse Glimmer vision row's 48 groups.
+        assert_eq!(
+            q41.layout(64, 1536),
+            PlaneLayout {
+                plane0: 64 * 48 * 16,
+                plane1: 0,
+                meta: 64 * 48 * 4
+            }
+        );
+        assert!(q41.register_takes(64));
     }
 
     #[test]

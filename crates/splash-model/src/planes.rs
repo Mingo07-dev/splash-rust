@@ -489,7 +489,12 @@ mod tests {
         const ROWS: u32 = 5 * TILE_ROWS;
         const COLUMNS: u32 = 1024;
         let device = Device::new().unwrap();
-        for dtype in [TensorType::Q4_K, TensorType::Q6_K, TensorType::Q8_0] {
+        for dtype in [
+            TensorType::Q4_1,
+            TensorType::Q4_K,
+            TensorType::Q6_K,
+            TensorType::Q8_0,
+        ] {
             let format = QuantFormat::of(dtype).unwrap();
             let row_bytes = (u64::from(COLUMNS) / dtype.block_size() * dtype.type_size()) as usize;
             let bytes = (0..ROWS * row_bytes as u32).map(|at| at.wrapping_mul(2_654_435_761));

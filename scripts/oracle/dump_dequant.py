@@ -30,6 +30,7 @@ import numpy as np
 SIZES: dict[int, tuple[int, int]] = {
     0: (1, 4),       # F32
     1: (1, 2),       # F16
+    3: (32, 20),     # Q4_1
     8: (32, 34),     # Q8_0
     12: (256, 144),  # Q4_K
     13: (256, 176),  # Q5_K
