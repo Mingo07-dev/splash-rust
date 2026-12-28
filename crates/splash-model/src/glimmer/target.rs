@@ -56,7 +56,7 @@ impl TargetModel for Model<'_> {
     const DEFAULT_SAMPLING: Sampling = DEFAULT_SAMPLING;
     const MOST_TOKENS: u32 = MOST_TOKENS;
     /// Of about 118 MiB each with a draft's.
-    const COPIES: usize = 5;
+    const COPIES: usize = 4;
     const CYCLE_COSTS: &'static [f32] = &CYCLE_COSTS;
 
     fn mode(&self) -> RowMode {
