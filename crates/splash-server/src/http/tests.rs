@@ -147,6 +147,25 @@ fn a_body_takes_twice_its_length_and_the_room_of_its_values() {
 }
 
 #[test]
+fn only_its_pictures_make_a_body_longer_than_a_text() {
+    let body = |length| Body {
+        fields: Map::new(),
+        length,
+        _held: [0, 0].map(|bytes| Memory::new(0).reserve(bytes, "").unwrap()),
+    };
+    let picture = "x".repeat(1000);
+    assert!(body(MOST_TEXT_BYTES).check_text(&[]).is_ok());
+    let longer = body(MOST_TEXT_BYTES + 2000);
+    assert!(longer.check_text(&[&picture, &picture]).is_ok());
+    let error = longer.check_text(&[&picture]).unwrap_err();
+    assert_eq!((error.status, error.code), (413, "request_too_large"));
+    assert_eq!(
+        error.message,
+        "request body is larger than 33554432 bytes without its pictures"
+    );
+}
+
+#[test]
 fn json_nests_up_to_128_levels() {
     let nested = |levels: usize| {
         let inner = levels - 1;

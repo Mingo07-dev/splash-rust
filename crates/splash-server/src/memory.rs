@@ -3,7 +3,14 @@
 //! Every request reserves its part of one amount, and one that finds too little
 //! left is refused, so that no number of requests takes more than that: for its
 //! body twice its length, as sent and then parsed, and the parsed values' own
-//! size.
+//! size, until its prompt is ready; for its pictures all their pixels, from
+//! before the first is decoded until the engine is done with the job.
+//!
+//! What is not counted is bounded where it is made. A picture's file, 32 MiB at
+//! most, and what its decoder takes, 0.8 GB at most, are there once in the whole
+//! server (`server::pictures::Line`). A prompt's text is copied while it is
+//! rendered, and is 32 MiB at most whatever its pictures take; a longer one is
+//! copied once, and refused.
 
 use std::fmt;
 use std::sync::Arc;
@@ -11,7 +18,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::error::ApiError;
 
-/// What all requests may hold together.
+/// What all requests may hold together. One can take a quarter for its body, a
+/// little more if it has very many values, and 0.3 GB for pictures that fill a
+/// context of 128K tokens.
 pub(crate) const MOST_BYTES: usize = 1 << 30;
 
 pub(crate) struct Memory {

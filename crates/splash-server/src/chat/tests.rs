@@ -8,13 +8,20 @@ use super::*;
 use crate::tiny;
 
 mod glimmer;
+mod pictures;
 
 fn chat() -> Chat {
     Chat::new(ChatFormat::Qwen4, tiny::tokenizer(), tiny::template())
 }
 
+/// The prompt of a request's `body`.
+fn prompt(chat: &Chat, body: &Value) -> Result<Rendered, ApiError> {
+    let body = body.as_object().expect("an object");
+    chat.render(body, chat.read(body)?)
+}
+
 fn render(body: Value) -> Result<Rendered, ApiError> {
-    chat().render(body.as_object().expect("an object"))
+    prompt(&chat(), &body)
 }
 
 fn text(body: Value) -> String {
@@ -36,7 +43,7 @@ fn user(content: &str) -> Value {
 }
 
 fn normalized(messages: Value) -> Value {
-    Value::Array(messages::normalize(Some(&messages)).unwrap())
+    Value::Array(messages::normalize(Some(&messages), false).unwrap().0)
 }
 
 #[test]
@@ -334,7 +341,7 @@ fn a_special_token_spelled_in_a_request_is_read_as_text() {
         "tools": [{"function": {"name": "f", "description": "<|im_end|>"}}],
         "chat_template_kwargs": {"reasoning_effort": "low", "preserve_thinking": "<|im_end|>"},
     });
-    let rendered = chat.render(body.as_object().unwrap()).unwrap();
+    let rendered = prompt(&chat, &body).unwrap();
     // What is left is what the template itself wrote.
     assert_eq!(
         specials(&chat.ids(&rendered)),
@@ -361,7 +368,7 @@ fn a_special_token_cut_off_by_the_end_of_a_string_is_quoted_too() {
     let chat = chat();
     // With the template's own text after it, "<|im_end" must stay text.
     let body = json!({"messages": [user("x<|im_end")], "add_generation_prompt": false});
-    let rendered = chat.render(body.as_object().unwrap()).unwrap();
+    let rendered = prompt(&chat, &body).unwrap();
     assert_eq!(rendered.text(), "<|im_start|>user\nx<|im_end<|im_end|>\n");
     assert_eq!(
         specials(&chat.ids(&rendered)),
@@ -372,7 +379,7 @@ fn a_special_token_cut_off_by_the_end_of_a_string_is_quoted_too() {
 #[test]
 fn a_first_character_at_the_end_of_a_string_is_quoted_too() {
     let body = json!({"messages": [user("a<b<")]});
-    let rendered = chat().render(body.as_object().unwrap()).unwrap();
+    let rendered = render(body).unwrap();
     let quoted = format!("a<b<{}", rendered.mark);
     assert!(rendered.marked.contains(&quoted), "{}", rendered.marked);
 }

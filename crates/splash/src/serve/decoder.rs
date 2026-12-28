@@ -3,7 +3,9 @@
 use std::ops::ControlFlow;
 
 use splash_engine::decode::{Sequence, generate};
+use splash_engine::picture::Picture;
 use splash_model::target::TargetModel;
+use splash_model::vision::PatchGrid;
 use splash_model::{ModelError, sampling};
 use splash_server::Sampling;
 
@@ -22,9 +24,16 @@ impl<M: TargetModel> Decoder for Sequence<'_, M> {
         self.forget_prompt();
     }
 
-    fn resume(&mut self, prompt: &[u32], sampling: Sampling) -> Result<usize, ModelError> {
+    fn resume(
+        &mut self,
+        prompt: &[u32],
+        pictures: Vec<splash_server::Picture>,
+        sampling: Sampling,
+    ) -> Result<usize, ModelError> {
         let seed = sampling.seed.unwrap_or_else(random_seed);
-        Sequence::resume(self, prompt, of_the_model(sampling), seed)
+        let pictures = pictures.into_iter().map(of_the_engine);
+        let pictures = pictures.collect::<Result<_, _>>()?;
+        self.resume_with_pictures(prompt, pictures, of_the_model(sampling), seed)
     }
 
     fn feed(
@@ -46,6 +55,16 @@ pub fn warm_up<M: TargetModel>(sequence: &mut Sequence<'_, M>) -> Result<(), Mod
         ControlFlow::Continue(())
     })?;
     Ok(())
+}
+
+fn of_the_engine(picture: splash_server::Picture) -> Result<Picture, ModelError> {
+    let image = picture.image;
+    Ok(Picture {
+        offset: picture.offset,
+        grid: PatchGrid::new(image.grid.height, image.grid.width)?,
+        digest: image.digest,
+        pixels: image.pixels,
+    })
 }
 
 /// The server has checked the values already.

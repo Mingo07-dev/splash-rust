@@ -13,6 +13,7 @@ mod tiny;
 mod complete;
 mod endings;
 mod glimmer;
+mod pictures;
 mod streamed;
 
 use std::net::SocketAddr;

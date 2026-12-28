@@ -71,14 +71,14 @@ pub(super) fn answer(
             ..refusal.into()
         }));
     }
-    let mut body = || read_body(state, head, reader, client);
+    let mut body = || read_body(state, head, most_bytes(state, &route), reader, client);
     Ok(Some(match route {
         Route::Health => readiness(state, "ok"),
         Route::Ready => readiness(state, "ready"),
         Route::Models => Response::ok(json!({"object": "list", "data": [model(state)]})),
         Route::Model(name) => one_model(state, name)?,
         Route::Tokenize => tokenize(state, &body()?.fields)?,
-        Route::ApplyTemplate => apply_template(state, &body()?.fields)?,
+        Route::ApplyTemplate => apply_template(state, &body()?)?,
         Route::Chat => return complete(state, Kind::Chat, body()?, client),
         Route::Text => return complete(state, Kind::Text, body()?, client),
     }))
@@ -107,22 +107,31 @@ fn generate(
     mut client: Client,
 ) -> Result<Option<Response>, Interruption> {
     check_model(state, &body.fields)?;
-    let context = state.engine.context_length();
-    let request = Request::read(kind, &state.chat, context, &body.fields)?;
+    let request = Request::read(kind, state, &body, &mut client)?;
     drop(body);
-    client.waits(request.generation.timeout);
     generation::run(state, request, client)
+}
+
+/// The longest body `route` takes.
+fn most_bytes(state: &State, route: &Route) -> usize {
+    match route {
+        Route::Chat | Route::ApplyTemplate if state.chat.picture_budget().is_some() => {
+            http::MOST_PICTURE_BYTES
+        }
+        _ => http::MOST_TEXT_BYTES,
+    }
 }
 
 /// The JSON object a request sent.
 fn read_body(
     state: &State,
     head: &Head,
+    most: usize,
     reader: &mut RequestReader<impl Source>,
     mut client: &TcpStream,
 ) -> Result<Body, ApiError> {
     // A body that will be refused is not asked for.
-    let admitted = http::admit_body(head, http::MOST_TEXT_BYTES, &state.memory)?;
+    let admitted = http::admit_body(head, most, &state.memory)?;
     // Where the invitation cannot be sent, the read says what went wrong.
     let _ = http::invite_body(head, &mut client);
     reader.json_body(admitted, &state.memory)
@@ -200,8 +209,12 @@ fn tokenize(state: &State, body: &Map<String, Value>) -> Result<Response, ApiErr
     Ok(Response::ok(json!({"tokens": tokens})))
 }
 
-fn apply_template(state: &State, body: &Map<String, Value>) -> Result<Response, ApiError> {
-    check_model(state, body)?;
-    let rendered = state.chat.render(body)?;
+/// The prompt of a chat, with one pad for each picture, of which nothing is
+/// read.
+fn apply_template(state: &State, body: &Body) -> Result<Response, ApiError> {
+    check_model(state, &body.fields)?;
+    let conversation = state.chat.read(&body.fields)?;
+    body.check_text(&conversation.pictures)?;
+    let rendered = state.chat.render(&body.fields, conversation)?;
     Ok(Response::ok(json!({"prompt": rendered.text()})))
 }

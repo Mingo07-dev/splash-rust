@@ -1,6 +1,6 @@
 //! For each family a tokenizer of single bytes and a few special tokens, and a
 //! small chat template in the shape of its own: enough to see what the server
-//! renders.
+//! renders; and pictures of few bytes.
 
 #![allow(dead_code, reason = "each test file uses a part of this")]
 
@@ -40,18 +40,25 @@ const TEMPLATE: &str = r#"
 {%- endif %}"#;
 
 /// As `ADDED`, of Muse Glimmer.
-const GLIMMER_ADDED: [(&str, bool); 6] = [
+const GLIMMER_ADDED: [(&str, bool); 9] = [
     ("<|begin_of_text|>", true),
     ("<|end_of_text|>", true),
     ("<|eom|>", true),
     ("<|eot|>", true),
     ("<|start|>", true),
     ("<|message|>", true),
+    ("<|image_start|>", true),
+    ("<|patch|>", true),
+    ("<|image_end|>", true),
 ];
 
-/// Breaks up the tags in a client's text, as Muse Glimmer's own does.
+/// Breaks up the tags in a client's text and writes a pad for each picture, as
+/// Muse Glimmer's own does.
 const GLIMMER_TEMPLATE: &str = r#"
 {%- macro own(text) %}{{ text | replace('<|', '< |') | replace('<image>', '< image>') }}{% endmacro %}
+{%- macro shown(content) %}{% if content is string %}{{ own(content) }}{% else %}
+{%- for part in content %}{% if part.type == 'text' %}{{ own(part.text) }}{% else %}<|patch|>{% endif %}{% endfor %}
+{%- endif %}{% endmacro %}
 {%- set effort = reasoning_effort | default('xhigh', true) %}
 {%- if effort not in ['low', 'medium', 'high', 'xhigh'] %}{{ raise_exception('unknown effort ' ~ effort) }}{% endif %}
 {%- if messages[0].role == 'system' %}{% set said, messages = own(messages[0].content), messages[1:] %}{% endif -%}
@@ -66,10 +73,28 @@ const GLIMMER_TEMPLATE: &str = r#"
 {%- for call in calls %}<|start|>assistant to={{ own(call.function.name) }}<|message|>
 {%- for key, value in call.function.arguments|items %} {{ own(key) }}={{ own(value) }}{% endfor %}
 {%- if loop.last %}<|eot|>{% else %}<|eom|>{% endif %}{% endfor %}
-{%- elif message.role == 'tool' %}<|start|>tool {{ message.tool_call_id or raise_exception('no tool') }}<|message|>{{ own(message.content) }}<|eot|>
-{%- else %}<|start|>{{ message.role }}<|message|>{{ own(message.content) }}<|eot|>{% endif %}
+{%- elif message.role == 'tool' %}<|start|>tool {{ message.tool_call_id or raise_exception('no tool') }}<|message|>{{ shown(message.content) }}<|eot|>
+{%- else %}<|start|>{{ message.role }}<|message|>{{ shown(message.content) }}<|eot|>{% endif %}
 {%- endfor %}
 {%- if add_generation_prompt %}<|start|>assistant{% endif %}"#;
+
+/// A picture of 28 by 28 pixels.
+pub const ONE_TOKEN: &str = "data:image/png;base64,\
+    iVBORw0KGgoAAAANSUhEUgAAABwAAAAcAQAAAABaduI5AAAADElEQVR42mNgGDwAAACMAAG8DKgnAAAAAElFTkSuQm\
+    CC";
+/// One of 112 by 56.
+pub const EIGHT_TOKENS: &str = "data:image/png;base64,\
+    iVBORw0KGgoAAAANSUhEUgAAAHAAAAA4AQAAAAANkEHnAAAAFUlEQVR42mP4z4AMGUa5o9xRLulcAIjzhog1OU5mAA\
+    AAAElFTkSuQmCC";
+/// One of 1,792 by 1,792, the largest that is not made smaller: 4,096 tokens.
+pub const MOST_TOKENS: &str = "data:image/png;base64,\
+    iVBORw0KGgoAAAANSUhEUgAABwAAAAcAAQAAAAD/bGqyAAABnUlEQVR42u3BAQ0AAADCoPdPbQ8HFAAAAAAAAAAAAA\
+    AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\
+    AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\
+    AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\
+    AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\
+    AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\
+    AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAPwYJ1oAAWhojbcAAAAASUVORK5CYII=";
 
 pub fn tokenizer() -> Tokenizer {
     let special = SpecialTokens {

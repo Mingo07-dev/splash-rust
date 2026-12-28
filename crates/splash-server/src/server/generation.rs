@@ -63,12 +63,14 @@ pub(super) fn run(
     request: Request,
     mut client: Client,
 ) -> Result<Option<Response>, Interruption> {
-    client.check()?;
+    client.look()?;
     let cancel = CancelOnDrop(Arc::default());
     // Bounded by the context, which is a `u32`.
     let tally = Tally::new(request.prompt.len() as u32, Instant::now());
     let job = Job {
         prompt: request.prompt,
+        pictures: request.pictures,
+        held: request.held.map(Arc::new),
         sampling: request.generation.sampling,
         max_tokens: request.max_tokens,
         cache_salt: request.generation.cache_salt,

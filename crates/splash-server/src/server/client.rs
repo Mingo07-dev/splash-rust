@@ -67,20 +67,31 @@ impl<'a> Client<'a> {
         })
     }
 
-    /// Fails once the client is gone or has waited as long as it would.
+    /// Fails once the client has waited as long as it would, or is seen to be
+    /// gone; it is looked for only so often.
     pub fn check(&mut self) -> Result<(), Interruption> {
-        let now = Instant::now();
-        if self.deadline.is_some_and(|deadline| now >= deadline) {
-            return Err(ApiError::new(504, "request_timeout", "request timed out").into());
+        match self.seen {
+            Some(seen) if seen.elapsed() < POLL => self.check_time(),
+            _ => self.look(),
         }
+    }
+
+    /// As `check`, with a look at the client now: before costly work for it.
+    pub fn look(&mut self) -> Result<(), Interruption> {
+        self.check_time()?;
+        if is_gone(self.stream) {
+            return Err(Interruption::ClientGone);
+        }
+        self.seen = Some(Instant::now());
+        Ok(())
+    }
+
+    fn check_time(&self) -> Result<(), Interruption> {
         if self
-            .seen
-            .is_none_or(|seen| now.duration_since(seen) >= POLL)
+            .deadline
+            .is_some_and(|deadline| Instant::now() >= deadline)
         {
-            if is_gone(self.stream) {
-                return Err(Interruption::ClientGone);
-            }
-            self.seen = Some(now);
+            return Err(ApiError::new(504, "request_timeout", "request timed out").into());
         }
         Ok(())
     }

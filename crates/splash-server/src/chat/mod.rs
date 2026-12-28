@@ -6,9 +6,11 @@
 mod format;
 mod messages;
 mod options;
+mod pictures;
 mod quote;
 
 use serde_json::{Map, Value};
+use splash_image::Budget;
 use splash_tokenizer::{ChatTemplate, ChatTemplateError, Tokenizer};
 
 use crate::error::ApiError;
@@ -16,6 +18,8 @@ use crate::fields::callable_tools;
 use crate::output::{Opening, Tag};
 pub use format::ChatFormat;
 use options::Asked;
+pub use pictures::NoPictures;
+use pictures::{Pads, Widened};
 use quote::Quoter;
 
 /// What makes the message Muse Glimmer's prompt begins one to the user.
@@ -29,6 +33,17 @@ pub struct Chat {
     quoter: Quoter,
     /// The tokens that mean something in an answer.
     tags: Vec<(Tag, u32)>,
+    /// How pictures stand in a prompt, where the model sees them.
+    pads: Option<Pads>,
+}
+
+/// A chat request read as far as its prompt needs.
+pub(crate) struct Conversation<'a> {
+    /// As the template is given them, unquoted.
+    messages: Value,
+    asked: Asked,
+    /// The URLs of its pictures, in the order the prompt shows them.
+    pub pictures: Vec<&'a str>,
 }
 
 /// A prompt as the template wrote it.
@@ -59,7 +74,22 @@ impl Chat {
             template,
             quoter,
             tags,
+            pads: None,
         }
+    }
+
+    /// The chats of a model that sees pictures, each within `budget`.
+    pub fn with_pictures(self, budget: Budget) -> Result<Self, NoPictures> {
+        let pads = Pads::new(self.format, &self.tokenizer, budget)?;
+        Ok(Self {
+            pads: Some(pads),
+            ..self
+        })
+    }
+
+    /// What a picture may take, if any are seen.
+    pub(crate) fn picture_budget(&self) -> Option<Budget> {
+        self.pads.as_ref().map(Pads::budget)
     }
 
     pub(crate) fn format(&self) -> ChatFormat {
@@ -82,6 +112,17 @@ impl Chat {
             .encode_marked(&rendered.marked, &rendered.mark)
     }
 
+    /// Widens the pad of each picture in a prompt to as many as it takes.
+    pub(crate) fn widen(&self, ids: Vec<u32>, tokens: &[u32]) -> Result<Widened, ApiError> {
+        match &self.pads {
+            Some(pads) => pads.widen(&ids, tokens),
+            None => Ok(Widened {
+                ids,
+                offsets: Vec::new(),
+            }),
+        }
+    }
+
     /// Ids run from 0 to one less than this.
     pub(crate) fn vocabulary_size(&self) -> usize {
         self.tokenizer.vocab_size()
@@ -102,21 +143,40 @@ impl Chat {
         self.tokenizer.token_bytes(id).unwrap_or_default()
     }
 
-    /// Renders the chat request `body`.
-    pub(crate) fn render(&self, body: &Map<String, Value>) -> Result<Rendered, ApiError> {
-        let messages = Value::Array(messages::normalize(body.get("messages"))?);
+    /// Checks the chat request `body` and takes its pictures out of it.
+    pub(crate) fn read<'a>(
+        &self,
+        body: &'a Map<String, Value>,
+    ) -> Result<Conversation<'a>, ApiError> {
+        let messages = body.get("messages");
+        let (turns, pictures) = messages::normalize(messages, self.pads.is_some())?;
+        let asked = options::read(self.format, body)?;
+        if self.format.results_name_their_call() {
+            messages::check_results(messages)?;
+        }
+        pictures.check_count()?;
+        Ok(Conversation {
+            messages: Value::Array(turns),
+            asked,
+            pictures: pictures.urls,
+        })
+    }
+
+    /// Renders the conversation read from `body`.
+    pub(crate) fn render(
+        &self,
+        body: &Map<String, Value>,
+        conversation: Conversation,
+    ) -> Result<Rendered, ApiError> {
         let Asked {
             template: mut options,
             reasoning_off,
-        } = options::read(self.format, body)?;
-        if self.format.results_name_their_call() {
-            messages::check_results(body.get("messages"))?;
-        }
+        } = conversation.asked;
         options.tools = options.tools.map(|tools| self.quoter.quote_value(&tools));
         options.kwargs = self.quoter.quote_map(&options.kwargs);
         let mut marked = self
             .template
-            .render(&self.quoter.quote_value(&messages), &options)
+            .render(&self.quoter.quote_value(&conversation.messages), &options)
             .map_err(render_error)?;
         let opening = match self.format {
             ChatFormat::Qwen4 => opened(&marked, options.add_generation_prompt),

@@ -2,6 +2,7 @@
 
 mod client;
 mod generation;
+mod pictures;
 mod request;
 mod routes;
 
@@ -57,6 +58,8 @@ struct State {
     engine: Arc<dyn Engine>,
     log: Log,
     memory: Memory,
+    /// The requests that read a picture.
+    reading: pictures::Line,
     /// The generations the engine took, each known in the log by its number.
     requests: AtomicU64,
 }
@@ -95,6 +98,7 @@ impl Server {
             engine,
             log,
             memory: Memory::new(memory::MOST_BYTES),
+            reading: pictures::Line::default(),
             requests: AtomicU64::new(0),
         };
         Ok(Self {

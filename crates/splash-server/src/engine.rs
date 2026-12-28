@@ -5,7 +5,10 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc::Receiver;
 
+use splash_image::PreparedImage;
+
 use crate::error::ApiError;
+use crate::memory::Reserved;
 
 pub trait Engine: Send + Sync {
     /// Whether the model is loaded. The server listens before it is.
@@ -21,6 +24,10 @@ pub trait Engine: Send + Sync {
 #[derive(Clone, Debug)]
 pub struct Job {
     pub prompt: Vec<u32>,
+    /// The pictures `prompt` has pads for, in its order.
+    pub pictures: Vec<Picture>,
+    /// The memory their pixels take: to keep as long as the pixels.
+    pub held: Option<Arc<Reserved>>,
     pub sampling: Sampling,
     /// The most tokens to generate.
     pub max_tokens: u32,
@@ -29,6 +36,13 @@ pub struct Job {
     pub cache_salt: Option<String>,
     /// Set by the server when nobody waits for the answer any more.
     pub cancel: Arc<AtomicBool>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Picture {
+    /// Where the first of its pads is in the prompt.
+    pub offset: usize,
+    pub image: PreparedImage,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

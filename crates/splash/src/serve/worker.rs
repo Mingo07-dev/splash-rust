@@ -2,6 +2,7 @@
 //! job after another.
 
 use std::fmt;
+use std::mem;
 use std::ops::ControlFlow;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender, SyncSender, TrySendError};
@@ -9,7 +10,7 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use splash_engine::decode::{Finish, generate};
-use splash_server::{Engine, Event, FinishReason, Job, Sampling, SubmitError};
+use splash_server::{Engine, Event, FinishReason, Job, Picture, Sampling, SubmitError};
 
 /// Jobs that may wait for their turn, as upstream's.
 const MOST_WAITING: usize = 32;
@@ -25,9 +26,14 @@ pub trait Decoder {
     fn forget(&mut self);
 
     /// Goes on from the job before, whatever became of it, as far as `prompt`
-    /// begins as that one did. Returns how many of its tokens that spares: the
-    /// rest, one at least, is fed next.
-    fn resume(&mut self, prompt: &[u32], sampling: Sampling) -> Result<usize, Self::Error>;
+    /// begins as that one did, with the same `pictures`. Returns how many of its
+    /// tokens that spares: the rest, one at least, is fed next.
+    fn resume(
+        &mut self,
+        prompt: &[u32],
+        pictures: Vec<Picture>,
+        sampling: Sampling,
+    ) -> Result<usize, Self::Error>;
 
     /// Appends `tokens` and returns those chosen after them: none if it was
     /// `cancelled` before it had any.
@@ -139,20 +145,21 @@ impl Inbox {
                 decoder.forget();
                 salt.clone_from(&job.cache_salt);
             }
-            answer(decoder, &job, &events, &self.status.stopping);
+            answer(decoder, job, &events, &self.status.stopping);
             self.status.set_busy(false);
         }
     }
 }
 
-/// Runs `job`. One that is cancelled ends without an event: nobody waits for
-/// it.
-fn answer(decoder: &mut impl Decoder, job: &Job, events: &Sender<Event>, stopping: &AtomicBool) {
+/// Runs `job`, and holds the memory of its pictures until it is over. One that
+/// is cancelled ends without an event: nobody waits for it.
+fn answer(decoder: &mut impl Decoder, mut job: Job, events: &Sender<Event>, stopping: &AtomicBool) {
     let cancelled = || job.cancel.load(Ordering::Relaxed) || stopping.load(Ordering::Relaxed);
     if cancelled() {
         return;
     }
-    let end = match decode(decoder, job, events, &cancelled) {
+    let pictures = mem::take(&mut job.pictures);
+    let end = match decode(decoder, &job, pictures, events, &cancelled) {
         Ok(Finish::Stop) => Event::Finished(FinishReason::Stop),
         Ok(Finish::Length) => Event::Finished(FinishReason::Length),
         Ok(Finish::Cancelled) => return,
@@ -165,10 +172,11 @@ fn answer(decoder: &mut impl Decoder, job: &Job, events: &Sender<Event>, stoppin
 fn decode<D: Decoder>(
     decoder: &mut D,
     job: &Job,
+    pictures: Vec<Picture>,
     events: &Sender<Event>,
     cancelled: &dyn Fn() -> bool,
 ) -> Result<Finish, D::Error> {
-    let cached = decoder.resume(&job.prompt, job.sampling)?;
+    let cached = decoder.resume(&job.prompt, pictures, job.sampling)?;
     let started = Event::Started {
         cached_tokens: cached as u32,
     };
@@ -197,6 +205,8 @@ mod tests {
     use std::thread;
     use std::time::Instant;
 
+    use splash_image::{Grid, PreparedImage};
+
     use super::*;
 
     /// How long anything here may take before the test is lost.
@@ -207,7 +217,8 @@ mod tests {
     #[derive(Debug, PartialEq)]
     enum Call {
         Forget,
-        Resume(Vec<u32>, Sampling),
+        /// With where the pictures are.
+        Resume(Vec<u32>, Vec<usize>, Sampling),
         Feed(Vec<u32>),
     }
 
@@ -232,8 +243,15 @@ mod tests {
             let _ = self.calls.send(Call::Forget);
         }
 
-        fn resume(&mut self, prompt: &[u32], sampling: Sampling) -> Result<usize, Self::Error> {
-            let _ = self.calls.send(Call::Resume(prompt.to_vec(), sampling));
+        fn resume(
+            &mut self,
+            prompt: &[u32],
+            pictures: Vec<Picture>,
+            sampling: Sampling,
+        ) -> Result<usize, Self::Error> {
+            let places = pictures.iter().map(|picture| picture.offset).collect();
+            let resumed = Call::Resume(prompt.to_vec(), places, sampling);
+            let _ = self.calls.send(resumed);
             Ok(self.cached)
         }
 
@@ -299,9 +317,14 @@ mod tests {
 
         /// Checks that `job` is what the decoder begins next.
         fn begins(&self, job: &Job) {
-            let resumed = Call::Resume(job.prompt.clone(), job.sampling);
-            assert_eq!(self.call(), resumed);
+            self.resumes(job);
             assert_eq!(self.call(), Call::Feed(job.prompt.clone()));
+        }
+
+        fn resumes(&self, job: &Job) {
+            let places = job.pictures.iter().map(|picture| picture.offset);
+            let resumed = Call::Resume(job.prompt.clone(), places.collect(), job.sampling);
+            assert_eq!(self.call(), resumed);
         }
     }
 
@@ -309,6 +332,8 @@ mod tests {
     fn job(first: u32) -> Job {
         Job {
             prompt: vec![first, 2],
+            pictures: Vec::new(),
+            held: None,
             sampling: Sampling {
                 temperature: 0.5,
                 top_p: 0.9,
@@ -372,8 +397,29 @@ mod tests {
         let events = bench.submit(&job);
         bench.choose(Ok(vec![STOP_TOKENS[0]]));
         assert_eq!(event(&events), Some(Event::Started { cached_tokens: 1 }));
-        assert_eq!(bench.call(), Call::Resume(job.prompt.clone(), job.sampling));
+        bench.resumes(&job);
         assert_eq!(bench.call(), Call::Feed(job.prompt[1..].to_vec()));
+    }
+
+    #[test]
+    fn the_decoder_gets_the_pictures_of_a_job() {
+        let bench = Bench::new(true);
+        let image = PreparedImage {
+            grid: Grid {
+                height: 2,
+                width: 2,
+            },
+            pixels: Vec::new(),
+            digest: [0; 16],
+        };
+        let job = Job {
+            pictures: vec![Picture { offset: 1, image }],
+            ..job(1)
+        };
+        let events = bench.submit(&job);
+        bench.begins(&job);
+        bench.choose(Ok(vec![STOP_TOKENS[0]]));
+        assert_eq!(all(&events).len(), 2);
     }
 
     #[test]

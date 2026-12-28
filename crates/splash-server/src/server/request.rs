@@ -1,20 +1,28 @@
 //! A request to generate, read into what the engine and the answer need.
 //!
-//! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
-//! server/frontend.py (Apache-2.0; see NOTICE).
+//! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee) and 1.9.1-m1.1
+//! (353ce8f3), server/frontend.py (Apache-2.0; see NOTICE).
 
 use serde_json::{Map, Value};
 
+use super::client::{Client, Interruption};
+use super::{State, pictures};
 use crate::answer::Kind;
 use crate::chat::Chat;
+use crate::engine::Picture;
 use crate::error::ApiError;
 use crate::fields::{self, Delivery, Generation, given};
+use crate::http::Body;
 use crate::log::Thinking;
+use crate::memory::Reserved;
 use crate::output::{Format, Opening};
 
 pub(super) struct Request {
     pub kind: Kind,
     pub prompt: Vec<u32>,
+    pub pictures: Vec<Picture>,
+    /// The memory of the pictures.
+    pub held: Option<Reserved>,
     pub max_tokens: u32,
     pub generation: Generation,
     pub delivery: Delivery,
@@ -24,26 +32,37 @@ pub(super) struct Request {
 }
 
 impl Request {
-    /// Reads `body` for a model of `context` tokens.
+    /// Reads what was `sent`, for as long as its client waits.
     pub fn read(
         kind: Kind,
-        chat: &Chat,
-        context: u32,
-        body: &Map<String, Value>,
-    ) -> Result<Self, ApiError> {
+        state: &State,
+        sent: &Body,
+        client: &mut Client,
+    ) -> Result<Self, Interruption> {
         match kind {
-            Kind::Chat => Self::chat(chat, context, body),
-            Kind::Text => Self::text(chat, context, body),
+            Kind::Chat => Self::chat(state, sent, client),
+            Kind::Text => Ok(Self::text(state, &sent.fields, client)?),
         }
     }
 
-    fn chat(chat: &Chat, context: u32, body: &Map<String, Value>) -> Result<Self, ApiError> {
+    /// The pictures come in the order of their cost: how many, what their
+    /// headers say, and their pixels once all else is right.
+    fn chat(state: &State, sent: &Body, client: &mut Client) -> Result<Self, Interruption> {
+        let (chat, body) = (&state.chat, &sent.fields);
         let delivery = fields::delivery(body)?;
         let generation = fields::generation(body, &chat.format().default_sampling())?;
+        client.waits(generation.timeout);
         fields::check_chat(body)?;
-        let rendered = chat.render(body)?;
+        let mut conversation = chat.read(body)?;
+        let urls = std::mem::take(&mut conversation.pictures);
+        sent.check_text(&urls)?;
+        let sizes = pictures::measure(state, &urls, client)?;
+        let rendered = chat.render(body, conversation)?;
         let tools = fields::callable_tools(body)?;
-        let prompt = chat.ids(&rendered);
+        let prompt = chat.widen(chat.ids(&rendered), &sizes)?;
+        let context = state.engine.context_length();
+        let max_tokens = fields::chat_budget(body, prompt.ids.len(), context)?;
+        let (pictures, held) = pictures::prepare(state, &urls, &sizes, &prompt.offsets, client)?;
         let on = match rendered.opening {
             Opening::Reasoning => Some(true),
             Opening::Answer => Some(false),
@@ -53,8 +72,10 @@ impl Request {
         let effort = given(body, "reasoning_effort").and_then(Value::as_str);
         Ok(Self {
             kind: Kind::Chat,
-            max_tokens: fields::chat_budget(body, prompt.len(), context)?,
-            prompt,
+            max_tokens,
+            prompt: prompt.ids,
+            pictures,
+            held,
             generation,
             delivery,
             format: Format::Chat {
@@ -68,15 +89,24 @@ impl Request {
         })
     }
 
-    fn text(chat: &Chat, context: u32, body: &Map<String, Value>) -> Result<Self, ApiError> {
+    fn text(
+        state: &State,
+        body: &Map<String, Value>,
+        client: &mut Client,
+    ) -> Result<Self, ApiError> {
+        let chat = &state.chat;
         let delivery = fields::delivery(body)?;
         fields::check_text(body)?;
         let generation = fields::generation(body, &chat.format().default_sampling())?;
+        client.waits(generation.timeout);
         let prompt = text_prompt(chat, body.get("prompt"))?;
+        let context = state.engine.context_length();
         Ok(Self {
             kind: Kind::Text,
             max_tokens: fields::text_budget(body, prompt.len(), context)?,
             prompt,
+            pictures: Vec::new(),
+            held: None,
             generation,
             delivery,
             format: Format::Text,

@@ -23,6 +23,8 @@ const MOST_HEAD_BYTES: usize = 64 * 1024;
 /// The longest body without pictures: several times what the longest context
 /// takes with every character escaped.
 pub(crate) const MOST_TEXT_BYTES: usize = 32 * 1024 * 1024;
+/// The longest body with pictures, whose text is no longer for that.
+pub(crate) const MOST_PICTURE_BYTES: usize = 128 * 1024 * 1024;
 const MOST_JSON_DEPTH: usize = 128;
 /// What a parsed value counts for beside its text. An array or object that
 /// grew holds room for up to twice its values.
@@ -69,7 +71,23 @@ pub(crate) struct Admitted {
 #[derive(Debug)]
 pub(crate) struct Body {
     pub fields: Map<String, Value>,
+    /// In bytes, as sent.
+    length: usize,
     _held: [Reserved; 2],
+}
+
+impl Body {
+    /// Refuses a body that is too long even without the URLs of its pictures:
+    /// all the rest is rendered and read as tokens.
+    pub fn check_text(&self, urls: &[&str]) -> Result<(), ApiError> {
+        let pictures: usize = urls.iter().map(|url| url.len()).sum();
+        if self.length.saturating_sub(pictures) <= MOST_TEXT_BYTES {
+            return Ok(());
+        }
+        Err(too_large(format!(
+            "{MOST_TEXT_BYTES} bytes without its pictures"
+        )))
+    }
 }
 
 /// A source of request bytes whose time limit can be moved.
@@ -169,6 +187,7 @@ impl<S: Source> RequestReader<S> {
         let (fields, values) = parse_object(&text[..length], memory)?;
         Ok(Body {
             fields,
+            length,
             _held: [held, values],
         })
     }
@@ -307,14 +326,15 @@ fn check_framing(head: &Head) -> Result<(), ApiError> {
 pub(crate) fn admit_body(head: &Head, most: usize, memory: &Memory) -> Result<Admitted, ApiError> {
     let length = body_length(head)?;
     if length > most {
-        return Err(ApiError::new(
-            413,
-            "request_too_large",
-            format!("request body is larger than {most} bytes"),
-        ));
+        return Err(too_large(format!("{most} bytes")));
     }
     let held = memory.reserve(2 * length, "request body")?;
     Ok(Admitted { length, held })
+}
+
+fn too_large(most: String) -> ApiError {
+    let message = format!("request body is larger than {most}");
+    ApiError::new(413, "request_too_large", message)
 }
 
 /// The length of the JSON body `head` announces.

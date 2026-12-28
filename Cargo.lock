@@ -272,6 +272,7 @@ dependencies = [
  "serde_json",
  "splash-engine",
  "splash-gguf",
+ "splash-image",
  "splash-metal",
  "splash-model",
  "splash-server",
@@ -337,6 +338,7 @@ dependencies = [
  "serde",
  "serde_json",
  "splash-gguf",
+ "splash-image",
  "splash-tokenizer",
  "thiserror",
 ]

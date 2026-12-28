@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 
-use super::{refused, user};
+use super::{prompt, refused, user};
 use crate::chat::*;
 use crate::tiny;
 
@@ -16,7 +16,7 @@ fn chat() -> Chat {
 }
 
 fn render(body: &Value) -> Result<Rendered, ApiError> {
-    chat().render(body.as_object().expect("an object"))
+    prompt(&chat(), body)
 }
 
 /// The prompt of "hello" asked with `options`.

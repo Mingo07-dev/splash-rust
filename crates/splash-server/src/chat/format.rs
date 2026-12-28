@@ -61,6 +61,14 @@ impl ChatFormat {
         }
     }
 
+    /// The token before the pads of a picture, the pad, and the one after them.
+    pub(super) fn picture_tokens(self) -> Option<[&'static str; 3]> {
+        match self {
+            Self::Qwen4 => None,
+            Self::Glimmer => Some(["<|image_start|>", "<|patch|>", "<|image_end|>"]),
+        }
+    }
+
     /// Names no tool can have.
     pub(super) fn recipients(self) -> &'static [&'static str] {
         match self {

@@ -27,15 +27,31 @@ pub enum Step {
 
 /// Plays its script for every job, and keeps the jobs. It begins unready, but
 /// that stops no job.
-#[derive(Default)]
 pub struct FakeEngine {
+    context: u32,
     pub ready: AtomicBool,
     pub jobs: Mutex<Vec<Job>>,
     script: Mutex<Vec<Step>>,
     refusal: Mutex<Option<SubmitError>>,
 }
 
+impl Default for FakeEngine {
+    fn default() -> Self {
+        Self::with_context(4096)
+    }
+}
+
 impl FakeEngine {
+    pub fn with_context(context: u32) -> Self {
+        Self {
+            context,
+            ready: AtomicBool::default(),
+            jobs: Mutex::default(),
+            script: Mutex::default(),
+            refusal: Mutex::default(),
+        }
+    }
+
     pub fn play(&self, script: Vec<Step>) {
         *self.script.lock().expect("unpoisoned") = script;
     }
@@ -70,7 +86,7 @@ impl Engine for FakeEngine {
     }
 
     fn context_length(&self) -> u32 {
-        4096
+        self.context
     }
 
     fn submit(&self, job: Job) -> Result<Receiver<Event>, SubmitError> {

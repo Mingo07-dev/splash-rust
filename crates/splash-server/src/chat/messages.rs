@@ -1,8 +1,9 @@
 //! The messages of a request, in the one shape the template is given.
 //!
-//! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
-//! server/chat_messages.py (Apache-2.0; see NOTICE). Changes: OpenAI's chat
-//! dialect only, no images, no tool declarations inside system messages.
+//! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee) and 1.9.1-m1.1
+//! (353ce8f3), server/chat_messages.py (Apache-2.0; see NOTICE). Changes:
+//! OpenAI's chat dialect only, no files or videos, no tool declarations inside
+//! system messages, the pictures' URLs apart from the messages.
 
 use std::io;
 
@@ -12,27 +13,72 @@ use serde_json::{Map, Value, json};
 use crate::error::ApiError;
 
 const INCOMPLETE_CALL: &str = "Incomplete tool call:\n";
+/// The most pictures of a request, each a span of its prompt.
+const MOST_PICTURES: usize = 1024;
 
-/// Checks `messages` and gives them with text contents only, leading
-/// instructions joined into one system message.
-pub(super) fn normalize(messages: Option<&Value>) -> Result<Vec<Value>, ApiError> {
+/// The pictures of a request in the order its prompt shows them.
+#[derive(Default)]
+pub(super) struct Pictures<'a> {
+    /// Their URLs, of the first [`MOST_PICTURES`].
+    pub urls: Vec<&'a str>,
+    count: usize,
+    /// Where the request has the first.
+    first: String,
+}
+
+impl<'a> Pictures<'a> {
+    fn add(&mut self, url: &'a str, place: impl FnOnce() -> String) {
+        if self.count == 0 {
+            self.first = place();
+        }
+        if self.count < MOST_PICTURES {
+            self.urls.push(url);
+        }
+        self.count += 1;
+    }
+
+    pub fn check_count(&self) -> Result<(), ApiError> {
+        if self.count <= MOST_PICTURES {
+            return Ok(());
+        }
+        Err(ApiError::invalid(format!(
+            "{}: requests support at most {MOST_PICTURES} images",
+            self.first
+        )))
+    }
+}
+
+/// Checks `messages` and gives them with leading instructions joined into one
+/// system message. A content is a text, or where a model that `sees` is shown
+/// pictures a list of parts, one without a URL for each picture.
+pub(super) fn normalize(
+    messages: Option<&Value>,
+    sees: bool,
+) -> Result<(Vec<Value>, Pictures<'_>), ApiError> {
     let messages = messages
         .and_then(Value::as_array)
         .filter(|messages| !messages.is_empty())
         .ok_or_else(|| ApiError::invalid("messages must be a non-empty array"))?;
     let mut instructions = Vec::new();
     let mut turns = Vec::new();
-    for message in messages {
+    let mut pictures = Pictures::default();
+    for (index, message) in messages.iter().enumerate() {
         let message = message
             .as_object()
             .ok_or_else(|| ApiError::invalid("each message must be an object"))?;
         let role = role_of(message)?;
-        let content = text_of(role, message.get("content"))?;
+        let content = message.get("content");
         if matches!(role, "system" | "developer") && turns.is_empty() {
-            instructions.push(content);
-        } else {
-            append_turn(&mut turns, role, content, message)?;
+            instructions.push(text_of(role, content)?);
+            continue;
         }
+        let content = match content.and_then(Value::as_array) {
+            Some(parts) if sees && shows_pictures(role, parts) => {
+                shown(role, parts, index, &mut pictures)?
+            }
+            _ => text_of(role, content)?.into(),
+        };
+        append_turn(&mut turns, role, content, message)?;
     }
     if !turns.iter().any(|turn| turn["role"] == "user") {
         return Err(ApiError::invalid("messages must include a user message"));
@@ -42,7 +88,7 @@ pub(super) fn normalize(messages: Option<&Value>) -> Result<Vec<Value>, ApiError
         let system = json!({"role": "system", "content": instructions.join("\n\n")});
         turns.insert(0, system);
     }
-    Ok(turns)
+    Ok((turns, pictures))
 }
 
 /// Refuses a tool's result that does not say which call it answers: a template
@@ -85,6 +131,37 @@ fn text_of(role: &str, content: Option<&Value>) -> Result<String, ApiError> {
     }
 }
 
+fn is_picture(part: &Value) -> bool {
+    matches!(part["type"].as_str(), Some("image_url" | "input_image"))
+}
+
+fn shows_pictures(role: &str, parts: &[Value]) -> bool {
+    matches!(role, "user" | "tool") && parts.iter().any(is_picture)
+}
+
+/// The parts of message `index`, in the order the prompt shows them.
+fn shown<'a>(
+    role: &str,
+    parts: &'a [Value],
+    index: usize,
+    pictures: &mut Pictures<'a>,
+) -> Result<Value, ApiError> {
+    let shown = parts.iter().enumerate().map(|(at, part)| {
+        if !is_picture(part) {
+            return Ok(json!({"type": "text", "text": part_text(role, part)?}));
+        }
+        let url = match &part["image_url"] {
+            Value::Object(picture) => picture.get("url").and_then(Value::as_str),
+            url => url.as_str(),
+        };
+        let url = url.ok_or_else(|| ApiError::invalid("invalid image content part"))?;
+        let kind = part["type"].as_str().unwrap_or_default();
+        pictures.add(url, || format!("messages[{index}].content[{at}].{kind}"));
+        Ok(json!({"type": "image_url"}))
+    });
+    shown.collect()
+}
+
 fn part_text<'a>(role: &str, part: &'a Value) -> Result<&'a str, ApiError> {
     let kind = part["type"].as_str().unwrap_or_default();
     let field = match kind {
@@ -99,6 +176,8 @@ fn part_text<'a>(role: &str, part: &'a Value) -> Result<&'a str, ApiError> {
         ("user" | "tool", "image_url" | "input_image") => {
             "image input is not supported: this model is serving without vision"
         }
+        ("user" | "tool", "input_audio") => "input_audio content is not supported",
+        ("user" | "tool", _) if !part.is_object() => "message content parts must be objects",
         ("user" | "tool", _) => "unsupported message content part",
         _ => "only text message content is supported",
     }))
@@ -110,7 +189,7 @@ fn part_text<'a>(role: &str, part: &'a Value) -> Result<&'a str, ApiError> {
 fn append_turn(
     turns: &mut Vec<Value>,
     role: &str,
-    content: String,
+    content: Value,
     message: &Map<String, Value>,
 ) -> Result<(), ApiError> {
     let role = if role == "developer" { "system" } else { role };
