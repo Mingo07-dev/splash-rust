@@ -5,7 +5,8 @@ Glimmer has no place in LLMBar: ``serve`` starts splash-m1 1.9.1-m1.1 for it wit
 its own and stops it at the end. Its files are named by three variables:
 ``SPLASH_RUST_GLIMMER_GGUF``, ``SPLASH_RUST_GLIMMER_DRAFT`` (a folder) and
 ``SPLASH_RUST_M1_191``, the folder that holds the unpacked 1.9.1-m1.1 release (its ``home``
-is made there).
+is made there); a fourth, ``SPLASH_RUST_GLIMMER_MMPROJ``, names the vision projector, for the
+dumps that send pictures.
 """
 
 from __future__ import annotations
@@ -150,8 +151,10 @@ def require_no_model() -> None:
 
 
 @contextmanager
-def serve(family: Family, args: argparse.Namespace) -> Iterator[str]:
-    """The API key of the family's server, which runs while the block does."""
+def serve(family: Family, args: argparse.Namespace, pictures: bool = False) -> Iterator[str]:
+    """The API key of the family's server, which runs while the block does.
+
+    With ``pictures``, Muse Glimmer's takes them too."""
     if family.name == "m6":
         yield json.loads(SETTINGS.read_text())["apiKey"]
         return
@@ -160,12 +163,13 @@ def serve(family: Family, args: argparse.Namespace) -> Iterator[str]:
     release = folder / RELEASE_191
     home = folder / "home"
     home.mkdir(exist_ok=True)
+    eyes = ["--mmproj", _variable("SPLASH_RUST_GLIMMER_MMPROJ")] if pictures else ["--language-only"]
     command = [
         release / "python" / "bin" / "python3", "-u", release / "install" / "launcher.py",
         "serve", "--model", family.model, "--served-model-name", args.model,
         "--model-dir", _variable(family.gguf_variable),
         "--draft-model", _variable("SPLASH_RUST_GLIMMER_DRAFT"),
-        "--language-only", "--offline", "--disable-ane", "--max-context", "128K",
+        *eyes, "--offline", "--disable-ane", "--max-context", "128K",
         "--max-cache-disk", "0", "--verify-rows", "all", "--kv-format", "bf16",
         "--port", str(args.port),
     ]  # fmt: skip

@@ -11,6 +11,16 @@
 
 Run with the release's own Python, which holds its Pillow:
 ``$SPLASH_RUST_M1_191/<release>/python/bin/python3 -I -B scripts/oracle/dump_vision.py pixels``.
+
+``answers`` starts splash-m1 1.9.1-m1.1 with the projector (``family.py``; no other model in
+memory) and asks it the questions about the pictures, at temperature 0. It writes
+
+- ``prompts.json``: each case's messages, its prompt's text and its ids, with the pictures'
+  spans, their pads as many as the server counts;
+- ``answers.json``: each case's answer, its ids and whether a second run gave it too;
+- ``errors.json``: the status and message of each request the server refuses.
+
+A message of ``prompts.json`` names a picture as ``{"picture": <name>}`` among its parts.
 """
 
 from __future__ import annotations
@@ -21,13 +31,17 @@ import hashlib
 import io
 import json
 import random
+import secrets
 import struct
 import sys
+import urllib.error
+import urllib.request
 import warnings
+from collections.abc import Iterator
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import family  # noqa: E402
+import family
 
 GLIMMER = family.FAMILIES["glimmer"]
 OUT = GLIMMER.directory / "vision"
@@ -134,11 +148,199 @@ def dump_pixels() -> None:
     print(f"{len(everything)} cases, {accepted} accepted, digest of all {summary[:16]}")
 
 
-def not_yet() -> None:
-    raise SystemExit("error: this part is not written yet")
+MIMES = {".png": "png", ".jpg": "jpeg", ".webp": "webp", ".gif": "gif", ".bmp": "bmp", ".tiff": "tiff"}
+OPENING, PAD, CLOSING = 200080, 200092, 200081
+LOOK = {
+    "type": "function",
+    "function": {
+        "name": "take_picture",
+        "description": "Takes a picture of the table.",
+        "parameters": {"type": "object", "properties": {}},
+    },
+}
 
 
-PARTS = {"pixels": dump_pixels, "prompts": not_yet, "answers": not_yet}
+def file_url(path: str) -> str:
+    file = OUT / path
+    return f"data:image/{MIMES[file.suffix]};base64," + base64.b64encode(file.read_bytes()).decode()
+
+
+def picture_part(url) -> dict:
+    return {"type": "image_url", "image_url": {"url": url}}
+
+
+class Asker:
+    """What the dump asks of the running server."""
+
+    def __init__(self, port: int, model: str, key: str) -> None:
+        self.port, self.model, self.key = port, model, key
+
+    def post(self, path: str, body: dict) -> dict:
+        request = urllib.request.Request(
+            f"http://127.0.0.1:{self.port}{path}",
+            json.dumps(body).encode(),
+            {"Content-Type": "application/json", "Authorization": f"Bearer {self.key}"},
+        )
+        with urllib.request.urlopen(request, timeout=600) as response:
+            return json.loads(response.read())
+
+    def chat(self, case: dict, files: dict[str, str]) -> dict:
+        """The body of ``case``'s chat, its named pictures filled in."""
+        messages = []
+        for message in case["messages"]:
+            content = message.get("content")
+            if isinstance(content, list):
+                content = [
+                    picture_part(file_url(files[part["picture"]])) if "picture" in part else part
+                    for part in content
+                ]
+            messages.append(message | {"content": content})
+        thinks = {"enable_thinking": False, **GLIMMER.template_kwargs}
+        body = {"messages": messages, "chat_template_kwargs": thinks}
+        return body | ({"tools": case["tools"]} if "tools" in case else {})
+
+    def answer(self, body: dict) -> dict:
+        asked = body | {
+            "model": self.model,
+            "max_tokens": 128,
+            "temperature": 0,
+            "cache_salt": secrets.token_hex(16),
+        }
+        return self.post("/v1/chat/completions", asked)
+
+    def tokens(self, text: str) -> list[int]:
+        return self.post("/tokenize", {"content": text})["tokens"]
+
+
+def question(pictures: list[str], text: str) -> dict:
+    parts = [{"picture": name} for name in pictures]
+    return {"role": "user", "content": [*parts, {"type": "text", "text": text}]}
+
+
+def named_pictures(case: dict) -> list[str]:
+    """Its pictures as the prompt holds them."""
+    contents = [message.get("content") for message in case["messages"]]
+    parts = [part for content in contents if isinstance(content, list) for part in content]
+    return [part["picture"] for part in parts if "picture" in part]
+
+
+def widen(tokens: list[int], pictures: list[str], counts: dict[str, int]) -> tuple[list[int], list[dict]]:
+    """The ids with each picture's pad as often as it has tokens, and where those are."""
+    ids, spans, names = [], [], iter(pictures)
+    for token in tokens:
+        if token != PAD:
+            ids.append(token)
+            continue
+        name = next(names)
+        spans.append({"picture": name, "offset": len(ids) + 1, "tokens": counts[name]})
+        ids += [OPENING, *[PAD] * counts[name], CLOSING]
+    if next(names, None) is not None:
+        raise SystemExit(f"error: a picture of {pictures} has no pad in its prompt")
+    return ids, spans
+
+
+def conversations(listed: dict) -> list[dict]:
+    """The cases, those that go on without the answer that comes first."""
+    cases = [
+        {"name": one["name"], "messages": [question([one["name"]], one["question"])]}
+        for one in listed["pictures"]
+        if "question" in one
+    ]
+    for one in listed["conversations"]:
+        first, *later = one["questions"]
+        case = {"name": one["name"], "messages": [question(one["pictures"], first)]}
+        cases.append(case | ({"later": later} if later else {}))
+    call = {"id": "call_1", "type": "function", "function": {"name": "take_picture", "arguments": "{}"}}
+    messages = [
+        {"role": "user", "content": "Take a picture of the table and tell me what lies on it."},
+        {"role": "assistant", "content": None, "tool_calls": [call]},
+        {"role": "tool", "tool_call_id": "call_1", "content": [{"picture": "exact"}]},
+    ]
+    return [*cases, {"name": "tool_picture", "messages": messages, "tools": [LOOK]}]
+
+
+def ask_case(asker: Asker, case: dict, files: dict[str, str], counts: dict[str, int]) -> tuple[dict, dict]:
+    """The prompt and the answer of one case."""
+    body = asker.chat(case, files)
+    prompt = asker.post("/apply-template", body | {"add_generation_prompt": True})["prompt"]
+    ids, spans = widen(asker.tokens(prompt), named_pictures(case), counts)
+    runs = [asker.answer(body) for _ in range(2)]
+    messages = [run["choices"][0]["message"] for run in runs]
+    if runs[0]["usage"]["prompt_tokens"] != len(ids):
+        raise SystemExit(f"error: {case['name']}: {len(ids)} ids, the server counts {runs[0]['usage']}")
+    text = messages[0]["content"] or ""
+    answer = {
+        "name": case["name"],
+        "message": messages[0],
+        "tokens": asker.tokens(text),
+        "completion_tokens": runs[0]["usage"]["completion_tokens"],
+        "finish_reason": runs[0]["choices"][0]["finish_reason"],
+        "repeats": all(message.get("content") == text for message in messages),
+    }
+    print(f"{case['name']}: prompt {len(ids)}, repeats {answer['repeats']}: {text[:90]!r}", flush=True)
+    return case | {"prompt": prompt, "ids": ids, "spans": spans}, answer
+
+
+def refused_bodies(refused: list[dict]) -> Iterator[tuple[str, list[dict]]]:
+    """Requests the server refuses, each with its name."""
+    ask = {"type": "text", "text": "What is this?"}
+
+    def user(*parts) -> list[dict]:
+        return [{"role": "user", "content": [*parts, ask]}]
+
+    for case in refused:
+        url = file_url(case["file"]) if "file" in case else payload_url(case)
+        yield case["name"], user(picture_part(url))
+    tiny = picture_part(file_url("pictures/tiny.png"))
+    full = picture_part(file_url("pictures/over.png"))
+    yield "system_picture", [{"role": "system", "content": [tiny]}, *user()]
+    yield "assistant_picture", [*user(), {"role": "assistant", "content": [tiny]}, *user()]
+    yield "url_not_text", user(picture_part(7))
+    yield "no_url", user({"type": "image_url"})
+    yield "unknown_part", user({"type": "picture", "picture": "x"})
+    yield "sound_part", user({"type": "input_audio", "input_audio": {"data": ""}})
+    yield "part_not_object", user("picture")
+    yield "too_many", user(*[tiny] * 1025)
+    yield "fill_the_context", user(*[full] * 32)
+
+
+def refusal(asker: Asker, name: str, messages: list[dict]) -> dict:
+    try:
+        asker.answer({"messages": messages})
+    except urllib.error.HTTPError as error:
+        return {"name": name, "status": error.code, "body": json.loads(error.read())}
+    raise SystemExit(f"error: the server took {name}, which it was to refuse")
+
+
+def dump_answers() -> None:
+    listed = json.loads((OUT / "pictures.json").read_text())
+    prepared = json.loads((OUT / "cases.json").read_text())
+    known = prepared["pictures"]
+    # One of the damaged pictures is read all the same.
+    refused = [case for case in prepared["refused"] if "error" in case]
+    files = {case["name"]: case["file"] for case in known}
+    counts = {case["name"]: case["tokens"] for case in known}
+    args = argparse.Namespace(port=GLIMMER.port, model=GLIMMER.model)
+    prompts, answers = [], []
+    with family.serve(GLIMMER, args, pictures=True) as key:
+        asker = Asker(args.port, args.model, key)
+        errors = [refusal(asker, *one) for one in refused_bodies(refused)]
+        for case in conversations(listed):
+            later = case.pop("later", [])
+            prompt, answer = ask_case(asker, case, files, counts)
+            prompts.append(prompt), answers.append(answer)
+            for turn, text in enumerate(later, start=2):
+                said = {"role": "assistant", "content": answer["message"]["content"]}
+                asked = {"role": "user", "content": text}
+                case = {"name": f"{case['name']}_{turn}", "messages": [*case["messages"], said, asked]}
+                prompt, answer = ask_case(asker, case, files, counts)
+                prompts.append(prompt), answers.append(answer)
+    for name, found in {"prompts": prompts, "answers": answers, "errors": errors}.items():
+        (OUT / f"{name}.json").write_text(json.dumps(found, ensure_ascii=False, indent=1) + "\n")
+    print(f"{len(answers)} answers, {sum(one['repeats'] for one in answers)} repeat; {len(errors)} errors")
+
+
+PARTS = {"pixels": dump_pixels, "answers": dump_answers}
 
 
 def main() -> None:
