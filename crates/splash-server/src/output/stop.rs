@@ -93,8 +93,12 @@ impl Stops {
         self.held.drain(..cut).collect()
     }
 
-    /// The text held when the output ends with no match.
+    /// The text held when the output, or a part of it that no stop goes on
+    /// past, ends with no match.
     pub fn finish(&mut self) -> String {
+        for stop in &mut self.stops {
+            stop.matched = 0;
+        }
         std::mem::take(&mut self.held)
     }
 

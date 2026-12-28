@@ -53,7 +53,10 @@ impl Request {
             prompt,
             generation,
             delivery,
-            format: Format::Chat { thinking, tools },
+            format: Format::Chat {
+                opening: rendered.opening,
+                tools,
+            },
             thinking: Some(Thinking {
                 effort: effort.map(str::to_owned),
                 on: thinking,

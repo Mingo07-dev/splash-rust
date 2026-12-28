@@ -8,6 +8,9 @@ pub const THINK_END: &str = "\u{FDD0}</think>";
 pub const TOOL_CALL_CLOSE: &str = "\u{FDD0}</tool_call>";
 /// What the chat template writes to open a call.
 pub const CALL_OPEN: &str = "\u{FDD0}<tool_call>\n<function=";
+/// What stand before a message's header and before its text.
+pub const START: &str = "\u{FDD0}<|start|>";
+pub const MESSAGE: &str = "\u{FDD0}<|message|>";
 
 /// `text` as the client reads it.
 pub fn unmark(text: &str) -> String {

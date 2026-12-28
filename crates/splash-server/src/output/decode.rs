@@ -9,10 +9,24 @@ pub enum Tag {
     ToolCallClose,
     Think,
     ThinkEnd,
+    Start,
+    Message,
+    /// The end of a message that another follows.
+    Eom,
 }
 
 impl Tag {
-    pub const ALL: [Tag; 4] = [Tag::ToolCall, Tag::ToolCallClose, Tag::Think, Tag::ThinkEnd];
+    pub const ALL: [Tag; 7] = [
+        Tag::ToolCall,
+        Tag::ToolCallClose,
+        Tag::Think,
+        Tag::ThinkEnd,
+        Tag::Start,
+        Tag::Message,
+        Tag::Eom,
+    ];
+    pub const QWEN4: [Tag; 4] = [Tag::ToolCall, Tag::ToolCallClose, Tag::Think, Tag::ThinkEnd];
+    pub const GLIMMER: [Tag; 3] = [Tag::Start, Tag::Message, Tag::Eom];
 
     /// The text of its token, by which a tokenizer names it.
     pub fn text(self) -> &'static str {
@@ -21,7 +35,15 @@ impl Tag {
             Tag::ToolCallClose => "</tool_call>",
             Tag::Think => "<think>",
             Tag::ThinkEnd => "</think>",
+            Tag::Start => "<|start|>",
+            Tag::Message => "<|message|>",
+            Tag::Eom => "<|eom|>",
         }
+    }
+
+    /// Whether it is no part of a text completion.
+    pub fn is_control(self) -> bool {
+        Tag::GLIMMER.contains(&self)
     }
 
     pub fn from_text(text: &str) -> Option<Tag> {
@@ -52,14 +74,18 @@ impl Decoder {
                 self.pending.extend_from_slice(bytes);
                 self.drain(text);
             }
-            // A tag ends the run of bytes before it.
             Piece::Tag(tag) => {
-                append(text, &String::from_utf8_lossy(&self.pending));
-                self.pending.clear();
+                self.end_run(text);
                 text.push(SENTINEL);
                 text.push_str(tag.text());
             }
         }
+    }
+
+    /// Gives the bytes a tag ends the run of, whole or not.
+    pub fn end_run(&mut self, text: &mut String) {
+        append(text, &String::from_utf8_lossy(&self.pending));
+        self.pending.clear();
     }
 
     fn drain(&mut self, text: &mut String) {

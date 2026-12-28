@@ -49,9 +49,9 @@ impl Chat {
     pub fn new(format: ChatFormat, tokenizer: Tokenizer, template: ChatTemplate) -> Self {
         let added = tokenizer.added_tokens().map(|(text, _)| text);
         let quoter = Quoter::new(added.chain(format.literals().iter().copied()));
-        let tags = Tag::ALL
-            .into_iter()
-            .filter_map(|tag| Some((tag, tokenizer.token_to_id(tag.text())?)))
+        let tags = format.tags().iter();
+        let tags = tags
+            .filter_map(|&tag| Some((tag, tokenizer.token_to_id(tag.text())?)))
             .collect();
         Self {
             format,

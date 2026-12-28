@@ -15,6 +15,7 @@ use super::{Delta, Mode, Tool};
 mod calls;
 mod conversions;
 mod front;
+mod messages;
 mod pieces;
 mod reading;
 

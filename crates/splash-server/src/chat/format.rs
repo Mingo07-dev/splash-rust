@@ -5,6 +5,7 @@
 //! (Apache-2.0; see NOTICE).
 
 use crate::engine::Sampling;
+use crate::output::Tag;
 
 const QWEN4_SAMPLING: Sampling = Sampling {
     temperature: 1.0,
@@ -41,6 +42,14 @@ impl ChatFormat {
         match self {
             Self::Qwen4 => QWEN4_SAMPLING,
             Self::Glimmer => GLIMMER_SAMPLING,
+        }
+    }
+
+    /// The tokens that mean something in an answer.
+    pub(super) fn tags(self) -> &'static [Tag] {
+        match self {
+            Self::Qwen4 => &Tag::QWEN4,
+            Self::Glimmer => &Tag::GLIMMER,
         }
     }
 

@@ -5,7 +5,7 @@
 //! reasoning's tokens are counted as they come.
 
 use crate::chat::Chat;
-use crate::output::{Delta, End, Finished, Format, Mode, Output, Piece, Tag};
+use crate::output::{Delta, End, Finished, Format, Mode, Opening, Output, Piece, Tag};
 
 pub(crate) struct Reader<'a> {
     chat: &'a Chat,
@@ -23,14 +23,14 @@ pub(crate) struct Read {
 
 impl<'a> Reader<'a> {
     pub fn new(chat: &'a Chat, format: Format, mode: Mode, stops: Vec<String>) -> Self {
-        let thinking = matches!(format, Format::Chat { thinking: true, .. });
+        let opening = match format {
+            Format::Text => Opening::Answer,
+            Format::Chat { opening, .. } => opening,
+        };
         Self {
             chat,
             output: Output::new(format, mode, stops),
-            reasoning: ReasoningCount {
-                open: thinking,
-                ..ReasoningCount::default()
-            },
+            reasoning: ReasoningCount::new(opening),
         }
     }
 
@@ -71,9 +71,11 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Counts the tokens before the one that ends the reasoning.
+/// Counts the tokens of the reasoning, without those that open and end it.
 #[derive(Debug, Default)]
 struct ReasoningCount {
+    /// It is messages, which may come at any place, not one opening part.
+    returns: bool,
     open: bool,
     tokens: u32,
     /// Those before the last `<tool_call>`. Whether it ends the reasoning is
@@ -82,9 +84,22 @@ struct ReasoningCount {
 }
 
 impl ReasoningCount {
+    fn new(opening: Opening) -> Self {
+        Self {
+            returns: !matches!(opening, Opening::Reasoning | Opening::Answer),
+            open: opening == Opening::Reasoning,
+            ..Self::default()
+        }
+    }
+
     /// Takes the next token; `goes_on` says whether the text up to it is still
     /// reasoning.
     fn add(&mut self, tag: Option<Tag>, goes_on: bool) {
+        if self.returns {
+            self.tokens += u32::from(self.open && goes_on);
+            self.open = goes_on;
+            return;
+        }
         if !self.open {
             return;
         }
@@ -124,7 +139,11 @@ mod tests {
             parameters: json!({}),
         };
         let format = Format::Chat {
-            thinking,
+            opening: if thinking {
+                Opening::Reasoning
+            } else {
+                Opening::Answer
+            },
             tools: tools.then_some(tool).into_iter().collect(),
         };
         let mut reader = Reader::new(&chat, format, Mode::Complete, Vec::new());
@@ -146,6 +165,53 @@ mod tests {
         ] {
             assert_eq!(counted(text, true, tools), expected, "{text} {tools}");
             assert_eq!(counted(text, false, tools), 0, "{text} {tools}");
+        }
+    }
+
+    #[test]
+    fn muse_glimmers_reasoning_is_its_messages_to_itself() {
+        let chat = Chat::new(
+            ChatFormat::Glimmer,
+            tiny::glimmer_tokenizer(),
+            tiny::glimmer_template(),
+        );
+        for (text, expected) in [
+            (
+                " to=self<|message|>ab<|eom|><|start|>assistant to=user<|message|>c",
+                2,
+            ),
+            (
+                " to=user<|message|>c<|eom|><|start|>assistant to=self<|message|>a<|eom|>\
+                 <|start|>assistant to=self<|message|>b",
+                2,
+            ),
+            (" to=user<|message|>ab", 0),
+            // A recipient that only begins as itself is a tool.
+            (" to=selfish<|message|>ab<|eom|>", 0),
+            (
+                " to=self<|message|>a<|eom|><|start|>assistant to=f<|message|>c",
+                1,
+            ),
+            (" to=self<|message|>a<|eot|>", 2),
+            (" to=self", 0),
+            ("", 0),
+        ] {
+            for opening in [Opening::Header, Opening::HeaderUnseen] {
+                let tool = Tool {
+                    name: "f".to_owned(),
+                    parameters: json!({}),
+                };
+                let format = Format::Chat {
+                    opening,
+                    tools: vec![tool],
+                };
+                let mut reader = Reader::new(&chat, format, Mode::Complete, Vec::new());
+                let read = reader.read(&chat.tokenize(text));
+                assert_eq!(reader.reasoning_tokens(), expected, "{text}");
+                let shown = |delta: &Delta| matches!(delta, Delta::Reasoning(_));
+                let shows = read.deltas.iter().any(shown);
+                assert_eq!(shows, expected > 0 && opening == Opening::Header, "{text}");
+            }
         }
     }
 

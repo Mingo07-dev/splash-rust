@@ -4,10 +4,10 @@ use serde_json::json;
 
 use super::*;
 use crate::output::decode::{Piece, Tag};
-use crate::output::{End, Finished, Format, Output};
+use crate::output::{End, Finished, Format, Opening, Output};
 
 /// The tokens of `text`: each tag one token, the rest `size` bytes a token.
-fn tokens(text: &str, size: usize) -> Vec<Piece<'_>> {
+pub(super) fn tokens(text: &str, size: usize) -> Vec<Piece<'_>> {
     let mut pieces = Vec::new();
     let mut rest = text.as_bytes();
     while !rest.is_empty() {
@@ -31,7 +31,7 @@ fn tokens(text: &str, size: usize) -> Vec<Piece<'_>> {
 }
 
 /// The deltas of an output of `pieces`, and how it ended.
-fn run(
+pub(super) fn run(
     pieces: &[Piece<'_>],
     format: Format,
     mode: Mode,
@@ -50,7 +50,12 @@ fn run(
 }
 
 fn chat(thinking: bool, tools: Vec<Tool>) -> Format {
-    Format::Chat { thinking, tools }
+    let opening = if thinking {
+        Opening::Reasoning
+    } else {
+        Opening::Answer
+    };
+    Format::Chat { opening, tools }
 }
 
 #[test]

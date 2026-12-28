@@ -1,10 +1,10 @@
 //! How a model family writes a call of a tool.
 //!
-//! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
-//! server/chat_format.py, ToolCallSyntax (Apache-2.0; see NOTICE). Changes: the
-//! tagged format only, its ends written out.
+//! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee) and 1.9.1-m1.1
+//! (353ce8f3), server/chat_format.py, ToolCallSyntax (Apache-2.0; see NOTICE).
+//! Changes: the tagged formats only, their ends written out.
 
-use super::tags::{CALL_OPEN, THINK_END, TOOL_CALL_CLOSE};
+use super::tags::{CALL_OPEN, MESSAGE, THINK_END, TOOL_CALL_CLOSE};
 
 #[derive(Debug)]
 pub struct Syntax {
@@ -53,4 +53,23 @@ pub const QWEN4: Syntax = Syntax {
         "\n</parameter>\n\u{FDD0}</tool_call>",
     ],
     value_closes: &["\n</parameter>\n"],
+};
+
+/// A message to the function, whose text holds the arguments. The line breaks
+/// between its tags may be missing.
+pub const GLIMMER: Syntax = Syntax {
+    call_open: "\u{FDD0}<|start|>assistant to=",
+    name_end: MESSAGE,
+    text_markers: [&[], &[]],
+    parameter_open: "<atem:parameter name=\"",
+    parameter_named: "\">",
+    call_tags: &["<atem:parameter name=\"", "</atem:invoke>"],
+    call_close: "</atem:function_calls>",
+    value_ends: &[
+        "</atem:parameter>\n<atem:parameter name=\"",
+        "</atem:parameter>\n</atem:invoke>",
+        "</atem:parameter><atem:parameter name=\"",
+        "</atem:parameter></atem:invoke>",
+    ],
+    value_closes: &["</atem:parameter>\n", "</atem:parameter>"],
 };

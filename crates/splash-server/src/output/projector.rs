@@ -40,7 +40,7 @@ enum Step {
 }
 
 /// The calls of an answer.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct Calls {
     /// The calls given to the client, a cut one included.
     pub made: usize,
