@@ -8,6 +8,7 @@ use std::net::{IpAddr, TcpStream};
 
 use serde_json::{Map, Value, json};
 
+use super::client::{Client, Interruption};
 use super::request::Request;
 use super::{State, generation};
 use crate::answer::Kind;
@@ -78,9 +79,24 @@ pub(super) fn answer(
         Route::Model(name) => one_model(state, name)?,
         Route::Tokenize => tokenize(state, &body()?)?,
         Route::ApplyTemplate => apply_template(state, &body()?)?,
-        Route::Chat => return generate(state, Kind::Chat, body()?, client),
-        Route::Text => return generate(state, Kind::Text, body()?, client),
+        Route::Chat => return complete(state, Kind::Chat, body()?, client),
+        Route::Text => return complete(state, Kind::Text, body()?, client),
     }))
+}
+
+/// Completes what `body` holds, unless its client leaves before that is asked
+/// of the engine.
+fn complete(
+    state: &State,
+    kind: Kind,
+    body: Map<String, Value>,
+    client: &TcpStream,
+) -> Result<Option<Response>, ApiError> {
+    match generate(state, kind, body, Client::new(client)) {
+        Ok(response) => Ok(response),
+        Err(Interruption::ClientGone) => Ok(None),
+        Err(Interruption::Failed(error)) => Err(error),
+    }
 }
 
 /// Generates what `body` asks for. The body is not kept meanwhile.
@@ -88,11 +104,12 @@ fn generate(
     state: &State,
     kind: Kind,
     body: Map<String, Value>,
-    client: &TcpStream,
-) -> Result<Option<Response>, ApiError> {
+    mut client: Client,
+) -> Result<Option<Response>, Interruption> {
     check_model(state, &body)?;
     let request = Request::read(kind, &state.chat, state.engine.context_length(), &body)?;
     drop(body);
+    client.waits(request.generation.timeout);
     generation::run(state, request, client)
 }
 

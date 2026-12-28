@@ -3,9 +3,9 @@
 //!
 //! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
 //! server/server.py and server/dialects/openai.py (Apache-2.0; see NOTICE).
-//! Changes: no time limit but the one a request asks for.
+//! Changes: one request at a time, its events read from a channel.
 
-use std::io::{self, Read};
+use std::io;
 use std::net::TcpStream;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,6 +13,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
 use super::State;
+use super::client::{Client, Interruption};
 use super::request::Request;
 use crate::answer::{Answer, Message, Reader, Tally};
 use crate::engine::{Event, FinishReason, Job};
@@ -21,23 +22,8 @@ use crate::http::{EventStream, Response};
 use crate::log::{self, Ending, Thinking};
 use crate::output::{Delta, End, Mode};
 
-/// How often a generation looks whether its client is still there.
-const POLL: Duration = Duration::from_millis(200);
 /// The longest a stream says nothing.
 const KEEPALIVE: Duration = Duration::from_secs(2);
-
-/// What ends a generation before its answer is whole.
-enum Interruption {
-    ClientGone,
-    Failed(ApiError),
-}
-
-/// The only thing written to is the client.
-impl From<io::Error> for Interruption {
-    fn from(_: io::Error) -> Self {
-        Self::ClientGone
-    }
-}
 
 /// Where the answer goes.
 enum Sink<'a> {
@@ -60,43 +46,38 @@ impl Drop for CancelOnDrop {
 /// A generation the engine took.
 struct Run<'a> {
     state: &'a State,
-    client: &'a TcpStream,
+    client: Client<'a>,
     number: u64,
-    deadline: Option<Instant>,
     thinking: Option<Thinking>,
     answer: Answer,
     reader: Reader<'a>,
     tally: Tally,
     sink: Sink<'a>,
-    /// When the client was last seen there.
-    seen: Instant,
 }
 
 /// Generates what `request` asks for. Gives the response still to be sent,
-/// none if the client has it all or is gone; an error if the engine did not
-/// take the job.
+/// none if the client has it all or left meanwhile; an error if the engine did
+/// not get the job or did not take it.
 pub(super) fn run(
     state: &State,
     request: Request,
-    client: &TcpStream,
-) -> Result<Option<Response>, ApiError> {
-    let now = Instant::now();
-    if is_gone(client) {
-        return Ok(None);
-    }
+    mut client: Client,
+) -> Result<Option<Response>, Interruption> {
+    client.check()?;
     let cancel = CancelOnDrop(Arc::default());
     // Bounded by the context, which is a `u32`.
-    let tally = Tally::new(request.prompt.len() as u32, now);
-    let events = state.engine.submit(Job {
+    let tally = Tally::new(request.prompt.len() as u32, Instant::now());
+    let job = Job {
         prompt: request.prompt,
         sampling: request.generation.sampling,
         max_tokens: request.max_tokens,
         cache_salt: request.generation.cache_salt,
         cancel: Arc::clone(&cancel.0),
-    })?;
+    };
+    let events = state.engine.submit(job).map_err(ApiError::from)?;
     let (mode, sink) = if request.delivery.stream {
         let sink = Sink::Stream {
-            events: EventStream::new(client),
+            events: EventStream::new(client.stream()),
             include_usage: request.delivery.include_usage,
         };
         (Mode::Streamed, sink)
@@ -108,16 +89,11 @@ pub(super) fn run(
         state,
         client,
         number: state.requests.fetch_add(1, Ordering::Relaxed) + 1,
-        deadline: request
-            .generation
-            .timeout
-            .and_then(|timeout| now.checked_add(timeout)),
         thinking: request.thinking,
         answer: Answer::new(request.kind, state.served_name.clone()),
         reader: Reader::new(&state.chat, request.format, mode, stops),
         tally,
         sink,
-        seen: now,
     };
     let outcome = run.follow(&events);
     // Before the last write, which a slow client can hold up.
@@ -132,8 +108,8 @@ impl Run<'_> {
     /// Passes the events on until the answer ends.
     fn follow(&mut self, events: &Receiver<Event>) -> Result<End, Interruption> {
         loop {
-            let event = events.recv_timeout(self.patience());
-            self.check_client()?;
+            let event = events.recv_timeout(self.client.patience());
+            self.client.check()?;
             match event {
                 Ok(Event::Started { cached_tokens }) => self.start(cached_tokens)?,
                 Ok(Event::Tokens(tokens)) => self.pass_on(&tokens)?,
@@ -148,28 +124,6 @@ impl Run<'_> {
             }
             self.keep_alive()?;
         }
-    }
-
-    /// How long to wait for an event before looking around.
-    fn patience(&self) -> Duration {
-        self.deadline.map_or(POLL, |deadline| {
-            POLL.min(deadline.saturating_duration_since(Instant::now()))
-        })
-    }
-
-    fn check_client(&mut self) -> Result<(), Interruption> {
-        let now = Instant::now();
-        if self.deadline.is_some_and(|deadline| now >= deadline) {
-            let late = ApiError::new(504, "request_timeout", "request timed out");
-            return Err(Interruption::Failed(late));
-        }
-        if now.duration_since(self.seen) >= POLL {
-            if is_gone(self.client) {
-                return Err(Interruption::ClientGone);
-            }
-            self.seen = now;
-        }
-        Ok(())
     }
 
     fn start(&mut self, cached_tokens: u32) -> io::Result<()> {
@@ -276,20 +230,4 @@ fn chunks<'a>(answer: &'a Answer, deltas: &'a [Delta]) -> impl Iterator<Item = s
 
 fn broken(message: impl Into<String>) -> Interruption {
     Interruption::Failed(ApiError::new(500, "runtime_error", message))
-}
-
-/// Whether the client closed its side. Its one request is read, so anything
-/// else it sends is thrown away.
-fn is_gone(mut client: &TcpStream) -> bool {
-    if client.set_nonblocking(true).is_err() {
-        return true;
-    }
-    let gone = match client.read(&mut [0; 4096]) {
-        Ok(count) => count == 0,
-        Err(error) => !matches!(
-            error.kind(),
-            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
-        ),
-    };
-    client.set_nonblocking(false).is_err() || gone
 }
