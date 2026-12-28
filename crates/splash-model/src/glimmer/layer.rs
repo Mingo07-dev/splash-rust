@@ -13,12 +13,12 @@ use super::kv::KvStep;
 use super::weights::LayerWeights;
 use crate::Result;
 use crate::ops::{
-    DENSE_ATTENTION_PACKED, DenseAttentionScratch, Input, LinearOps, LinearScratch,
-    ProjectionInput, StreamRows, Target, add_residual, add_residual_and_norm, dense_attention,
-    norm_stream,
+    DENSE_ATTENTION_PACKED, DenseAttentionScratch, DenseAttentionSize, Input, LinearOps,
+    LinearScratch, ProjectionInput, StreamRows, Target, add_residual, add_residual_and_norm,
+    dense_attention, norm_stream,
 };
 use crate::planes::{Floats, Planes};
-use crate::scratch::{Rows, linear_scratch};
+use crate::scratch::{Rows, linear_scratch, overlaid};
 use crate::selection::RowMode;
 
 /// Weights that take the same rows, on the tiles of a mode.
@@ -92,7 +92,8 @@ pub(super) struct LayerScratch {
     pub stream: Buffer,
     /// The stream as the next projection takes it. This and the rest are bf16.
     normalized: Buffer,
-    /// The attention's queries, gates, keys and values, and what it reads.
+    /// The attention's queries, gates, keys and values, and what it reads: with
+    /// the attention's own scratch over the memory of the MLP's two.
     packed: Buffer,
     read: Buffer,
     /// The MLP's gates, and the up projection's rows by them.
@@ -119,15 +120,31 @@ impl LayerScratch {
         let projections = layers.iter().flat_map(Layer::projections).chain([head]);
         let projections = projections.map(|(p, columns)| (p.linear, p.segments, columns));
         let held = Rows { device, rows };
+        let size = DenseAttentionSize::new(lanes, rows, tokens);
+        let [queries, partials, statistics] = size.bytes();
+        // The MLP starts once all that the attention leaves is in the stream.
+        let ([packed, read, attention @ ..], [gates, gated]) = overlaid(
+            device,
+            (
+                [
+                    held.bf16_bytes(DENSE_ATTENTION_PACKED),
+                    held.bf16_bytes(dims.attention_width()),
+                    queries,
+                    partials,
+                    statistics,
+                ],
+                [held.bf16_bytes(dims.mlp); 2],
+            ),
+        )?;
         Ok(Self {
             stream: held.f32(dims.hidden)?,
             normalized: held.bf16(dims.hidden)?,
-            packed: held.bf16(DENSE_ATTENTION_PACKED)?,
-            read: held.bf16(dims.attention_width())?,
-            gates: held.bf16(dims.mlp)?,
-            gated: held.bf16(dims.mlp)?,
+            packed,
+            read,
+            gates,
+            gated,
             sublayer: held.bf16(dims.hidden)?,
-            attention: DenseAttentionScratch::new(device, lanes, rows, tokens)?,
+            attention: DenseAttentionScratch::over(size, attention),
             linear: linear_scratch(device, projections, rows)?,
         })
     }

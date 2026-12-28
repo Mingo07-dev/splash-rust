@@ -29,7 +29,9 @@ pub use attention::{
 pub use block::{Block, MAX_BLOCK_ROWS, MAX_PROMPT_ROWS};
 pub use copy::{RowsAt, copy_rows, copy_stream_rows};
 pub(crate) use dense_attention::dense_attention_commit;
-pub use dense_attention::{DENSE_ATTENTION_PACKED, DenseAttentionScratch, dense_attention};
+pub use dense_attention::{
+    DENSE_ATTENTION_PACKED, DenseAttentionScratch, DenseAttentionSize, dense_attention,
+};
 pub use draft::{
     CONV_GROUP, CONV_STAGES, CONV_TAPS, ConvStage, DRAFT_HEAD, DRAFT_ROWS, DRAFT_WINDOW,
     DraftAttention, DraftAttentionScratch, DraftHeads, DraftRing, HeadNorms, Rotation, draft_conv,

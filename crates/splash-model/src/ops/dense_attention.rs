@@ -164,14 +164,20 @@ pub struct DenseAttentionScratch {
     /// Each split's weighted values, and their scores' maximum and sum.
     partials: Buffer,
     statistics: Buffer,
+    size: DenseAttentionSize,
+}
+
+/// What a [`DenseAttentionScratch`] has room for.
+#[derive(Clone, Copy, Debug)]
+pub struct DenseAttentionSize {
     slots: u32,
     staged: u32,
 }
 
-impl DenseAttentionScratch {
+impl DenseAttentionSize {
     /// For steps of up to `lanes` lanes of up to `tokens` tokens, or of as many
     /// rows apart as they take, and prompts of up to `rows` rows.
-    pub fn new(device: &Device, lanes: usize, rows: u32, tokens: u32) -> Result<Self> {
+    pub fn new(lanes: usize, rows: u32, tokens: u32) -> Self {
         let lanes = lanes as u32;
         let apart = MAX_LANES as u32;
         let splits = SEQUENCE_SPLITS
@@ -182,16 +188,40 @@ impl DenseAttentionScratch {
             .max(apart * chunk_stride(1))
             .max(chunk_stride(rows));
         let staged = KV_HEADS * staged;
-        let slot_rows = (slots * TILE_ROWS * GROUP) as usize;
-        let queries = (staged * GROUP * HEAD) as usize;
-        let private = |bytes: usize| device.buffer(bytes, Storage::Private);
-        Ok(Self {
-            queries: private(queries * 2)?,
-            partials: private(slot_rows * HEAD as usize * size_of::<f32>())?,
-            statistics: private(slot_rows * 2 * size_of::<f32>())?,
-            slots,
-            staged,
-        })
+        Self { slots, staged }
+    }
+
+    /// The lengths of the scratch's buffers.
+    pub fn bytes(self) -> [usize; 3] {
+        let slot_rows = (self.slots * TILE_ROWS * GROUP) as usize;
+        let queries = (self.staged * GROUP * HEAD) as usize;
+        [
+            queries * size_of::<u16>(),
+            slot_rows * HEAD as usize * size_of::<f32>(),
+            slot_rows * 2 * size_of::<f32>(),
+        ]
+    }
+}
+
+impl DenseAttentionScratch {
+    /// Of the `size` for as many lanes, rows and tokens.
+    pub fn new(device: &Device, lanes: usize, rows: u32, tokens: u32) -> Result<Self> {
+        let size = DenseAttentionSize::new(lanes, rows, tokens);
+        let [queries, partials, statistics] = size
+            .bytes()
+            .map(|bytes| device.buffer(bytes, Storage::Private));
+        Ok(Self::over(size, [queries?, partials?, statistics?]))
+    }
+
+    /// Over buffers of [`DenseAttentionSize::bytes`].
+    pub fn over(size: DenseAttentionSize, buffers: [Buffer; 3]) -> Self {
+        let [queries, partials, statistics] = buffers;
+        Self {
+            queries,
+            partials,
+            statistics,
+            size,
+        }
     }
 }
 
@@ -215,8 +245,8 @@ pub fn dense_attention(
     let mut sequences = step.block.sequences.iter();
     let fits = sequences.all(|s| s.skipped == s.depth)
         && norms.iter().all(|n| n.len() == HEAD as usize * 4)
-        && plan.staged <= scratch.staged
-        && plan.slots <= scratch.slots
+        && plan.staged <= scratch.size.staged
+        && plan.slots <= scratch.size.slots
         && packed.len() >= rows * DENSE_ATTENTION_PACKED as usize * 2
         && output.rows.len() >= rows * HIDDEN_WIDTH as usize * 2;
     if !fits {
@@ -543,7 +573,7 @@ mod tests {
                 let step = states.prefill(&device, 0, block).unwrap();
                 states.keep_prefill(&step);
                 let run = |plan: &Plan| {
-                    assert!(plan.slots <= scratch.slots);
+                    assert!(plan.slots <= scratch.size.slots);
                     let bytes = (rows * HIDDEN_WIDTH) as usize * 2;
                     let hidden = device.buffer(bytes, Storage::Shared).unwrap();
                     let output = ProjectionInput {
@@ -584,7 +614,7 @@ mod tests {
                 let fits = |step: &KvStep| {
                     let plans = [0, 1].map(|layer| Plan::new(step, layer).unwrap());
                     let mut plans = plans.iter();
-                    plans.all(|p| p.slots <= scratch.slots && p.staged <= scratch.staged)
+                    plans.all(|p| p.slots <= scratch.size.slots && p.staged <= scratch.size.staged)
                 };
                 while states.committed(0) + rows <= tokens - 16 {
                     for lane in lanes {
