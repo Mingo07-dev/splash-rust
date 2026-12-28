@@ -3,9 +3,12 @@
 //! [`ChatTemplate`] compiles a GGUF `tokenizer.chat_template` Jinja template and
 //! renders it the way `apply_chat_template(tokenize=False)` does: Hugging Face
 //! syntax options (`trim_blocks`, `lstrip_blocks`, no trailing newline), a
-//! Python-style `tojson` filter, `raise_exception`, Python methods through
-//! `pycompat`, and the standard context (`messages`, `tools`, `documents`,
-//! `add_generation_prompt`, plus caller-supplied `kwargs`).
+//! Python-style `tojson` filter, `raise_exception`, `strftime_now`, Python
+//! methods through `pycompat`, and the standard context (`messages`, `tools`,
+//! `documents`, `add_generation_prompt`, plus caller-supplied `kwargs`).
+
+use std::ffi::CString;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// GGUF metadata key holding the chat template.
 const KEY_CHAT_TEMPLATE: &str = "tokenizer.chat_template";
@@ -22,6 +25,9 @@ const SPECIAL_TOKENS: [(&str, &str); 3] = [
 
 /// Pattern matching HF's `{% generation %}` and `{% endgeneration %}` block tags.
 const GENERATION_TAG_PATTERN: &str = r"\{%(-?)\s*(end)?generation\s*(-?)%\}";
+
+/// The most bytes a date a template asks for may take.
+const MOST_DATE_BYTES: usize = 256;
 
 /// Template variables besides `messages`, as HF passes them.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -80,6 +86,7 @@ impl ChatTemplate {
         env.set_unknown_method_callback(minijinja_contrib::pycompat::unknown_method_callback);
         env.add_filter("tojson", tojson);
         env.add_function("raise_exception", raise_exception);
+        env.add_function("strftime_now", strftime_now);
         env.add_template_owned("chat", source)
             .map_err(|err| ChatTemplateError::Compile(format!("{err:#}")))?;
         Ok(ChatTemplate { env })
@@ -182,6 +189,45 @@ fn raise_exception(message: String) -> Result<minijinja::Value, minijinja::Error
         minijinja::ErrorKind::InvalidOperation,
         message,
     ))
+}
+
+/// Jinja function that writes the local time now as `format` says, like HF's
+/// `strftime_now`.
+fn strftime_now(format: String) -> Result<String, minijinja::Error> {
+    let since_1970 = SystemTime::now().duration_since(UNIX_EPOCH);
+    let seconds = since_1970.map_or(0, |time| time.as_secs()) as libc::time_t;
+    formatted(&local(seconds), &format).ok_or_else(|| {
+        minijinja::Error::new(
+            minijinja::ErrorKind::InvalidOperation,
+            format!("strftime_now cannot write the format {format:?}"),
+        )
+    })
+}
+
+/// The second `seconds` after 1970 as the clock of this machine shows it.
+fn local(seconds: libc::time_t) -> libc::tm {
+    // SAFETY: `tm` is plain integers and a pointer that may be null, and
+    // `localtime_r` reads one of its arguments and writes the other, both alive
+    // for the call.
+    unsafe {
+        let mut local = std::mem::zeroed::<libc::tm>();
+        libc::localtime_r(&seconds, &mut local);
+        local
+    }
+}
+
+/// `time` as `format` says; None if it holds a NUL, or if the date would be
+/// empty or longer than `MOST_DATE_BYTES`, which `strftime` cannot tell apart.
+fn formatted(time: &libc::tm, format: &str) -> Option<String> {
+    let format = CString::new(format).ok()?;
+    let mut date = vec![0u8; MOST_DATE_BYTES];
+    // SAFETY: `strftime` writes at most the length it is given into `date`,
+    // reads a string that ends with a NUL and a whole `tm`, all alive for the
+    // call, and returns how many bytes it wrote before its own NUL.
+    let written =
+        unsafe { libc::strftime(date.as_mut_ptr().cast(), date.len(), format.as_ptr(), time) };
+    date.truncate(written);
+    String::from_utf8(date).ok().filter(|date| !date.is_empty())
 }
 
 /// Writes `value` as Python's `json.dumps(value, ensure_ascii=False)`: raw
@@ -307,7 +353,10 @@ fn python_float_repr(f: f64) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{ChatTemplate, ChatTemplateError, RenderOptions, python_float_repr};
+    use super::{
+        ChatTemplate, ChatTemplateError, MOST_DATE_BYTES, RenderOptions, formatted, local,
+        python_float_repr,
+    };
     use serde_json::json;
 
     fn render(
@@ -413,6 +462,41 @@ mod tests {
             ChatTemplateError::Render(message) => assert!(message.contains("boom")),
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_template_finds_the_date_of_today() {
+        let source = "{% if strftime_now is defined %}{{ strftime_now('%Y-%m-%d') }}{% endif %}";
+        let date = render(source, json!([]), &RenderOptions::default()).unwrap();
+        let digits = date.replace('-', "");
+        assert_eq!((date.len(), digits.len()), (10, 8), "{date}");
+        assert!(digits.bytes().all(|b| b.is_ascii_digit()), "{date}");
+        assert!(date.as_str() > "2026-01-01", "{date}");
+    }
+
+    #[test]
+    fn a_time_is_written_as_the_format_says() {
+        // Noon of a day in January 2026 in Greenwich: the same day from
+        // eleven hours west of it to eleven east.
+        let time = local(1_768_478_400);
+        assert_eq!(formatted(&time, "%Y-%m-%d").unwrap(), "2026-01-15");
+        assert_eq!(formatted(&time, "%d %b %Y").unwrap(), "15 Jan 2026");
+        assert_eq!(formatted(&time, "è %Y").unwrap(), "è 2026");
+    }
+
+    #[test]
+    fn a_date_that_cannot_be_written_fails_rendering() {
+        let time = local(0);
+        let long = "x".repeat(MOST_DATE_BYTES);
+        for format in ["", "a\0b", long.as_str()] {
+            assert_eq!(formatted(&time, format), None);
+        }
+        let error = render(
+            "{{ strftime_now('') }}",
+            json!([]),
+            &RenderOptions::default(),
+        );
+        assert!(matches!(error, Err(ChatTemplateError::Render(_))));
     }
 
     #[test]

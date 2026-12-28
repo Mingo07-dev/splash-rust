@@ -9,6 +9,8 @@ repository.workspace = true
 [dependencies]
 aho-corasick = "1.1.5"
 fancy-regex = "0.21.0"
+# The local date, which the standard library cannot tell.
+libc = "0.2"
 minijinja = { version = "3.1.0", features = ["preserve_order", "loop_controls", "serde"] }
 minijinja-contrib = { version = "3.1.0", features = ["pycompat"] }
 serde_json = { version = "1", features = ["preserve_order"] }
