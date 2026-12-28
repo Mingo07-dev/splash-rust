@@ -11,8 +11,6 @@ use serde_json::Value;
 
 /// A dummy that no log may show.
 const KEY: &str = "the-key-of-this-test";
-/// Where the process writes, as LLMBar has it.
-const LOG: &str = concat!(env!("CARGO_TARGET_TMPDIR"), "/m6-serve.log");
 /// The longest an answer may take, with its reasoning.
 const PATIENCE: Duration = Duration::from_secs(600);
 
@@ -20,6 +18,8 @@ const PATIENCE: Duration = Duration::from_secs(600);
 pub struct Served {
     process: Child,
     address: SocketAddr,
+    /// Where the process writes, as LLMBar has it.
+    log: String,
 }
 
 impl Drop for Served {
@@ -31,30 +31,37 @@ impl Drop for Served {
 }
 
 impl Served {
-    /// Starts it with LLMBar's command line for M6, on a port that is free.
-    pub fn start(model: &str, draft: &str) -> Self {
+    /// Starts it as `name` with LLMBar's command line, on a port that is free.
+    pub fn start(name: &str, context: u32, model: &str, draft: &str) -> Self {
         let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
         let address = free.local_addr().expect("its address");
         drop(free);
-        let log = File::create(LOG).expect("a log");
+        let path = format!("{}/{name}-serve.log", env!("CARGO_TARGET_TMPDIR"));
+        let log = File::create(&path).expect("a log");
         let process = Command::new(env!("CARGO_BIN_EXE_splash"))
-            .args(["serve", "--model", "local/m6", "--model-dir", model])
+            .args(["serve", "--model", &format!("local/{name}")])
+            .args(["--model-dir", model])
             .args(["--draft-model", draft, "--language-only", "--offline"])
-            .args(["--max-context", "262144", "--max-cache-disk", "0"])
+            .args(["--max-context", &context.to_string()])
+            .args(["--max-cache-disk", "0"])
             .args(["--verify-rows", "all", "--kv-format", "bf16"])
             .args(["--host", "127.0.0.1"])
             .args(["--port", &address.port().to_string()])
-            .args(["--api-key", KEY, "--served-model-name", "m6"])
+            .args(["--api-key", KEY, "--served-model-name", name])
             .stdout(log.try_clone().expect("the log"))
             .stderr(log)
             .spawn()
             .expect("the binary runs");
-        Self { process, address }
+        Self {
+            process,
+            address,
+            log: path,
+        }
     }
 
     /// What it logged so far, without the time of each line.
     pub fn lines(&self) -> Vec<String> {
-        let text = fs::read_to_string(LOG).expect("the log");
+        let text = fs::read_to_string(&self.log).expect("the log");
         assert!(!text.contains(KEY), "the key is in the log");
         let untimed = |line: &str| match line.split_once(' ') {
             Some((_, message)) => message.to_owned(),
@@ -140,6 +147,36 @@ impl Answer {
     }
 }
 
+/// A streamed answer put together, with its only call if it has one.
+#[derive(Default)]
+pub struct Streamed {
+    pub reasoning: String,
+    pub content: String,
+    pub id: String,
+    pub tool: String,
+    pub arguments: String,
+    /// Why it ended.
+    pub reason: String,
+}
+
+impl From<Vec<Value>> for Streamed {
+    fn from(events: Vec<Value>) -> Self {
+        let mut whole = Self::default();
+        let add = |to: &mut String, part: &Value| to.push_str(part.as_str().unwrap_or_default());
+        for event in events {
+            let choice = &event["choices"][0];
+            add(&mut whole.reasoning, &choice["delta"]["reasoning_content"]);
+            add(&mut whole.content, &choice["delta"]["content"]);
+            add(&mut whole.reason, &choice["finish_reason"]);
+            let call = &choice["delta"]["tool_calls"][0];
+            add(&mut whole.id, &call["id"]);
+            add(&mut whole.tool, &call["function"]["name"]);
+            add(&mut whole.arguments, &call["function"]["arguments"]);
+        }
+        whole
+    }
+}
+
 /// All the server sends until it closes.
 pub fn read_answer(mut stream: TcpStream) -> Answer {
     let mut text = String::new();
@@ -176,4 +213,19 @@ fn await_some<T>(what: &str, mut look: impl FnMut() -> Option<T>) -> T {
         assert!(start.elapsed() < PATIENCE, "waited too long for {what}");
         thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// The input, cached and output tokens of a request's last line.
+pub fn numbers(done: &str) -> [u32; 3] {
+    let parts: Vec<&str> = done.split(" · ").collect();
+    let tokens = [(2, "input "), (3, "cached "), (4, "output ")].map(|(at, name)| {
+        let number = parts[at].strip_prefix(name).expect(name);
+        number.replace(',', "").parse().expect(name)
+    });
+    let time = parts[5].strip_prefix("TTFT ").expect("a time");
+    let time = time.strip_suffix('s').expect("seconds");
+    time.parse::<f64>().expect("a number");
+    let speed = parts[6].strip_suffix(" tok/s").expect("a speed");
+    speed.parse::<f64>().expect("a number");
+    tokens
 }

@@ -28,9 +28,17 @@ use worker::{Inbox, Worker};
 
 use crate::load::{self, Family};
 
-/// How long the running job may take to stop: two steps of a prompt take 6 s,
-/// and LLMBar kills the process after 20.
-const STOP_PATIENCE: Duration = Duration::from_secs(10);
+/// How long the running job may take to stop, as LLMBar kills the process after
+/// 20 s. It ends between two steps of the GPU, of which a prompt has two under
+/// way: 6 s on M6. On Muse Glimmer they may take 40, too long to wait for, and a
+/// process that exits still lasts until the parts of a step that the GPU has
+/// begun are over, 10 s more: so only an answer being written has the time.
+fn stop_patience(format: ChatFormat) -> Duration {
+    Duration::from_secs(match format {
+        ChatFormat::Qwen4 => 10,
+        ChatFormat::Glimmer => 1,
+    })
+}
 
 /// Serves until a signal ends the process; returns only what went wrong
 /// before.
@@ -38,16 +46,25 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     // First of all, as it holds only for threads started later.
     let signals = EndSignals::hold()?;
     let file = GgufFile::open(&options.model)?;
-    let load = match Family::of(&file)? {
-        Family::Qwen4 => load::qwen4,
-        Family::Glimmer => {
-            return Err("serve does not run Muse Glimmer yet, only generate does".into());
-        }
-    };
+    match Family::of(&file)? {
+        Family::Qwen4 => serve(options, signals, &file, ChatFormat::Qwen4, load::qwen4),
+        Family::Glimmer => serve(options, signals, &file, ChatFormat::Glimmer, load::glimmer),
+    }
+}
+
+/// Listens at once, and answers with the model in `file` once `load` has read
+/// it.
+fn serve<'a, M: TargetModel>(
+    options: &Options,
+    signals: EndSignals,
+    file: &'a GgufFile,
+    format: ChatFormat,
+    load: impl FnOnce(&Device, &'a GgufFile, Option<&str>) -> Result<(M, Option<Draft>), ModelError>,
+) -> Result<(), Box<dyn Error>> {
     let metadata = &file.header().metadata;
     let tokenizer = Tokenizer::from_metadata(metadata)?;
     let template = ChatTemplate::from_metadata(metadata)?;
-    let chat = Chat::new(ChatFormat::Qwen4, tokenizer, template);
+    let chat = Chat::new(format, tokenizer, template);
 
     let (worker, inbox) = worker::channel(options.context);
     let worker = Arc::new(worker);
@@ -65,9 +82,9 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     }
     thread::spawn(move || server.serve());
     let stop_log = log.clone();
-    thread::spawn(move || end_when_asked(&signals, &worker, &stop_log));
+    thread::spawn(move || end_when_asked(&signals, &worker, stop_patience(format), &stop_log));
     let loaded = || log.line(&ready);
-    work(options, &file, load, inbox, loaded)
+    work(options, file, load, inbox, loaded)
 }
 
 /// Loads the model with `load`, says it is `loaded` and answers jobs with it.
@@ -94,10 +111,10 @@ fn work<'a, M: TargetModel>(
     Ok(())
 }
 
-fn end_when_asked(signals: &EndSignals, worker: &Worker, log: &Log) -> ! {
+fn end_when_asked(signals: &EndSignals, worker: &Worker, patience: Duration, log: &Log) -> ! {
     signals.wait();
     log.line("Stopping · releasing engine resources");
-    worker.stop(STOP_PATIENCE);
+    worker.stop(patience);
     process::exit(0)
 }
 

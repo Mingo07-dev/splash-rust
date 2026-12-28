@@ -63,9 +63,19 @@ fn of_the_model(asked: Sampling) -> sampling::Sampling {
 
 #[cfg(test)]
 mod tests {
+    use splash_model::glimmer::graph::Model as Glimmer;
+    use splash_model::qwen4::graph::Model as Qwen4;
     use splash_model::sampling::Sampling as Model;
+    use splash_server::ChatFormat;
 
     use super::*;
+
+    #[test]
+    fn a_client_that_says_nothing_gets_the_models_own_sampling() {
+        let served = |format: ChatFormat| of_the_model(format.default_sampling());
+        assert_eq!(served(ChatFormat::Qwen4), Qwen4::DEFAULT_SAMPLING);
+        assert_eq!(served(ChatFormat::Glimmer), Glimmer::DEFAULT_SAMPLING);
+    }
 
     #[test]
     fn each_value_keeps_its_meaning() {

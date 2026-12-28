@@ -54,24 +54,29 @@ fn a_family_it_does_not_run_is_named() {
 }
 
 #[test]
-fn a_family_only_generate_runs_is_refused_at_once() {
-    let model = model_without_tensors("muse-glimmer", "glimmer");
-    for more in [&[][..], &["--draft-model", "d"]] {
-        let failure = fail_to_serve(&model, more);
-        assert_eq!(failure.stdout, "");
-        let error = "error: serve does not run Muse Glimmer yet, only generate does\n";
-        assert_eq!(failure.stderr, error);
+fn both_families_are_served_with_or_without_a_draft() {
+    for family in ["qwen4exp", "muse-glimmer"] {
+        let model = model_without_tensors(family, family);
+        for more in [&[][..], &["--draft-model", "d"]] {
+            // It is taken for a model, whose tensors are then missing.
+            let Failure { stdout, stderr } = fail_to_serve(&model, more);
+            assert!(stdout.contains("Loading · model m6"), "{stdout}");
+            assert!(!stderr.contains("not supported"), "{stderr}");
+        }
     }
 }
 
 #[test]
 fn a_context_longer_than_the_models_is_refused() {
-    let path = model_without_tensors("qwen4exp", "long-context");
-    let failure = fail_to_serve(&path, &["--max-context", "524289"]);
-    assert_eq!(
-        failure.stderr,
-        "error: --max-context 524289 exceeds 524288\n"
-    );
+    for (family, asked, most) in [
+        ("qwen4exp", "524289", "524288"),
+        ("muse-glimmer", "131073", "131072"),
+    ] {
+        let path = model_without_tensors(family, &format!("long-context-{family}"));
+        let failure = fail_to_serve(&path, &["--max-context", asked]);
+        let error = format!("error: --max-context {asked} exceeds {most}\n");
+        assert_eq!(failure.stderr, error);
+    }
 }
 
 #[test]

@@ -44,7 +44,7 @@ fn usage() -> &'static str {
      --served-model-name <name>  What clients call it (default: that of --model)\n  \
      --model <name>          Its name where no other is given\n  \
      --max-context <n>       Most tokens of a prompt and its answer (default 131072,\n                          \
-     up to 524288)\n  \
+     up to 524288, Muse Glimmer 131072)\n  \
      --host <address>        Where to listen (default 127.0.0.1)\n  \
      --port <n>              On which port\n  \
      --api-key <key>         What clients must send (default: nothing)\n  \

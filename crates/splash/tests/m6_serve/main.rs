@@ -8,12 +8,13 @@
 // GPU tests need an Apple-silicon Mac; elsewhere they are not built.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
+#[path = "../common/client.rs"]
 mod client;
 
 use std::process::Command;
 use std::time::{Duration, Instant};
 
-use client::{Answer, Served, await_that, read_answer, read_until};
+use client::{Answer, Served, Streamed, await_that, numbers, read_answer, read_until};
 use serde_json::{Value, json};
 
 const CHAT: &str = "/v1/chat/completions";
@@ -73,7 +74,7 @@ fn a_server_does_what_llmbar_and_its_clients_need() {
         (name, prompt, text)
     });
 
-    let mut served = Served::start(&model, &draft);
+    let mut served = Served::start("m6", 262_144, &model, &draft);
     becomes_ready(&served);
     for (name, prompt, text) in &texts {
         completes_as_generate(&served, name, prompt, text);
@@ -190,33 +191,6 @@ fn calls_a_tool(served: &Served) {
     assert!(answer.content.contains("31"), "{}", answer.content);
 }
 
-/// A streamed answer put together, with its only call if it has one.
-#[derive(Default)]
-struct Streamed {
-    content: String,
-    id: String,
-    tool: String,
-    arguments: String,
-    reason: String,
-}
-
-impl From<Vec<Value>> for Streamed {
-    fn from(events: Vec<Value>) -> Self {
-        let mut whole = Self::default();
-        let add = |to: &mut String, part: &Value| to.push_str(part.as_str().unwrap_or_default());
-        for event in events {
-            let choice = &event["choices"][0];
-            add(&mut whole.content, &choice["delta"]["content"]);
-            add(&mut whole.reason, &choice["finish_reason"]);
-            let call = &choice["delta"]["tool_calls"][0];
-            add(&mut whole.id, &call["id"]);
-            add(&mut whole.tool, &call["function"]["name"]);
-            add(&mut whole.arguments, &call["function"]["arguments"]);
-        }
-        whole
-    }
-}
-
 /// Asks for more than anybody would wait for, and reads its first words.
 fn begin_a_novel(served: &Served) -> std::net::TcpStream {
     let body = json!({
@@ -283,19 +257,4 @@ fn llmbar_reads(lines: &[String]) {
     let [own, another] = [COUNTS_ON, COUNTS_ON + 1].map(|request| done[request - 1][1]);
     assert!(own > 0, "the client's own prompt was read again");
     assert_eq!(another, 0, "gone on from another client's prompt");
-}
-
-/// The input, cached and output tokens of a request's last line.
-fn numbers(done: &str) -> [u32; 3] {
-    let parts: Vec<&str> = done.split(" · ").collect();
-    let tokens = [(2, "input "), (3, "cached "), (4, "output ")].map(|(at, name)| {
-        let number = parts[at].strip_prefix(name).expect(name);
-        number.replace(',', "").parse().expect(name)
-    });
-    let time = parts[5].strip_prefix("TTFT ").expect("a time");
-    let time = time.strip_suffix('s').expect("seconds");
-    time.parse::<f64>().expect("a number");
-    let speed = parts[6].strip_suffix(" tok/s").expect("a speed");
-    speed.parse::<f64>().expect("a number");
-    tokens
 }
