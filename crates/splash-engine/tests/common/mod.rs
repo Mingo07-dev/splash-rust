@@ -5,6 +5,7 @@
 pub mod drawn;
 pub mod free;
 pub mod needle;
+pub mod pictures;
 pub mod resume;
 
 use std::ops::ControlFlow;

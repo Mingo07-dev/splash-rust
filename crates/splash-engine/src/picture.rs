@@ -6,7 +6,7 @@ use std::ops::Range;
 
 use splash_metal::{Buffer, Device};
 use splash_model::target::PictureRows;
-use splash_model::vision::PatchGrid;
+use splash_model::vision::{PatchGrid, VisionTower};
 use splash_model::{ModelError, Result};
 
 /// A picture of a prompt, whose rows stand for as many of its tokens as the
@@ -28,6 +28,12 @@ pub trait Encoder {
     /// The rows of `picture`, bf16 and as wide as the model, one for each of
     /// its tokens.
     fn encode(&self, device: &Device, picture: &Picture) -> Result<Buffer>;
+}
+
+impl Encoder for VisionTower {
+    fn encode(&self, device: &Device, picture: &Picture) -> Result<Buffer> {
+        self.encode(device, &picture.pixels, picture.grid)
+    }
 }
 
 /// Which picture stands where.
@@ -96,7 +102,7 @@ impl Pictures<'_> {
 
     /// The rows for the tokens `step` of the prompt, which follow those of the
     /// call before: `None` if it is `cancelled` before a picture is encoded,
-    /// which may take the GPU a second.
+    /// which may take the GPU half a minute.
     pub(crate) fn rows(
         &mut self,
         device: &Device,
