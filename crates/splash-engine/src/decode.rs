@@ -79,7 +79,7 @@ impl<'a, M: TargetModel> Sequence<'a, M> {
             stepped: None,
             draft: None,
             speculation: None,
-            prefix: Prefix::new(),
+            prefix: Prefix::new(M::COPIES),
         })
     }
 
@@ -226,6 +226,7 @@ impl<'a, M: TargetModel> Sequence<'a, M> {
     /// may be running.
     fn keep_copy(&mut self) -> Result<()> {
         let speculation = self.speculation.as_ref();
+        self.prefix.make_room();
         self.prefix.keep(Copy {
             states: self.states.checkpoint(0)?,
             draft: speculation.map(Speculation::checkpoint).transpose()?,

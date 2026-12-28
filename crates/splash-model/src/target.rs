@@ -55,6 +55,9 @@ pub trait TargetModel: DraftTarget {
     const DEFAULT_SAMPLING: Sampling;
     /// The most tokens a lane may hold.
     const MOST_TOKENS: u32;
+    /// Copies of a lane's states kept at most on the way through a prompt, for
+    /// others that begin as it does.
+    const COPIES: usize;
     /// Milliseconds of a cycle that tries 0, 1, ... guesses, as measured.
     const CYCLE_COSTS: &'static [f32];
 

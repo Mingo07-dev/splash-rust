@@ -1,9 +1,6 @@
 //! What a sequence can take up again for a prompt that begins as the one
 //! before: the tokens it has read and copies of its states on the way.
 
-/// Copies kept at most, each about 71 MiB for Qwen4 with a draft and 78 MiB for
-/// Glimmer.
-const MOST: usize = 8;
 /// Tokens between two copies on the way through a prompt, which costs Qwen4
 /// each about 15 ms: rereading so many takes it about 12 s.
 const APART: usize = 8192;
@@ -13,13 +10,17 @@ pub(crate) struct Prefix<C> {
     read: Vec<u32>,
     /// By how many tokens of `read` they hold, all different.
     copies: Vec<(usize, C)>,
+    /// How many are kept.
+    most: usize,
 }
 
 impl<C> Prefix<C> {
-    pub(crate) fn new() -> Self {
+    /// With `most` copies at most, one at least.
+    pub(crate) fn new(most: usize) -> Self {
         Self {
             read: Vec::new(),
             copies: Vec::new(),
+            most,
         }
     }
 
@@ -34,23 +35,29 @@ impl<C> Prefix<C> {
         self.read.len() >= last + APART
     }
 
-    /// Keeps a copy of the states after all that was read, in the place of
-    /// another if there are too many.
-    pub(crate) fn keep(&mut self, copy: C) {
-        self.copies.push((self.read.len(), copy));
-        if self.copies.len() > MOST {
+    /// Drops a copy if [`Self::keep`] would be one too many: before the new one
+    /// is made, whose memory then is that of the old.
+    pub(crate) fn make_room(&mut self) {
+        if self.copies.len() >= self.most {
             self.copies.remove(self.least_missed());
         }
     }
 
-    /// The copy without which the least is read again, never the last one.
+    /// Keeps a copy of the states after all that was read, for which there is
+    /// room.
+    pub(crate) fn keep(&mut self, copy: C) {
+        self.copies.push((self.read.len(), copy));
+    }
+
+    /// The copy without which the least is read again, if there is one of all
+    /// that was read.
     fn least_missed(&self) -> usize {
-        let tokens = |index: usize| self.copies[index].0;
+        let tokens = |index: usize| self.copies.get(index).map_or(self.read.len(), |c| c.0);
         let gap = |&index: &usize| {
             let before = index.checked_sub(1).map_or(0, tokens);
             tokens(index + 1) - before
         };
-        (0..self.copies.len() - 1).min_by_key(gap).unwrap_or(0)
+        (0..self.copies.len()).min_by_key(gap).unwrap_or(0)
     }
 
     /// Goes back to the last copy that `prompt` begins with, if there is one,
@@ -67,7 +74,7 @@ impl<C> Prefix<C> {
     }
 
     pub(crate) fn forget(&mut self) {
-        *self = Self::new();
+        *self = Self::new(self.most);
     }
 }
 
@@ -75,10 +82,12 @@ impl<C> Prefix<C> {
 mod tests {
     use super::*;
 
+    const MOST: usize = 8;
+
     /// A prefix with a copy after each of `reads` more tokens, all of them 1,
     /// that says how many it holds.
     fn after(reads: &[usize]) -> Prefix<usize> {
-        let mut prefix = Prefix::new();
+        let mut prefix = Prefix::new(MOST);
         for &tokens in reads {
             prefix.read(&vec![1; tokens]);
             prefix.keep(prefix.read.len());
@@ -144,13 +153,18 @@ mod tests {
     #[test]
     fn of_too_many_copies_the_least_missed_goes() {
         let mut prefix = after(&[10; MOST]);
-        prefix.read(&[1; 2]);
+        prefix.make_room();
+        assert_eq!(kept(&prefix), [10, 20, 30, 40, 50, 60, 70]);
         prefix.keep(82);
-        assert_eq!(kept(&prefix), [10, 20, 30, 40, 50, 60, 70, 82]);
-        // Never the last, near as it is to the one before.
+        // As near as the next is to the last, that one goes again.
         prefix.read(&[1; 1]);
+        prefix.make_room();
         prefix.keep(83);
         assert_eq!(kept(&prefix), [10, 20, 30, 40, 50, 60, 70, 83]);
+        // Without need of room none goes.
+        let mut prefix = after(&[10; MOST - 1]);
+        prefix.make_room();
+        assert_eq!(kept(&prefix), [10, 20, 30, 40, 50, 60, 70]);
     }
 
     #[test]
