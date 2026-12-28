@@ -145,9 +145,12 @@ impl<'a> Jpeg<'a> {
     /// Reads the marker `code` whose segment, if it has one, begins at `at`,
     /// and returns where it ends.
     fn read(&mut self, code: u8, at: usize) -> Result<usize, Refused> {
-        // Markers that stand alone.
-        if matches!(code, 0x01 | 0xc8 | 0xd0..=0xd9 | 0xf0..=0xfd) {
-            return Ok(at);
+        match code {
+            // Markers that stand alone.
+            0x01 | 0xd0..=0xd9 => return Ok(at),
+            // Those libjpeg does not take.
+            0xc8 | 0xf0..=0xfd => return Err(Refused),
+            _ => {}
         }
         let file = self.file;
         let (data, end) = segment(file, at)?;
@@ -261,13 +264,18 @@ impl<'a> Jpeg<'a> {
         // Tables may change from a scan to the next.
         let mut jpeg = self.clone();
         let mut decoder = Decoder::new(&jpeg)?;
-        let mut at = jpeg.first_scan;
+        let (mut at, mut scans) = (jpeg.first_scan, 0);
         loop {
             // A file without its end is refused.
             let (code, after) = next_marker(jpeg.file, at).ok_or(Refused)?;
             match code {
                 0xd9 => break,
-                0xda => at = decoder.scan(&jpeg, after)?,
+                // Counted here too: `count_scans` passes over bytes that it
+                // takes for a segment's.
+                0xda if scans < MAX_SCANS => {
+                    at = decoder.scan(&jpeg, after)?;
+                    scans += 1;
+                }
                 // Only what may stand between two scans.
                 0xc4 | 0xdb | 0xdd | 0xdc | 0xe0..=0xef | 0xfe => at = jpeg.read(code, after)?,
                 _ => return Err(Refused),
@@ -664,16 +672,49 @@ mod tests {
         }
     }
 
+    /// A progressive file of `count` scans, 64 to 127: one a coefficient, and
+    /// for as many of them as it takes another of the last bit.
+    fn scans(count: usize) -> Vec<u8> {
+        let of = |k: u8, bits: u8| {
+            let mut bytes = segment(0xda, &[1, 1, 0, k, k, bits]);
+            bytes.push(0x7f);
+            bytes
+        };
+        let mut scans = vec![of(0, 0)];
+        for k in 1..64 {
+            if usize::from(k) <= count - 64 {
+                scans.extend([of(k, 0x01), of(k, 0x10)]);
+            } else {
+                scans.push(of(k, 0));
+            }
+        }
+        assert_eq!(scans.len(), count);
+        file(frame(0xc2, &[(1, 0x11)]), 0, &scans)
+    }
+
     #[test]
     fn a_file_of_more_than_100_scans_is_refused_before_it_is_parsed() {
-        let scans = |count| {
-            file(
-                frame(0xc0, &[(1, 0x11)]),
-                0,
-                &vec![scan(0, 63, 0x3f); count],
-            )
-        };
         assert!(Jpeg::parse(&scans(100)).is_ok());
         assert!(Jpeg::parse(&scans(101)).is_err());
+    }
+
+    #[test]
+    fn the_decoder_counts_the_scans_it_reads() {
+        let (most, more) = (scans(100), scans(101));
+        let mut jpeg = Jpeg::parse(&most).unwrap();
+        assert!(jpeg.decode().is_ok());
+        // As if the count before had missed some.
+        jpeg.file = &more;
+        assert!(jpeg.decode().is_err());
+    }
+
+    /// The count of a file's scans would take a length after them.
+    #[test]
+    fn markers_without_a_segment_that_libjpeg_does_not_know_are_refused() {
+        for code in [0xc8, 0xf0, 0xfd] {
+            let mut file = grey();
+            file.splice(2..2, [0xff, code]);
+            assert_eq!(decode(&file), Err(Refused), "{code:x}");
+        }
     }
 }
