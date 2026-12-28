@@ -8,6 +8,7 @@
 use serde_json::{Value, json};
 
 use super::projector::{Calls, Projector};
+use super::syntax::QWEN4;
 use super::tags::{self, SENTINEL};
 use super::{Delta, Mode, Tool};
 
@@ -123,7 +124,7 @@ fn project_marked(
     incomplete: bool,
     size: usize,
 ) -> (Vec<Delta>, Calls) {
-    let mut projector = Projector::new(tools.to_vec(), mode);
+    let mut projector = Projector::new(&QWEN4, tools.to_vec(), mode);
     let mut deltas = Vec::new();
     for chunk in chunks(marked, size) {
         projector.put(chunk, &mut deltas);

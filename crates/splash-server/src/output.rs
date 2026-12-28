@@ -14,6 +14,7 @@ mod reasoning;
 mod schema;
 mod shape;
 mod stop;
+mod syntax;
 mod tags;
 mod values;
 
@@ -128,7 +129,7 @@ impl Output {
             Format::Text => None,
             Format::Chat { thinking, tools } => {
                 let splitter = Reasoning::new(thinking, !tools.is_empty());
-                Some((splitter, Projector::new(tools, mode)))
+                Some((splitter, Projector::new(&syntax::QWEN4, tools, mode)))
             }
         };
         Output {

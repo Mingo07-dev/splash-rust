@@ -161,7 +161,7 @@ fn whitespace_alone_is_text_only_between_texts() {
 fn a_call_streams_whole_or_as_written_by_mode() {
     let tool = tools(&[("read", json!({"type": "object"}))]);
     let first = real("First message. <tool_call>\n<function=read>\n</function>\n</tool_call>");
-    let mut projector = Projector::new(tool, Mode::Complete);
+    let mut projector = Projector::new(&QWEN4, tool, Mode::Complete);
     let mut deltas = Vec::new();
     projector.put(&first, &mut deltas);
     assert!(matches!(
@@ -186,7 +186,7 @@ fn a_call_streams_whole_or_as_written_by_mode() {
     );
     assert!(deltas.is_empty());
 
-    let mut projector = Projector::new(weather(), Mode::Streamed);
+    let mut projector = Projector::new(&QWEN4, weather(), Mode::Streamed);
     let mut deltas = Vec::new();
     projector.put(
         &real("<tool_call>\n<function=weather>\n<parameter=city>\nPar"),
@@ -329,7 +329,7 @@ fn text_held_for_a_tag_stays_short() {
         ),
     ];
     for (head, filler, tail, calls) in cases {
-        let mut projector = Projector::new(weather(), Mode::Complete);
+        let mut projector = Projector::new(&QWEN4, weather(), Mode::Complete);
         let mut deltas = Vec::new();
         projector.put(&real(head), &mut deltas);
         for _ in 0..4096 {
