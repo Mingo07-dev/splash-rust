@@ -9,6 +9,7 @@ pub mod profile;
 pub mod rows;
 pub mod steps;
 pub mod teacher;
+pub mod vision;
 
 use splash_gguf::{GgufFile, TensorType, dequantize_to_vec};
 use splash_metal::{Buffer, CommandGraph, Device};

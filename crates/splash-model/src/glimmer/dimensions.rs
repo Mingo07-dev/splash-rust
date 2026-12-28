@@ -176,46 +176,8 @@ pub fn inverse_frequencies(theta: f32, pairs: u32) -> Vec<f32> {
 
 #[cfg(test)]
 mod tests {
-    use splash_gguf::parse_header;
-
     use super::*;
-
-    /// A value of a test header, by its type's id in the format.
-    #[derive(Clone, Debug)]
-    enum Entry {
-        U32(u32),
-        F32(f32),
-        Text(&'static str),
-        Bools(Vec<bool>),
-    }
-
-    fn text(value: &str) -> Vec<u8> {
-        [&(value.len() as u64).to_le_bytes(), value.as_bytes()].concat()
-    }
-
-    fn metadata(entries: &[(&str, Entry)]) -> Metadata {
-        let mut bytes = b"GGUF".to_vec();
-        bytes.extend(3u32.to_le_bytes());
-        bytes.extend(0u64.to_le_bytes());
-        bytes.extend((entries.len() as u64).to_le_bytes());
-        for (key, entry) in entries {
-            bytes.extend(text(key));
-            let (id, value) = match entry {
-                Entry::U32(value) => (4u32, value.to_le_bytes().to_vec()),
-                Entry::F32(value) => (6, value.to_le_bytes().to_vec()),
-                Entry::Text(value) => (8, text(value)),
-                Entry::Bools(values) => {
-                    let mut array = 7u32.to_le_bytes().to_vec();
-                    array.extend((values.len() as u64).to_le_bytes());
-                    array.extend(values.iter().map(|&value| u8::from(value)));
-                    (9, array)
-                }
-            };
-            bytes.extend(id.to_le_bytes());
-            bytes.extend(value);
-        }
-        parse_header(&bytes).unwrap().metadata
-    }
+    use crate::test_support::{Entry, metadata};
 
     /// What the converter writes of the 30B.
     fn entries() -> Vec<(&'static str, Entry)> {
@@ -283,6 +245,7 @@ mod tests {
                 Entry::F32(value) => *value *= 1.001,
                 Entry::Text(value) => *value = "qwen4exp",
                 Entry::Bools(values) => values.swap(3, 4),
+                other => unreachable!("{other:?}"),
             }
             assert_eq!(refused(&entries), key);
         }

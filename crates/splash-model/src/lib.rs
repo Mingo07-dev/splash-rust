@@ -19,5 +19,8 @@ pub mod sampling;
 mod scratch;
 pub mod selection;
 pub mod target;
+#[cfg(test)]
+mod test_support;
+pub mod vision;
 
 pub use error::{ModelError, Result};
