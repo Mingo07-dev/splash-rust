@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use splash_engine::decode::{Sequence, generate};
 use splash_gguf::GgufFile;
 use splash_metal::Device;
+use splash_model::draft::Draft;
 use splash_model::target::TargetModel;
 use splash_tokenizer::{ChatTemplate, RenderOptions, Tokenizer};
 
@@ -85,16 +86,33 @@ impl Chat<'_> {
 
     /// Asks the model of each case, and checks that it finds the fact in all.
     pub fn check<M: TargetModel>(&self, device: &Device, load: impl FnOnce() -> M, cases: &[Case]) {
+        self.check_drafted(device, load, |_| None, cases);
+    }
+
+    /// [`Self::check`] with the draft made for the model, if any.
+    pub fn check_drafted<M: TargetModel>(
+        &self,
+        device: &Device,
+        load: impl FnOnce() -> M,
+        load_draft: impl FnOnce(&M) -> Option<Draft>,
+        cases: &[Case],
+    ) {
         let tokenizer = Tokenizer::from_metadata(&self.file.header().metadata).unwrap();
         let prompts = self.prompts(&tokenizer, cases);
+        let allocated = || device.allocated_size() as f64 / 1e9;
         let model = load();
+        println!("the model: {:.2} GB allocated", allocated());
+        let draft = load_draft(&model);
+        println!("and its draft, if any: {:.2} GB", allocated());
         let mut answers = Vec::new();
         for ((context, depth), prompt) in cases.iter().zip(&prompts) {
-            let answer = tokenizer.decode(&answer(device, &model, prompt, *context), true);
-            println!(
-                "depth {depth} %: {answer:?}, {:.1} GB allocated",
-                device.allocated_size() as f64 / 1e9,
-            );
+            let mut sequence = Sequence::new(device, &model, *context as u32).unwrap();
+            if let Some(draft) = &draft {
+                sequence = sequence.with_draft(draft).unwrap();
+            }
+            println!("and {context} tokens of room: {:.2} GB", allocated());
+            let answer = tokenizer.decode(&answer(&mut sequence, prompt), true);
+            println!("depth {depth} %: {answer:?}");
             answers.push(answer);
         }
         for ((context, depth), answer) in cases.iter().zip(&answers) {
@@ -106,8 +124,7 @@ impl Chat<'_> {
     }
 }
 
-fn answer<M: TargetModel>(device: &Device, model: &M, prompt: &[u32], context: usize) -> Vec<u32> {
-    let mut sequence = Sequence::new(device, model, context as u32).unwrap();
+fn answer<M: TargetModel>(sequence: &mut Sequence<'_, M>, prompt: &[u32]) -> Vec<u32> {
     let (mut tokens, mut first) = (Vec::new(), None);
     let start = Instant::now();
     let feed = |tokens: &[u32]| sequence.feed(tokens);
