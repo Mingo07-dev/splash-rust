@@ -349,3 +349,58 @@ fn a_stop_inside_a_call_cuts_it() {
         assert_eq!((finished.cut, read.calls.is_empty()), (cut, cut), "{stop}");
     }
 }
+
+#[test]
+fn whatever_the_model_writes_is_read_the_same_in_any_pieces() {
+    let parts = [
+        "<|start|>assistant to=weather<|message|>",
+        "<|start|>",
+        "<|message|>",
+        "<|eom|>",
+        "assistant",
+        " to=",
+        "self",
+        "user",
+        "weather",
+        "nobody",
+        "<atem:function_calls>",
+        "<atem:invoke name=\"weather\">",
+        "<atem:parameter name=\"",
+        "city\">",
+        "days\">",
+        "</atem:parameter>",
+        "</atem:invoke>",
+        "</atem:function_calls>",
+        "\n",
+        "é\u{FDD0}",
+        "{\"a\": 1",
+    ];
+    // Numbers in no order, the same every time.
+    let mut state = 1_u64;
+    let mut draw = |below: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1);
+        (state >> 33) as usize % below
+    };
+    let mut calls = 0;
+    for _ in 0..2000 {
+        let turn: String = (0..1 + draw(24))
+            .map(|_| parts[draw(parts.len())])
+            .collect();
+        let whole = read_in(&turn, turn.len(), &offered(), Mode::Complete, End::Stop).0;
+        for size in [1, 7] {
+            for mode in [Mode::Complete, Mode::Streamed] {
+                let (read, _) = read_in(&turn, size, &offered(), mode, End::Stop);
+                assert_eq!(read, whole, "{size} {mode:?} {turn:?}");
+            }
+            read_in(&turn, size, &offered(), Mode::Streamed, End::Length);
+        }
+        calls += whole.calls.len();
+        for (_, arguments) in whole.calls {
+            let arguments = serde_json::from_str::<Value>(&arguments);
+            assert!(arguments.is_ok_and(|value| value.is_object()), "{turn:?}");
+        }
+    }
+    assert!(calls > 1000, "{calls}");
+}

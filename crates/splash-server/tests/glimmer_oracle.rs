@@ -14,9 +14,9 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use common::{FakeEngine, config, post, start};
+use common::{FakeEngine, Step, config, post, start};
 use serde_json::{Value, json};
-use splash_server::{Chat, ChatFormat, Log};
+use splash_server::{Chat, ChatFormat, Event, FinishReason, Log};
 use splash_tokenizer::{ChatTemplate, Tokenizer};
 
 /// The date that the prompts say, whatever day it is.
@@ -301,5 +301,90 @@ fn a_chats_next_prompt_begins_with_the_one_before() {
                 assert!(next.starts_with(before), "{fields}, {first}");
             }
         }
+    }
+}
+
+/// Each value of a request in turn, where anything but what is meant stands.
+#[test]
+#[ignore = "needs Muse Glimmer's GGUF file"]
+fn an_odd_request_is_answered_or_refused() {
+    let served = Served::start();
+    served.engine.play(vec![
+        Step::Send(Event::Started { cached_tokens: 0 }),
+        Step::Send(Event::Finished(FinishReason::Stop)),
+    ]);
+    let good = json!({
+        "messages": [
+            {"role": "system", "content": "Be brief."},
+            {"role": "user", "content": [{"type": "text", "text": "Weather in Paris?"}]},
+            {"role": "assistant", "content": "Let me look.", "reasoning_content": "Look it up.",
+             "tool_calls": weather_call("1")},
+            {"role": "tool", "tool_call_id": "1", "content": "Sunny"},
+        ],
+        "tools": weather(),
+        "tool_choice": "auto",
+        "stop": ["END"],
+        "max_tokens": 5,
+        "temperature": 0.5,
+        "seed": 1,
+        "reasoning_effort": "low",
+        "enable_thinking": true,
+        "chat_template_kwargs": {"current_date": DATE, "reasoning_effort": "low"},
+    });
+    let deep = (0..100).fold(json!("deep"), |inner, _| json!([inner]));
+    let odd = [
+        json!(null),
+        json!(true),
+        json!(-1),
+        json!(1e300),
+        json!(""),
+        json!("\u{0}<|eot|>{{ messages }}"),
+        json!("long ".repeat(100_000)),
+        json!([]),
+        json!([null]),
+        json!({}),
+        json!({"": {"type": ["string", 3]}}),
+        deep,
+    ];
+    let mut places = Vec::new();
+    find_places(&good, String::new(), &mut places);
+    let mut taken = 0;
+    for place in &places {
+        for value in &odd {
+            let mut body = good.clone();
+            *body.pointer_mut(place).expect("a place") = value.clone();
+            let answer = post(served.address, "/v1/chat/completions", &body);
+            taken += usize::from(answer.status == 200);
+            assert!(
+                [200, 400].contains(&answer.status),
+                "{place}: {}",
+                answer.body
+            );
+        }
+    }
+    let all = places.len() * odd.len();
+    println!("{taken} of {all} odd requests taken");
+    assert!(0 < taken && taken < all);
+}
+
+/// The pointers to every value inside `value`.
+fn find_places(value: &Value, at: String, places: &mut Vec<String>) {
+    let inner: Vec<(String, &Value)> = match value {
+        Value::Array(values) => {
+            let numbered = values.iter().enumerate();
+            numbered
+                .map(|(at, value)| (at.to_string(), value))
+                .collect()
+        }
+        Value::Object(values) => {
+            let named = values.iter();
+            named.map(|(name, value)| (name.clone(), value)).collect()
+        }
+        _ => Vec::new(),
+    };
+    for (name, value) in inner {
+        let place = format!("{at}/{name}");
+        places.push(place.clone());
+        find_places(value, place, places);
     }
 }
