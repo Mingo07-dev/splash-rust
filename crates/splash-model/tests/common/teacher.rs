@@ -72,11 +72,27 @@ impl Teacher {
     }
 }
 
-/// How many rows were compared, and how many had another best token.
-#[derive(Default)]
+/// Rows compared with the oracle's.
+#[derive(Clone, Copy, Default)]
 pub struct Run {
     pub rows: usize,
+    /// Rows with another best token.
     pub misses: usize,
+    /// The most by which the oracle's best token leads in such a row.
+    pub missed_lead: f32,
+    /// The largest error of one of the oracle's best logits.
+    pub largest: f32,
+}
+
+impl Run {
+    pub fn and(self, other: Self) -> Self {
+        Self {
+            rows: self.rows + other.rows,
+            misses: self.misses + other.misses,
+            missed_lead: self.missed_lead.max(other.missed_lead),
+            largest: self.largest.max(other.largest),
+        }
+    }
 }
 
 /// A model, and the folder of the oracle with its family's texts.
@@ -122,12 +138,9 @@ impl<M: TargetModel> Forced<'_, M> {
                 logits.extend(rows.by_ref().take(tokens.len()));
             }
         }
-        let mut run = Run::default();
-        for ((name, text), logits) in names.iter().zip(&texts).zip(&logits) {
-            run.rows += text.top.len();
-            run.misses += check_logits(name, text, logits, bound);
-        }
-        run
+        let texts = names.iter().zip(&texts).zip(&logits);
+        let runs = texts.map(|((name, text), logits)| check_logits(name, text, logits, bound));
+        runs.fold(Run::default(), Run::and)
     }
 
     /// The long texts of these names, whose prompts take several steps: no
@@ -164,8 +177,8 @@ impl<M: TargetModel> Forced<'_, M> {
                 self.force(&mut states, &scratch, &[0], &[tokens]);
                 logits.extend(self.logits(&scratch, tokens.len()));
             }
-            let misses = check_logits(name, &text, &logits, bound);
-            assert_eq!(misses, 0, "{name}: another best token");
+            let run = check_logits(name, &text, &logits, bound);
+            assert_eq!(run.misses, 0, "{name}: another best token");
         }
     }
 
@@ -199,20 +212,29 @@ impl<M: TargetModel> Forced<'_, M> {
     }
 }
 
-/// The oracle's best logits within `bound`; the rows with another best token.
-fn check_logits(name: &str, text: &Teacher, rows: &[Vec<f32>], bound: f64) -> usize {
+/// The oracle's best logits, which must be within `bound` in the mean.
+fn check_logits(name: &str, text: &Teacher, rows: &[Vec<f32>], bound: f64) -> Run {
     assert_eq!(rows.len(), text.top.len(), "{name}: rows");
-    let mut total = 0.0;
+    let (mut total, mut largest) = (0.0, 0.0f32);
     let mut misses = Vec::new();
     for (row, (logits, top)) in rows.iter().zip(&text.top).enumerate() {
         let errors = top.iter().map(|&(id, want)| logits[id as usize] - want);
-        total += f64::from(errors.map(f32::abs).sum::<f32>()) / top.len() as f64;
+        let errors: Vec<f32> = errors.map(f32::abs).collect();
+        total += f64::from(errors.iter().sum::<f32>()) / top.len() as f64;
+        largest = errors.into_iter().fold(largest, f32::max);
         if argmax(logits) != top[0].0 {
             misses.push((row, top[0].1 - top[1].1));
         }
     }
     let error = total / rows.len() as f64;
-    println!("{name}: logits off by {error}, other best tokens (row, lead): {misses:?}");
+    println!(
+        "{name}: logits off by {error}, at most {largest}, other best tokens (row, lead): {misses:?}"
+    );
     assert!(error <= bound, "{name}: logits off by {error}");
-    misses.len()
+    Run {
+        rows: rows.len(),
+        misses: misses.len(),
+        missed_lead: misses.iter().map(|miss| miss.1).fold(0.0, f32::max),
+        largest,
+    }
 }

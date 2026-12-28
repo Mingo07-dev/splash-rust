@@ -23,7 +23,13 @@ use splash_model::glimmer::dimensions::{GLIMMER_30B, inverse_frequencies};
 use splash_model::glimmer::weights::{EmbeddingWeights, HeadWeights, TokenRows};
 use splash_model::ops::{MAX_PROMPT_ROWS, embed_q4_k};
 use splash_model::planes::Planes;
+use splash_model::selection::RowMode;
 use splash_model::target::{DraftTarget, TargetSizes};
+
+/// Error of the best candidates' logits, and of their edges, on the tiles that
+/// the draft takes by itself (0.165 at most when measured); upstream's leave its
+/// bits.
+const LOGIT_ERROR: f32 = 0.3;
 
 /// What the draft shares with its target, without the layers between.
 struct Ends<'a> {
@@ -73,7 +79,8 @@ fn the_draft_proposes_upstreams_tokens() {
         embedding: EmbeddingWeights::open(device, &glimmer.file, &GLIMMER_30B).unwrap(),
         head: loader.head().unwrap(),
     };
-    let draft = Draft::load(device, &PathBuf::from(folder), &glimmer.file, &target).unwrap();
+    let folder = PathBuf::from(folder);
+    let mut draft = Draft::load(device, &folder, &glimmer.file, &target).unwrap();
     let scratch = draft.scratch(device, MAX_PROMPT_ROWS).unwrap();
     let ids = ids_of("glimmer/long", STARTS[2] + 1);
     let width = draft.dims.captured_layers.len() * HIDDEN;
@@ -82,8 +89,12 @@ fn the_draft_proposes_upstreams_tokens() {
         assert_eq!(upstream.captured.len(), start * width);
         assert_eq!(upstream.anchor, ids[start]);
         let captured = device.buffer_with(&upstream.captured).unwrap();
-        let (both, tokens) = ((&target, &draft), &ids[..start]);
-        let proposed = propose(device, both, &captured, tokens, upstream.anchor, &scratch);
-        assert_agrees(&format!("after {start}"), &proposed, &upstream.lattice, 0.0);
+        for (mode, bound) in [(RowMode::Independent, LOGIT_ERROR), (RowMode::Shared, 0.0)] {
+            draft.linear.mode = mode;
+            let (both, tokens) = ((&target, &draft), &ids[..start]);
+            let proposed = propose(device, both, &captured, tokens, upstream.anchor, &scratch);
+            let label = format!("after {start}, {mode:?}");
+            assert_agrees(&label, &proposed, &upstream.lattice, bound);
+        }
     }
 }

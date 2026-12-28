@@ -10,6 +10,7 @@ use splash_gguf::GgufFile;
 use splash_metal::{Buffer, CommandGraph, Device};
 
 use super::DraftDimensions;
+use super::dimensions::StoredProjections;
 use super::vocabulary::{DraftHead, WINDOW, narrowest};
 use super::weights::{ConvWeights, DraftLayerWeights, DraftWeights};
 use crate::ops::{
@@ -33,7 +34,8 @@ pub struct Draft {
     heads: Vec<DraftHead>,
     inverse_frequencies: Buffer,
     attention: DraftAttention,
-    linear: LinearOps,
+    /// Its rounding decides which tokens are tried, not which are kept.
+    pub linear: LinearOps,
 }
 
 /// The last rows of a sequence's context, by layer.
@@ -148,8 +150,7 @@ impl Draft {
             attention: DraftAttention::new(dims.attention(), cores)?,
             linear: LinearOps {
                 cores,
-                // Its rounding decides which tokens are tried, not which are kept.
-                mode: RowMode::Shared,
+                mode: fastest_mode(dims.projections),
             },
             dims,
             weights,
@@ -459,6 +460,15 @@ impl Draft {
         let frequencies = &self.inverse_frequencies;
         draft_rope_tables(graph, &positions, frequencies, &cosine, &sine, rows);
         Ok(Tables { cosine, sine })
+    }
+}
+
+/// The mode whose tiles are the fastest for projections stored so.
+fn fastest_mode(projections: StoredProjections) -> RowMode {
+    match projections {
+        StoredProjections::Bf16 => RowMode::Shared,
+        // The wide tile takes them.
+        StoredProjections::FractionalQ4 => RowMode::Independent,
     }
 }
 

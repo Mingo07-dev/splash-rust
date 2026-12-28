@@ -79,8 +79,8 @@ pub enum LinearTile {
     Register { lanes: u32, splits: u32 },
     /// `gguf_decode_mma_*`: the same, for the formats the register tile refuses.
     Mma { lanes: u32, splits: u32 },
-    /// Four fragments of eight columns a simdgroup, on the register tile's
-    /// table: of our own, so only where rows are independent.
+    /// `gguf_decode_wide_*`: four fragments of eight columns a simdgroup, on the
+    /// register tile's table; of our own, so only where rows are independent.
     Wide { lanes: u32, splits: u32 },
     /// `gguf_prefill_mma_*`: a prompt's rows in `tiles` of [`PREFILL_ROWS`].
     Prefill { tiles: u32, splits: u32 },
@@ -122,7 +122,11 @@ pub fn linear_tile(
             })
         }
         _ if mode == RowMode::Independent && takes_wide(formats, outputs, inputs) => {
-            let splits = wide_splits(formats, outputs);
+            let splits = if formats.iter().all(|f| f.is_uniform()) {
+                splits(&REGISTER_TIERS)
+            } else {
+                wide_splits(formats, outputs)
+            };
             Some(LinearTile::Wide { lanes, splits })
         }
         _ if formats.iter().all(|f| f.register_takes(inputs)) => {
@@ -142,12 +146,15 @@ pub fn linear_tile(
 }
 
 /// Whether the wide tile takes the projection: it is the fastest where both
-/// sides are long.
+/// sides are long. Uniform blocks are split whole, whatever their number; the
+/// other formats evenly.
 fn takes_wide(formats: &[&QuantFormat], outputs: u32, inputs: u32) -> bool {
-    formats.iter().all(|f| f.wide)
-        && outputs >= WIDE_LEAST
-        && inputs >= WIDE_LEAST
-        && inputs.is_multiple_of(WIDE_LEAST)
+    let whole = if formats.iter().all(|f| f.is_uniform()) {
+        formats.iter().all(|f| f.register_takes(inputs))
+    } else {
+        inputs.is_multiple_of(WIDE_LEAST) && !formats.iter().any(|f| f.is_uniform())
+    };
+    whole && formats.iter().all(|f| f.wide) && outputs >= WIDE_LEAST && inputs >= WIDE_LEAST
 }
 
 /// Whether a segment of `outputs` columns of a projection on the wide tile
@@ -226,7 +233,7 @@ fn affine_time(groups: u32, steps: u32, splits: u32, bits16: u32, cores: u32) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::quant::AFFINE4;
+    use crate::quant::{AFFINE4, UNIFORM_Q4_K};
     use splash_gguf::TensorType;
 
     fn tile(t: TensorType, rows: u32, n: u32, k: u32) -> Option<LinearTile> {
@@ -401,6 +408,36 @@ mod tests {
                 matches!(tile, Some(LinearTile::Register { .. })),
                 "{n} x {k}"
             );
+        }
+    }
+
+    #[test]
+    fn uniform_q4_k_takes_the_wide_tile_in_the_register_tiles_splits() {
+        let tile = |mode, format, rows, n, k| linear_tile(mode, &[format], rows, n, k, 24);
+        let q4k = QuantFormat::of(TensorType::Q4_K).unwrap();
+        for (n, k, splits) in [
+            (8704, 6656, 4),
+            (6656, 4096, 4),
+            (19_968, 6656, 4),
+            (6656, 19_968, 8),
+            (202_048, 6656, 1),
+            // The draft's own: q+k+v, k+v and the captures.
+            (6144, 6656, 4),
+            (2048, 6656, 4),
+            (6656, 33_280, 8),
+        ] {
+            for (rows, lanes) in [(1, 1), (8, 1), (20, 3)] {
+                let independent = |format| tile(RowMode::Independent, format, rows, n, k);
+                let wide = LinearTile::Wide { lanes, splits };
+                assert_eq!(independent(&UNIFORM_Q4_K), Some(wide), "{n} x {k}");
+                let register = LinearTile::Register { lanes, splits };
+                assert_eq!(independent(q4k), Some(register), "{n} x {k}");
+            }
+            // Where rows share upstream's tiles, and a prompt's.
+            for (mode, rows) in [(RowMode::Shared, 8), (RowMode::Independent, 64)] {
+                let uniform = tile(mode, &UNIFORM_Q4_K, rows, n, k);
+                assert_eq!(uniform, tile(mode, q4k, rows, n, k), "{n} x {k}");
+            }
         }
     }
 

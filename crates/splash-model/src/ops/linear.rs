@@ -318,7 +318,8 @@ impl LinearOps {
 
     /// `target = silu(gates) * (input * weights)`: [`Self::project`] whose
     /// bf16 outputs go by the activated rows of `gates`, laid out as the
-    /// target. Only on the register and prefill tiles, where there are gates.
+    /// target. Only on the register and prefill tiles, and on the wide one of
+    /// uniform blocks, where there are gates.
     #[allow(clippy::too_many_arguments)]
     pub fn project_gated(
         &self,
@@ -348,10 +349,7 @@ impl LinearOps {
             (None, false) => "a",
             (None, true) => "a_f32",
             (Some(gates), false)
-                if matches!(
-                    tile,
-                    LinearTile::Register { .. } | LinearTile::Prefill { .. }
-                ) && gates.len() >= target.buffer.len() =>
+                if takes_gates(tile, segments) && gates.len() >= target.buffer.len() =>
             {
                 "g"
             }
@@ -432,6 +430,14 @@ impl LinearOps {
     }
 }
 
+fn takes_gates(tile: LinearTile, segments: &[&Planes]) -> bool {
+    match tile {
+        LinearTile::Register { .. } | LinearTile::Prefill { .. } => true,
+        LinearTile::Wide { .. } => segments.iter().all(|s| s.format.is_uniform()),
+        LinearTile::Column | LinearTile::Mma { .. } => false,
+    }
+}
+
 /// The joint size of a projection's segments.
 #[derive(Clone, Copy)]
 struct Shape {
@@ -501,11 +507,21 @@ impl Segment<'_> {
 
     fn register(&self, lanes: u32, splits: u32) -> Dispatch {
         let kernel = format!("sgf_{}_l{lanes}", self.weights.format.name);
-        self.decode(&kernel, &self.scratch.table(), splits, REGISTER_THREADS)
+        self.decode(
+            &kernel,
+            &self.scratch.table(),
+            [splits, 1],
+            REGISTER_THREADS,
+        )
     }
 
     fn wide(&self, lanes: u32, splits: u32) -> Dispatch {
         let format = self.weights.format.name;
+        if self.weights.format.is_uniform() {
+            let kernel = format!("wide_{format}");
+            let table = self.scratch.table();
+            return self.decode(&kernel, &table, [splits, lanes], WIDE_THREADS);
+        }
         dispatch(
             PipelineKey::new(format!("gguf_decode_wide_{format}_{}", self.ending)),
             [
@@ -526,7 +542,7 @@ impl Segment<'_> {
 
     fn mma(&self, input: &Buffer, lanes: u32, splits: u32) -> Dispatch {
         let kernel = format!("mma_{}_m{}", self.weights.format.name, lanes * LANE_ROWS);
-        self.decode(&kernel, &[input], splits, MMA_THREADS)
+        self.decode(&kernel, &[input], [splits, 1], MMA_THREADS)
     }
 
     fn prefill(&self, input: &Buffer, rows: u32, tiles: u32, splits: u32) -> Dispatch {
@@ -558,7 +574,15 @@ impl Segment<'_> {
         dispatch(kernel("split_"), buffers, &params, groups, PREFILL_THREADS)
     }
 
-    fn decode(&self, kernel: &str, inputs: &[&Buffer], splits: u32, threads: u32) -> Dispatch {
+    /// In threadgroups of a tile of columns by `splits` by `lanes`, 1 where each
+    /// computes every lane.
+    fn decode(
+        &self,
+        kernel: &str,
+        inputs: &[&Buffer],
+        [splits, lanes]: [u32; 2],
+        threads: u32,
+    ) -> Dispatch {
         let mut buffers: Vec<Buffer> = inputs.iter().map(|&b| b.clone()).collect();
         buffers.extend(self.weights_to_counters());
         buffers.push(self.operand.clone());
@@ -566,7 +590,7 @@ impl Segment<'_> {
             PipelineKey::new(format!("gguf_decode_{kernel}_{}", self.ending)),
             buffers,
             &self.decode_params(splits),
-            Size3::new(self.weights.rows / TILE_ROWS, splits, 1),
+            Size3::new(self.weights.rows / TILE_ROWS, splits, lanes),
             threads,
         )
     }
@@ -633,4 +657,200 @@ pub fn float_projection(
         GROUP_THREADS,
     ));
     Ok(())
+}
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+mod tests {
+    use splash_gguf::dequantize_to_vec;
+
+    use super::*;
+    use crate::float::{bf16_bits, bf16_round, bf16_to_f32, f16_bits};
+    use crate::quant::QuantFormat;
+    use crate::reference;
+
+    /// Nine blocks, in splits that are not alike.
+    const COLUMNS: u32 = 9 * 256;
+    /// A tensor for the wide tile, and one too narrow for it.
+    const SEGMENTS: [u32; 2] = [2048, 64];
+    const OUTPUTS: usize = 2112;
+    const MOST_ROWS: usize = 20;
+    /// Rounding of the sums, relative to the magnitude of their terms.
+    const SUM_ERROR: f32 = 1e-4;
+
+    /// The 24 high bits of a hash, in [0, 1).
+    fn share(at: usize) -> f32 {
+        let hash = (at as u32 + 1).wrapping_mul(2_654_435_761);
+        ((hash ^ hash >> 15).wrapping_mul(0x2C1B_3C6D) >> 8) as f32 / (1 << 24) as f32
+    }
+
+    /// Q4_K blocks, each of one scale and one minimum.
+    fn uniform_blocks(count: usize, seed: usize) -> Vec<u8> {
+        let block = |index: usize| {
+            let share = |at: usize| share(seed + index * 144 + at);
+            let [scale, minimum] = [0, 1].map(|at| f16_bits(f64::from(share(at)) / 64.0));
+            let [scales, minima] = [2, 3].map(|at| 1 + (share(at) * 63.0) as u8);
+            let mut block = [scale.to_le_bytes(), minimum.to_le_bytes()].concat();
+            block.extend([scales | (scales >> 4) << 6; 4]);
+            block.extend([minima | (minima >> 4) << 6; 4]);
+            block.extend([scales & 15 | (minima & 15) << 4; 4]);
+            block.extend((16..144).map(|at| (share(at) * 256.0) as u8));
+            block
+        };
+        (0..count).flat_map(block).collect()
+    }
+
+    struct Fixture {
+        device: Device,
+        ops: LinearOps,
+        weights: Vec<Planes>,
+        /// The weights on the CPU, a row for each output.
+        dense: Vec<f32>,
+        input: Vec<f32>,
+        gates: Vec<f32>,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let device = Device::new().unwrap();
+            let format = QuantFormat::of(TensorType::Q4_K).unwrap();
+            let row_blocks = COLUMNS as usize / 256;
+            let native =
+                SEGMENTS.map(|rows| uniform_blocks(rows as usize * row_blocks, rows as usize));
+            let planes = |(&rows, native): (&u32, &Vec<u8>)| {
+                let staged = native.len();
+                let native = native.chunks_exact(staged / rows as usize);
+                Planes::of_rows(&device, format, rows, COLUMNS, native, staged).unwrap()
+            };
+            let weights = SEGMENTS.iter().zip(&native).map(planes).collect();
+            let values = |count: usize, scale: f32| {
+                let value = |at| bf16_round((share(at) * 2.0 - 1.0) * scale);
+                (0..count).map(value).collect()
+            };
+            Self {
+                ops: LinearOps {
+                    cores: device.capabilities().gpu_cores,
+                    mode: RowMode::Independent,
+                },
+                weights,
+                dense: dequantize_to_vec(TensorType::Q4_K, &native.concat()).unwrap(),
+                input: values(MOST_ROWS * COLUMNS as usize, 1.0),
+                gates: values(MOST_ROWS * OUTPUTS, 4.0),
+                device,
+            }
+        }
+
+        /// `values` rows from `first` on, in whole lanes.
+        fn lanes(&self, values: &[f32], columns: usize, first: usize, rows: usize) -> Buffer {
+            let mut held: Vec<u16> = values[first * columns..][..rows * columns]
+                .iter()
+                .map(|&v| bf16_bits(v))
+                .collect();
+            held.resize(rows.next_multiple_of(8) * columns, 0);
+            self.device.buffer_with(&held).unwrap()
+        }
+
+        /// `rows` rows from `first` on, by their gates or not.
+        fn project(&self, dtype: TensorType, gated: bool, first: usize, rows: usize) -> Vec<f32> {
+            let segments: Vec<&Planes> = self.weights.iter().collect();
+            let shape = Shape::of(&segments).unwrap();
+            let tile = self.ops.tile(&segments, shape, rows as u32).unwrap();
+            assert!(matches!(tile, LinearTile::Wide { splits: 2.., .. }));
+            let size = self
+                .ops
+                .scratch_size(&segments, OUTPUTS as u32, rows as u32);
+            let scratch = LinearScratch::new(&self.device, size.unwrap()).unwrap();
+            let values = rows.next_multiple_of(8) * OUTPUTS;
+            let bytes = values * if dtype == TensorType::F32 { 4 } else { 2 };
+            let output = self.device.buffer(bytes, Storage::Shared).unwrap();
+            let input = self.lanes(&self.input, COLUMNS as usize, first, rows);
+            let gates = gated.then(|| self.lanes(&self.gates, OUTPUTS, first, rows));
+            let target = Target {
+                buffer: &output,
+                dtype,
+                columns: OUTPUTS as u32,
+            };
+            // Twice: the second run needs the counters the first one left.
+            for _ in 0..2 {
+                let mut graph = CommandGraph::new();
+                let (input, gates) = (Input::Rows(&input), gates.as_ref());
+                self.ops
+                    .project_gated(
+                        &mut graph,
+                        &segments,
+                        input,
+                        gates,
+                        target,
+                        rows as u32,
+                        &scratch,
+                    )
+                    .unwrap();
+                self.device.run(&graph).unwrap();
+            }
+            let mut values: Vec<f32> = if dtype == TensorType::F32 {
+                output.read().unwrap()
+            } else {
+                let bits: Vec<u16> = output.read().unwrap();
+                bits.into_iter().map(bf16_to_f32).collect()
+            };
+            values.truncate(rows * OUTPUTS);
+            values
+        }
+    }
+
+    #[test]
+    fn uniform_blocks_are_loaded_as_such() {
+        let device = Device::new().unwrap();
+        let format = QuantFormat::of(TensorType::Q4_K).unwrap();
+        let mut native = uniform_blocks(64 * 2, 0);
+        let is_uniform = |native: &[u8]| {
+            let rows = native.chunks_exact(native.len() / 64);
+            let planes = Planes::of_rows(&device, format, 64, 512, rows, native.len());
+            planes.unwrap().format.is_uniform()
+        };
+        assert!(is_uniform(&native));
+        // The first scale of the last block.
+        native[127 * 144 + 4] ^= 1;
+        assert!(!is_uniform(&native));
+    }
+
+    #[test]
+    fn uniform_blocks_project_as_their_weights() {
+        let fixture = Fixture::new();
+        let want = reference::project(&fixture.input, &fixture.dense, COLUMNS as usize);
+        for rows in [1, 8, MOST_ROWS] {
+            let sums = fixture.project(TensorType::F32, false, 0, rows);
+            for (at, (&sum, &(value, magnitude))) in sums.iter().zip(&want).enumerate() {
+                let (row, output) = (at / OUTPUTS, at % OUTPUTS);
+                let error = (sum - value).abs();
+                assert!(
+                    error <= magnitude * SUM_ERROR,
+                    "{rows} rows: row {row}, output {output} is {sum}, wanted {value}"
+                );
+            }
+            let rounded: Vec<f32> = sums.iter().map(|&sum| bf16_round(sum)).collect();
+            assert!(fixture.project(TensorType::BF16, false, 0, rows) == rounded);
+            let gated = fixture.project(TensorType::BF16, true, 0, rows);
+            for ((&got, &value), &gate) in gated.iter().zip(&rounded).zip(&fixture.gates) {
+                let want = value * gate / (1.0 + (-gate).exp());
+                // Rounded before the gate and after it.
+                assert!((got - want).abs() <= want.abs() / 64.0, "{got} for {want}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_row_of_uniform_blocks_does_not_depend_on_the_others() {
+        let fixture = Fixture::new();
+        for (dtype, gated) in [
+            (TensorType::F32, false),
+            (TensorType::BF16, false),
+            (TensorType::BF16, true),
+        ] {
+            let all = fixture.project(dtype, gated, 0, MOST_ROWS);
+            for row in [0, 7, 8, MOST_ROWS - 1] {
+                let alone = fixture.project(dtype, gated, row, 1);
+                assert!(alone == all[row * OUTPUTS..][..OUTPUTS], "row {row}");
+            }
+        }
+    }
 }

@@ -61,6 +61,40 @@ pub static AFFINE4: QuantFormat = QuantFormat {
     wide: false,
 };
 
+/// Q4_K whose blocks have one scale and one minimum for all their 256 weights,
+/// as calibrated models keep them: stored alike, but the wide tile takes it.
+pub static UNIFORM_Q4_K: QuantFormat = QuantFormat {
+    id: 0,
+    dtype: Some(TensorType::Q4_K),
+    name: "q4k",
+    plane0: 16,
+    plane1: 0,
+    meta: 16,
+    meta_groups: 8,
+    register: true,
+    sums: true,
+    wide: true,
+};
+
+/// Bytes of a stored Q4_K block: a scale and a minimum in f16, six bits of each
+/// for every 32 weights, then the codes.
+const Q4_K_BLOCK: usize = 2 + 2 + 12 + 128;
+
+/// Whether every block of stored Q4_K rows has the same six bits for its eight
+/// scales, and for its eight minima.
+pub fn is_uniform_q4_k(rows: &[u8]) -> bool {
+    let (blocks, rest) = rows.as_chunks::<Q4_K_BLOCK>();
+    rest.is_empty()
+        && blocks.iter().all(|block| {
+            let word = |at: usize| u32::from_le_bytes(block[at..at + 4].try_into().unwrap());
+            let (scale, minimum) = (block[4] & 63, block[8] & 63);
+            // The last four of each have their high bits beside the first four.
+            let first = |bits: u8| u32::from(bits | (bits >> 4) << 6) * 0x0101_0101;
+            let last = u32::from(scale & 15 | (minimum & 15) << 4) * 0x0101_0101;
+            [word(4), word(8), word(12)] == [first(scale), first(minimum), last]
+        })
+}
+
 /// Byte lengths of an image's sections.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PlaneLayout {
@@ -88,6 +122,11 @@ impl QuantFormat {
     /// Whether the register decode tile takes rows of `columns` weights.
     pub fn register_takes(&self, columns: u32) -> bool {
         self.register && columns.is_multiple_of(self.register_unit())
+    }
+
+    /// Whether the weights are [`UNIFORM_Q4_K`].
+    pub fn is_uniform(&self) -> bool {
+        *self == UNIFORM_Q4_K
     }
 
     /// Whether the weights are affine groups, whose tiles split K by a law of
@@ -159,6 +198,51 @@ mod tests {
         let bits = |f: &QuantFormat| f64::from(f.bits16()) / 16.0;
         assert_eq!(bits(&AFFINE4), 4.5);
         assert_eq!(bits(QuantFormat::of(TensorType::Q8_0).unwrap()), 8.5);
+    }
+
+    /// The Q4_K block of these scales and minima, its codes all ones.
+    fn q4_k_block(scales: [u8; 8], minima: [u8; 8]) -> Vec<u8> {
+        let mut block = vec![0xff; Q4_K_BLOCK];
+        for i in 0..4 {
+            block[4 + i] = scales[i] | (scales[i + 4] >> 4) << 6;
+            block[8 + i] = minima[i] | (minima[i + 4] >> 4) << 6;
+            block[12 + i] = scales[i + 4] & 15 | (minima[i + 4] & 15) << 4;
+        }
+        block
+    }
+
+    #[test]
+    fn blocks_of_equal_scales_and_minima_are_uniform() {
+        for (scale, minimum) in [(63, 63), (1, 0), (0b01_0110, 0b10_1001)] {
+            let block = q4_k_block([scale; 8], [minimum; 8]);
+            assert!(is_uniform_q4_k(&block), "{scale} and {minimum}");
+        }
+    }
+
+    #[test]
+    fn one_other_scale_or_minimum_is_not_uniform() {
+        let same = q4_k_block([42; 8], [21; 8]);
+        for at in 0..8 {
+            // Other in the lowest bit, and in the highest.
+            for bit in [1, 32] {
+                let mut other = [42; 8];
+                other[at] ^= bit;
+                let scales = [same.clone(), q4_k_block(other, [21; 8])].concat();
+                assert!(!is_uniform_q4_k(&scales), "scale {at}");
+                let mut other = [21; 8];
+                other[at] ^= bit;
+                let minima = [same.clone(), q4_k_block([42; 8], other)].concat();
+                assert!(!is_uniform_q4_k(&minima), "minimum {at}");
+            }
+        }
+    }
+
+    #[test]
+    fn uniform_q4_k_is_stored_as_any() {
+        let q4k = QuantFormat::of(TensorType::Q4_K).unwrap();
+        assert!(!q4k.is_uniform());
+        let wide = QuantFormat { wide: true, ..*q4k };
+        assert_eq!(wide, UNIFORM_Q4_K);
     }
 
     #[test]

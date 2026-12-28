@@ -13,7 +13,7 @@ use crate::affine::quantize_affine4;
 use crate::fractional::{FRACTIONAL_GROUP, FractionalWeights, q4_k_blocks};
 use crate::ops::CONV_STAGES;
 use crate::planes::{Floats, MlpWeights, Planes};
-use crate::quant::{AFFINE4, QuantFormat, TILE_ROWS};
+use crate::quant::{AFFINE4, QuantFormat, TILE_ROWS, UNIFORM_Q4_K};
 use crate::safetensors::{Dtype, SafetensorsFile};
 use crate::{ModelError, Result};
 
@@ -163,9 +163,8 @@ impl Loader<'_> {
 
     /// Projections stored in fractional_q4.
     fn packed(&self, parts: &[(&str, u32)], columns: u32) -> Result<Planes> {
-        let format = QuantFormat::of(TensorType::Q4_K).expect("the kernels take Q4_K");
         let groups = columns / FRACTIONAL_GROUP as u32;
-        self.planes(format, parts, columns, |stem, rows, run| {
+        self.planes(&UNIFORM_Q4_K, parts, columns, |stem, rows, run| {
             let part = |name: &str, columns, dtype| {
                 let stored = self.bytes(&format!("{stem}.weight_{name}"), &[rows, columns], dtype);
                 stored.map(|bytes| rows_of(bytes, rows, run.clone()))

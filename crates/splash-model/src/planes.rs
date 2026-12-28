@@ -13,7 +13,7 @@ use splash_gguf::{GgufFile, TensorType, TensorView, dequantize_to_vec};
 use splash_metal::{Buffer, CommandGraph, Device, Dispatch, Grid, PipelineKey, Size3, Storage};
 
 use crate::float::{bf16_bits, bf16_exact};
-use crate::quant::{GROUP, QuantFormat, TILE_ROWS};
+use crate::quant::{GROUP, QuantFormat, TILE_ROWS, UNIFORM_Q4_K, is_uniform_q4_k};
 use crate::{ModelError, Result};
 
 /// Alignment of an image's sections.
@@ -75,8 +75,8 @@ impl Planes {
     }
 
     /// Weights as stored, `rows` of them from anywhere in `native`, about
-    /// `staged` bytes at a time.
-    fn of_rows<'a>(
+    /// `staged` bytes at a time: [`UNIFORM_Q4_K`] where they are Q4_K and such.
+    pub(crate) fn of_rows<'a>(
         device: &Device,
         format: &'static QuantFormat,
         rows: u32,
@@ -84,20 +84,25 @@ impl Planes {
         native: impl Iterator<Item = &'a [u8]>,
         staged: usize,
     ) -> Result<Self> {
-        let planes = Self::empty(device, format, rows, columns)?;
+        let mut planes = Self::empty(device, format, rows, columns)?;
         let mut native = native.peekable();
         let row_bytes = native.peek().map_or(0, |row| row.len());
         let tiles = (staged / (row_bytes * TILE_ROWS as usize)).max(1);
         let step = rows.min(tiles as u32 * TILE_ROWS);
         let staging = device.buffer(step as usize * row_bytes, Storage::Shared)?;
+        let mut uniform = format.dtype == Some(TensorType::Q4_K);
         for first in (0..rows).step_by(step as usize) {
             let held = step.min(rows - first);
             for (at, row) in (0..held as usize).zip(&mut native) {
                 staging.view(at * row_bytes, row_bytes)?.write(row)?;
+                uniform = uniform && is_uniform_q4_k(row);
             }
             planes
                 .rows_in(first..first + held)?
                 .repack(device, &staging, row_bytes)?;
+        }
+        if uniform {
+            planes.format = &UNIFORM_Q4_K;
         }
         Ok(planes)
     }

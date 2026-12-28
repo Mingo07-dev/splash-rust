@@ -14,37 +14,79 @@ mod common;
 
 use common::glimmer::{Glimmer, HIDDEN};
 use common::rows::run;
-use common::teacher::{Forced, TEXTS};
+use common::teacher::{Forced, Run, TEXTS};
 use common::{ORACLE, ids_of};
 use splash_model::glimmer::graph::Model;
+use splash_model::selection::RowMode;
 use splash_model::target::{TargetModel, TargetScratch};
 
 /// Mean error of a text's best logits in the oracle's own steps (0 when
 /// measured: the same bits).
 const LOGIT_ERROR: f64 = 1e-4;
+/// The same in steps of independent rows, whose tiles are not upstream's (0.077
+/// at most when measured). One logit alone may be off by far more (3.1), in rows
+/// whose best token is far ahead: upstream's own tile of single rows leaves the
+/// same ones off by up to 4.9.
+const APART_ERROR: f64 = 0.1;
+/// The most that the oracle's best token may lead by in a row where such steps
+/// have another (0.132 when measured, in 24 of 5,028 rows).
+const NEAR_TIE: f32 = 0.25;
 
 /// The long texts, by the tokens before their last row.
 const LONG_TEXTS: [&str; 4] = ["end_4096", "end_8192", "end_32768", "end_131072"];
+
+/// The model over `glimmer`'s file, whose steps are of a `mode`.
+fn load(glimmer: &Glimmer, mode: RowMode) -> Model<'_> {
+    let mut model = Model::load(&glimmer.device, &glimmer.file).unwrap();
+    model.mode = mode;
+    model
+}
+
+fn forced<'a>(glimmer: &'a Glimmer, model: &'a Model<'a>) -> Forced<'a, Model<'a>> {
+    Forced {
+        device: &glimmer.device,
+        model,
+        folder: "glimmer/",
+    }
+}
+
+/// All texts, one by one.
+fn force_texts(forced: &Forced<'_, Model<'_>>, bound: f64) -> Run {
+    let runs = TEXTS.map(|name| forced.check(&[name], bound));
+    let run = runs.into_iter().fold(Run::default(), Run::and);
+    let Run { misses, rows, .. } = run;
+    println!("{misses} of {rows} rows have another best token");
+    run
+}
 
 #[test]
 #[ignore = "needs Glimmer's GGUF (SPLASH_RUST_GLIMMER_GGUF)"]
 fn forced_texts_leave_the_oracles_logits() {
     let glimmer = Glimmer::open();
-    let model = Model::load(&glimmer.device, &glimmer.file).unwrap();
-    let forced = Forced {
-        device: &glimmer.device,
-        model: &model,
-        folder: "glimmer/",
-    };
-    let runs = TEXTS.map(|name| forced.check(&[name], LOGIT_ERROR));
-    let misses: usize = runs.iter().map(|run| run.misses).sum();
-    let rows: usize = runs.iter().map(|run| run.rows).sum();
-    println!("{misses} of {rows} rows have another best token");
-    assert_eq!(misses, 0, "of {rows} rows");
+    let model = load(&glimmer, RowMode::Shared);
+    let forced = forced(&glimmer, &model);
+    let run = force_texts(&forced, LOGIT_ERROR);
+    assert_eq!(run.misses, 0, "of {} rows", run.rows);
     // Two lanes in the same steps, whose 16 rows take the tiles of 8.
     let run = forced.check(&["text_letter", "text_quicksort"], LOGIT_ERROR);
     assert_eq!(run.misses, 0, "of {} rows", run.rows);
-    forced.check_long(&LONG_TEXTS, LOGIT_ERROR);
+}
+
+#[test]
+#[ignore = "needs Glimmer's GGUF (SPLASH_RUST_GLIMMER_GGUF)"]
+fn independent_rows_leave_the_oracles_best_tokens() {
+    let glimmer = Glimmer::open();
+    let model = load(&glimmer, RowMode::Independent);
+    let lead = force_texts(&forced(&glimmer, &model), APART_ERROR).missed_lead;
+    assert!(lead <= NEAR_TIE, "another best token, {lead} behind");
+}
+
+#[test]
+#[ignore = "needs Glimmer's GGUF (SPLASH_RUST_GLIMMER_GGUF)"]
+fn long_texts_leave_the_oracles_logits() {
+    let glimmer = Glimmer::open();
+    let model = load(&glimmer, RowMode::Shared);
+    forced(&glimmer, &model).check_long(&LONG_TEXTS, LOGIT_ERROR);
 }
 
 /// Layers whose streams the draft reads, and the tokens of the prompts after
@@ -57,7 +99,7 @@ const STARTS: [usize; 3] = [100, 700, 2040];
 fn captured_streams_are_the_oracles_bits() {
     let glimmer = Glimmer::open();
     let device = &glimmer.device;
-    let model = Model::load(device, &glimmer.file).unwrap();
+    let model = load(&glimmer, RowMode::Shared);
     let most = STARTS[2] as u32;
     let ids = ids_of("glimmer/long", STARTS[2]);
     let scratch = model.scratch(device, 1, most, most).unwrap();

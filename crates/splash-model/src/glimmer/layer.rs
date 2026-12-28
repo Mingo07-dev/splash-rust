@@ -19,15 +19,29 @@ use crate::ops::{
 };
 use crate::planes::{Floats, Planes};
 use crate::scratch::{Rows, linear_scratch, overlaid};
-use crate::selection::RowMode;
+use crate::selection::COLUMN_ROWS;
+
+/// The fewest rows that the gate and the up projection take: the tile of fewer
+/// takes no gates.
+const GATED_ROWS: u32 = COLUMN_ROWS + 1;
 
 /// Weights that take the same rows, on the tiles of a mode.
 pub(super) struct Projection<'a> {
     pub linear: LinearOps,
     pub segments: Vec<&'a Planes>,
+    /// A step of fewer rows goes as one of so many, in the same lane of eight.
+    least_rows: u32,
 }
 
-impl Projection<'_> {
+impl<'a> Projection<'a> {
+    pub fn new(linear: LinearOps, segments: Vec<&'a Planes>) -> Self {
+        Self {
+            linear,
+            segments,
+            least_rows: 1,
+        }
+    }
+
     /// Where the kernel before it leaves its `rows` rows: in the scratch's table
     /// too, if that is what the projection reads.
     fn input<'s>(
@@ -36,6 +50,7 @@ impl Projection<'_> {
         rows: u32,
         scratch: &'s LinearScratch,
     ) -> Result<ProjectionInput<'s>> {
+        let rows = rows.max(self.least_rows);
         let tabulated = self.linear.takes_table(&self.segments, rows)?;
         Ok(ProjectionInput {
             rows: buffer,
@@ -53,7 +68,7 @@ impl Projection<'_> {
         scratch: &LinearScratch,
     ) -> Result<()> {
         let input = Input::tabulated_or(input.table.is_some(), input.rows);
-        let segments = &self.segments;
+        let (segments, rows) = (&self.segments, rows.max(self.least_rows));
         self.linear
             .project_gated(graph, segments, input, gates, target, rows, scratch)
     }
@@ -145,7 +160,7 @@ impl LayerScratch {
             gated,
             sublayer: held.bf16(dims.hidden)?,
             attention: DenseAttentionScratch::over(size, attention),
-            linear: linear_scratch(device, projections, rows)?,
+            linear: linear_scratch(device, projections, rows.max(GATED_ROWS))?,
         })
     }
 
@@ -290,22 +305,13 @@ impl<'a> Layer<'a> {
     }
 
     fn project<const N: usize>(&self, segments: [&'a Planes; N]) -> Projection<'a> {
-        Projection {
-            linear: self.linear,
-            segments: segments.to_vec(),
-        }
+        Projection::new(self.linear, segments.to_vec())
     }
 
-    /// The tile of one or two rows that share theirs takes no gates: such rows
-    /// go apart, on the tile of all other decode steps.
     fn gated<const N: usize>(&self, segments: [&'a Planes; N]) -> Projection<'a> {
-        let linear = LinearOps {
-            mode: RowMode::Independent,
-            ..self.linear
-        };
         Projection {
-            linear,
-            segments: segments.to_vec(),
+            least_rows: GATED_ROWS,
+            ..self.project(segments)
         }
     }
 

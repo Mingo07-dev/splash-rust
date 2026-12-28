@@ -267,10 +267,7 @@ impl<'a> Model<'a> {
     fn head_reader(&self) -> Reader<'_> {
         Reader {
             norm: &self.head.norm,
-            projection: Projection {
-                linear: self.linear(),
-                segments: vec![&self.head.output],
-            },
+            projection: Projection::new(self.linear(), vec![&self.head.output]),
         }
     }
 
