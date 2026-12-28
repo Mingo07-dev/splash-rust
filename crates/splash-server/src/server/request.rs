@@ -44,7 +44,11 @@ impl Request {
         let rendered = chat.render(body)?;
         let tools = fields::callable_tools(body)?;
         let prompt = chat.ids(&rendered);
-        let thinking = rendered.opening == Opening::Reasoning;
+        let on = match rendered.opening {
+            Opening::Reasoning => Some(true),
+            Opening::Answer => Some(false),
+            Opening::Header | Opening::HeaderUnseen | Opening::Message => None,
+        };
         // The renderer refuses any effort but the few it knows.
         let effort = given(body, "reasoning_effort").and_then(Value::as_str);
         Ok(Self {
@@ -59,7 +63,7 @@ impl Request {
             },
             thinking: Some(Thinking {
                 effort: effort.map(str::to_owned),
-                on: thinking,
+                on,
             }),
         })
     }

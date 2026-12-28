@@ -42,7 +42,8 @@ impl Log {
 pub(crate) struct Thinking {
     /// As the client named it.
     pub effort: Option<String>,
-    pub on: bool,
+    /// Whether the prompt opened it; unknown of a model that opens it itself.
+    pub on: Option<bool>,
 }
 
 /// How a request the engine took came to its end.
@@ -57,8 +58,14 @@ pub(crate) fn started(request: u64, tally: &Tally, thinking: Option<&Thinking>) 
     let mut line = format!("Started · {}", input(request, tally));
     if let Some(thinking) = thinking {
         let effort = thinking.effort.as_deref().unwrap_or("absent");
-        let on = if thinking.on { "on" } else { "off" };
-        line.push_str(&format!(" · effort {effort} · thinking {on}"));
+        line.push_str(&format!(" · effort {effort}"));
+        if let Some(on) = thinking.on {
+            line.push_str(if on {
+                " · thinking on"
+            } else {
+                " · thinking off"
+            });
+        }
     }
     line
 }
@@ -164,7 +171,7 @@ mod tests {
         let tally = tally(4096, 1024);
         let mut thinking = Thinking {
             effort: Some("none".to_owned()),
-            on: false,
+            on: Some(false),
         };
         assert_eq!(
             started(7, &tally, Some(&thinking)),
@@ -172,9 +179,11 @@ mod tests {
         );
         thinking = Thinking {
             effort: None,
-            on: true,
+            on: Some(true),
         };
         assert!(started(7, &tally, Some(&thinking)).ends_with(" · effort absent · thinking on"));
+        thinking.on = None;
+        assert!(started(7, &tally, Some(&thinking)).ends_with(" · cached 1,024 · effort absent"));
         assert_eq!(
             started(8, &tally, None),
             "Started · request 8 · input 4,096 · cached 1,024"
