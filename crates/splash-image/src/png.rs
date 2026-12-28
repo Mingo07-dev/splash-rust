@@ -31,8 +31,10 @@ pub(crate) struct Refused;
 /// How the rows of the image data end.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum End {
-    /// Every row is there.
+    /// Every row is there, and the stream ends after the last one as it should.
     Complete,
+    /// Every row is there, and the stream does not end well or does not end.
+    Loose,
     /// The stream ends, as it should, with rows to come.
     Early,
     /// The stream is corrupt, or names a filter there is not.
@@ -450,6 +452,7 @@ impl<'a> Png<'a> {
     pub(crate) fn rebuilt(&self) -> Result<(Vec<u8>, bool), Refused> {
         let mut data = self.data.concat();
         let end = self.rows(&data, |_| {})?;
+        // ImageIO reads only a stream that is whole: give it one.
         if end != End::Complete {
             let mut rows = Vec::new();
             self.rows(&data, |row| rows.extend_from_slice(row))?;
@@ -505,6 +508,9 @@ impl<'a> Png<'a> {
                 take(&row);
             }
         }
+        if end == End::Complete && !ends_here(&mut inflater) {
+            end = End::Loose;
+        }
         Ok(end)
     }
 
@@ -530,6 +536,11 @@ impl<'a> Png<'a> {
         }
         Ok(sizes)
     }
+}
+
+/// Whether the stream ends, checksum and all, with nothing more in it.
+fn ends_here(inflater: &mut Inflater<'_>) -> bool {
+    inflater.ended() || (inflater.fill(&mut [0]) == Filled::Short(0) && inflater.ended())
 }
 
 pub(crate) fn push_chunk(file: &mut Vec<u8>, kind: &[u8; 4], data: &[u8]) {
@@ -581,6 +592,14 @@ mod tests {
         let (end, rows) = rows(&compressed(&[0, 5, 0])).unwrap();
         assert_eq!(end, End::Corrupt);
         assert_eq!(rows, [ROW, NONE, NONE].concat());
+    }
+
+    #[test]
+    fn a_stream_that_does_not_end_well_is_told() {
+        let whole = compressed(&[0, 0, 0]);
+        let cut = &whole[..whole.len() - 4];
+        assert_eq!(rows(cut).unwrap().0, End::Loose);
+        assert_eq!(rows(&compressed(&[0, 0, 0, 0])).unwrap().0, End::Loose);
     }
 
     #[test]

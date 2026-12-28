@@ -107,6 +107,12 @@ fn pictures_are_byte_equal() {
 
 #[test]
 #[ignore = "needs testdata/oracle/glimmer/vision"]
+fn random_jpegs_are_byte_equal() {
+    compare("sweep");
+}
+
+#[test]
+#[ignore = "needs testdata/oracle/glimmer/vision"]
 fn refused_files_say_what_upstream_says() {
     compare("refused");
 }

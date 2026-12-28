@@ -100,11 +100,12 @@ impl<'a> Gif<'a> {
             colours = palette(bytes.up_to(3 << ((flags & 7) + 1)))?;
         }
         let code_size = bytes.byte().ok_or(Refused)?;
-        if !(2..=8).contains(&code_size) {
-            return Err(Refused);
-        }
+        // Pillow decodes whole sub-blocks: one the file cuts gives no pixel.
         let mut data = Vec::new();
-        while let Some(block) = bytes.block() {
+        while let Some(length) = bytes.byte().filter(|&length| length > 0) {
+            let Ok(block) = bytes.exactly(usize::from(length)) else {
+                break;
+            };
             data.extend_from_slice(block);
         }
         Ok(Self {
@@ -154,6 +155,9 @@ impl<'a> Gif<'a> {
     /// of the frame. The caller has bounded the size of the canvas.
     pub(crate) fn rebuilt(&self) -> Result<Vec<u8>, Refused> {
         let (_, _, width, height) = self.frame;
+        if !(2..=8).contains(&self.code_size) {
+            return Err(Refused);
+        }
         check_stream(
             &self.data,
             self.code_size,

@@ -96,6 +96,7 @@ fn tuple_hash((first, second): (u64, u64)) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::Budget;
 
     #[test]
     fn grids_of_known_shapes() {
@@ -135,5 +136,26 @@ mod tests {
         let narrow = ImageError::TooNarrow { tokens: 4096 };
         assert_eq!(nearest_grid(1, 200_000, 4096), Err(narrow));
         assert_eq!(nearest_grid(200_000, 1, 4096), Err(narrow));
+    }
+
+    #[test]
+    #[ignore = "needs testdata/oracle/glimmer/vision"]
+    fn grids_are_upstreams_for_every_shape_of_the_oracle() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../testdata/oracle/glimmer/vision/shapes.json"
+        );
+        let text = std::fs::read(path).expect("the oracle's shapes");
+        type Shape = (u32, u32, u32, Option<u32>, Option<u32>);
+        let shapes: Vec<Shape> = serde_json::from_slice(&text).expect("shapes");
+        assert!(!shapes.is_empty());
+        for (height, width, max_pixels, rows, columns) in shapes {
+            let budget = Budget::from_max_pixels(max_pixels).expect("a cap");
+            assert_eq!(
+                nearest_grid(height, width, budget.tokens).ok(),
+                rows.zip(columns),
+                "{height}x{width} within {max_pixels}"
+            );
+        }
     }
 }

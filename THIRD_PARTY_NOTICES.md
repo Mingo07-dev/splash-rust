@@ -96,3 +96,67 @@ The phase constants and code parameters in
 come from sections 6.1-6.3 of the specification
 (https://github.com/Morrowmake/fitq/blob/794c838a678cc720d5cd69ebc80cf7ae52c1b2d7/FORMAT.md),
 adapted to Metal for Splash.
+
+## libjpeg and libjpeg-turbo (https://ijg.org, https://github.com/libjpeg-turbo/libjpeg-turbo)
+
+The JPEG decoder in `crates/splash-image/src/jpeg/` follows algorithms of the
+Independent JPEG Group's software as libjpeg-turbo runs it on arm64, rewritten
+in Rust: the entropy decoding (`jdhuff.c`, `jdphuff.c`), the integer inverse
+DCT with the 16-bit arithmetic of its NEON version (`jidctint.c`,
+`simd/arm/jidctint-neon.c`), the upsampling (`jdsample.c`) and the colour
+conversion (`jdcolor.c`). This software is based in part on the work of the
+Independent JPEG Group.
+
+```text
+This software is copyright (C) 1991-2020, Thomas G. Lane, Guido Vollbeding.
+All Rights Reserved except as specified below.
+
+Permission is hereby granted to use, copy, modify, and distribute this
+software (or portions thereof) for any purpose, without fee, subject to these
+conditions:
+(1) If any part of the source code for this software is distributed, then this
+README file must be included, with this copyright and no-warranty notice
+unaltered; and any additions, deletions, or changes to the original files
+must be clearly indicated in accompanying documentation.
+(2) If only executable code is distributed, then the accompanying
+documentation must state that "this software is based in part on the work of
+the Independent JPEG Group".
+(3) Permission for use of this software is granted only if the user accepts
+full responsibility for any undesirable consequences; the authors accept
+NO LIABILITY for damages of any kind.
+
+These conditions apply to any software derived from or based on the IJG code,
+not just to the unmodified library.  If you use our work, you ought to
+acknowledge us.
+
+Permission is NOT granted for the use of any IJG author's name or company name
+in advertising or publicity relating to this software or products derived from
+it.  This software may be referred to only as "the Independent JPEG Group's
+software".
+
+We specifically permit and encourage the use of this software as the basis of
+commercial products, provided that all warranty or liability claims are
+assumed by the product vendor.
+```
+
+The NEON arithmetic of libjpeg-turbo is under the zlib licence:
+
+```text
+Copyright (C) 2020 Arm Limited and the libjpeg-turbo authors.
+
+This software is provided 'as-is', without any express or implied
+warranty.  In no event will the authors be held liable for any damages
+arising from the use of this software.
+
+Permission is granted to anyone to use this software for any purpose,
+including commercial applications, and to alter it and redistribute it
+freely, subject to the following restrictions:
+
+1. The origin of this software must not be misrepresented; you must not
+   claim that you wrote the original software. If you use this software
+   in a product, an acknowledgment in the product documentation would be
+   appreciated but is not required.
+2. Altered source versions must be plainly marked as such, and must not be
+   misrepresented as being the original software.
+3. This notice may not be removed or altered from any source distribution.
+```

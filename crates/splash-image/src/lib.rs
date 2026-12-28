@@ -13,6 +13,7 @@ mod error;
 mod gif;
 mod grid;
 mod imageio;
+mod jpeg;
 mod orientation;
 mod picture;
 mod png;
@@ -23,7 +24,7 @@ mod zlib;
 pub use data_url::decode_data_url;
 pub use error::ImageError;
 
-use error::MAX_SOURCE_PIXELS;
+use error::{MAX_JPEG_SOURCE_PIXELS, MAX_SOURCE_PIXELS};
 use picture::Rgb;
 
 /// Past this many pixels Pillow refuses a file before upstream looks at it.
@@ -78,6 +79,7 @@ pub struct PreparedImage {
 }
 
 enum Source<'a> {
+    Jpeg(Box<jpeg::Jpeg<'a>>),
     Png(png::Png<'a>),
     Gif(gif::Gif<'a>),
     Webp(webp::Webp<'a>),
@@ -97,7 +99,10 @@ impl<'a> Picture<'a> {
     /// Reads the headers of a file: no pixel is decoded.
     pub fn open(payload: &'a [u8], budget: Budget) -> Result<Self, ImageError> {
         let unprocessable = ImageError::Unprocessable;
-        let (source, format) = if payload.starts_with(png::SIGNATURE) {
+        let (source, format) = if payload.starts_with(&[0xff, 0xd8]) {
+            let jpeg = jpeg::Jpeg::parse(payload).map_err(|_| unprocessable)?;
+            (Source::Jpeg(Box::new(jpeg)), "JPEG")
+        } else if payload.starts_with(png::SIGNATURE) {
             let png = png::Png::parse(payload).map_err(|_| unprocessable)?;
             (Source::Png(png), "PNG")
         } else if webp::is_webp(payload) {
@@ -110,6 +115,7 @@ impl<'a> Picture<'a> {
             return Err(unprocessable);
         };
         let size = match &source {
+            Source::Jpeg(jpeg) => jpeg.size(),
             Source::Png(png) => png.size(),
             Source::Gif(gif) => gif.size(),
             Source::Webp(webp) => webp.size(),
@@ -119,6 +125,10 @@ impl<'a> Picture<'a> {
         if pixels == 0 || pixels > DECOMPRESSION_BOMB {
             return Err(unprocessable);
         }
+        // Upstream takes a larger JPEG and decodes it reduced; this does not.
+        if format == "JPEG" && pixels > MAX_JPEG_SOURCE_PIXELS {
+            return Err(ImageError::JpegPixels { pixels });
+        }
         if pixels > MAX_SOURCE_PIXELS {
             return Err(ImageError::SourcePixels { pixels, format });
         }
@@ -126,6 +136,7 @@ impl<'a> Picture<'a> {
         grid::nearest_grid(height, width, budget.tokens)?;
         grid::nearest_grid(width, height, budget.tokens)?;
         let orientation = match &source {
+            Source::Jpeg(jpeg) => jpeg.orientation(),
             // Corrupt image data cancels the tag. It is looked for here only
             // where the tag changes the grid: it costs an inflation.
             Source::Png(png) => match png.orientation() {
@@ -178,6 +189,7 @@ impl<'a> Picture<'a> {
     fn decode(&self) -> Option<(Rgb, bool)> {
         let (width, height) = (self.size.0 as usize, self.size.1 as usize);
         let picture = match &self.source {
+            Source::Jpeg(jpeg) => jpeg.decode().ok(),
             Source::Png(png) => {
                 let (file, corrupt) = png.rebuilt().ok()?;
                 return Some((imageio::decode(&file, width, height)?, corrupt));
@@ -361,6 +373,23 @@ mod tests {
             file.extend(chunks);
             assert_eq!(grid_of(&file), tall, "{kind:?}");
         }
+    }
+
+    /// The decoder alone, before the resize, against libjpeg's pixels.
+    #[test]
+    #[ignore = "needs testdata/oracle/glimmer/vision"]
+    fn random_jpegs_decode_as_libjpeg_does() {
+        let oracle = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../testdata/oracle/glimmer/vision");
+        let mut checked = 0;
+        for entry in std::fs::read_dir(oracle.join("decoded")).unwrap() {
+            let expected = entry.unwrap().path();
+            let name = expected.file_stem().unwrap().to_str().unwrap();
+            let file = std::fs::read(oracle.join(format!("sweep/{name}.jpg"))).unwrap();
+            assert!(stored(&file) == std::fs::read(&expected).unwrap(), "{name}");
+            checked += 1;
+        }
+        assert_eq!(checked, 200);
     }
 
     #[test]
