@@ -1,7 +1,7 @@
 //! From a chat request to the prompt the model reads.
 //!
-//! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
-//! server/frontend.py (Apache-2.0; see NOTICE).
+//! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee) and 1.9.1-m1.1
+//! (353ce8f3), server/frontend.py (Apache-2.0; see NOTICE).
 
 mod format;
 mod messages;
@@ -12,9 +12,14 @@ use serde_json::{Map, Value};
 use splash_tokenizer::{ChatTemplate, ChatTemplateError, Tokenizer};
 
 use crate::error::ApiError;
-use crate::output::Tag;
+use crate::fields::callable_tools;
+use crate::output::{Opening, Tag};
 pub use format::ChatFormat;
+use options::Asked;
 use quote::Quoter;
+
+/// What makes the message Muse Glimmer's prompt begins one to the user.
+const TO_USER: &str = " to=user<|message|>";
 
 /// The model's tokenizer and chat template.
 pub struct Chat {
@@ -31,8 +36,7 @@ pub(crate) struct Rendered {
     /// With the quoting marks still in it.
     marked: String,
     mark: String,
-    /// Whether the prompt ends inside the model's reasoning.
-    pub thinking: bool,
+    pub opening: Opening,
 }
 
 impl Rendered {
@@ -43,7 +47,8 @@ impl Rendered {
 
 impl Chat {
     pub fn new(format: ChatFormat, tokenizer: Tokenizer, template: ChatTemplate) -> Self {
-        let quoter = Quoter::new(tokenizer.added_tokens().map(|(text, _)| text));
+        let added = tokenizer.added_tokens().map(|(text, _)| text);
+        let quoter = Quoter::new(added.chain(format.literals().iter().copied()));
         let tags = Tag::ALL
             .into_iter()
             .filter_map(|tag| Some((tag, tokenizer.token_to_id(tag.text())?)))
@@ -100,20 +105,46 @@ impl Chat {
     /// Renders the chat request `body`.
     pub(crate) fn render(&self, body: &Map<String, Value>) -> Result<Rendered, ApiError> {
         let messages = Value::Array(messages::normalize(body.get("messages"))?);
-        let mut options = options::render_options(body)?;
+        let Asked {
+            template: mut options,
+            reasoning_off,
+        } = options::read(self.format, body)?;
+        if self.format.results_name_their_call() {
+            messages::check_results(body.get("messages"))?;
+        }
         options.tools = options.tools.map(|tools| self.quoter.quote_value(&tools));
         options.kwargs = self.quoter.quote_map(&options.kwargs);
-        let marked = self
+        let mut marked = self
             .template
             .render(&self.quoter.quote_value(&messages), &options)
             .map_err(render_error)?;
-        let thinking =
-            options.add_generation_prompt && marked.rfind("<think>") > marked.rfind("</think>");
+        let opening = match self.format {
+            ChatFormat::Qwen4 => opened(&marked, options.add_generation_prompt),
+            ChatFormat::Glimmer if !reasoning_off => Opening::Header,
+            // Upstream holds the answer to `tool_choice` none by a grammar,
+            // where this opens it as if there were no tools.
+            ChatFormat::Glimmer
+                if options.add_generation_prompt && callable_tools(body)?.is_empty() =>
+            {
+                marked.push_str(TO_USER);
+                Opening::Message
+            }
+            ChatFormat::Glimmer => Opening::HeaderUnseen,
+        };
         Ok(Rendered {
             marked,
             mark: self.quoter.mark().to_owned(),
-            thinking,
+            opening,
         })
+    }
+}
+
+/// Where Qwen4's `prompt` ends: inside the reasoning, or after it.
+fn opened(prompt: &str, asks_for_an_answer: bool) -> Opening {
+    if asks_for_an_answer && prompt.rfind("<think>") > prompt.rfind("</think>") {
+        Opening::Reasoning
+    } else {
+        Opening::Answer
     }
 }
 

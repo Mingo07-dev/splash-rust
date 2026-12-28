@@ -1,7 +1,8 @@
 //! What sets one model family's chats apart from another's.
 //!
 //! Translated in part from paperniuk/splash 1.9.1-m1.1 (353ce8f3),
-//! install/families.py (Apache-2.0; see NOTICE).
+//! install/families.py, server/chat_format.py and server/chat_templates.py
+//! (Apache-2.0; see NOTICE).
 
 use crate::engine::Sampling;
 
@@ -20,6 +21,12 @@ const GLIMMER_SAMPLING: Sampling = Sampling {
     ..QWEN4_SAMPLING
 };
 
+/// What Muse Glimmer's template breaks up in a client's text, besides tokens.
+const GLIMMER_LITERALS: [&str; 3] = ["<|", "<image>", "<video>"];
+/// Whom a message of Muse Glimmer's is to when it calls no tool: the model
+/// itself, who reasons, and the user, of an answer or beside a call.
+const GLIMMER_RECIPIENTS: [&str; 3] = ["self", "user", "commentary"];
+
 /// The family a model's chat template and answers are of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ChatFormat {
@@ -34,6 +41,43 @@ impl ChatFormat {
         match self {
             Self::Qwen4 => QWEN4_SAMPLING,
             Self::Glimmer => GLIMMER_SAMPLING,
+        }
+    }
+
+    /// Texts that stay a client's own words, besides the added tokens.
+    pub(super) fn literals(self) -> &'static [&'static str] {
+        match self {
+            Self::Qwen4 => &[],
+            Self::Glimmer => &GLIMMER_LITERALS,
+        }
+    }
+
+    /// Names no tool can have.
+    pub(super) fn recipients(self) -> &'static [&'static str] {
+        match self {
+            Self::Qwen4 => &[],
+            Self::Glimmer => &GLIMMER_RECIPIENTS,
+        }
+    }
+
+    /// Whether the template names a tool's result by the call it answers.
+    pub(super) fn results_name_their_call(self) -> bool {
+        match self {
+            Self::Qwen4 => false,
+            Self::Glimmer => true,
+        }
+    }
+
+    /// The template's name for an effort a client may ask for. Muse Glimmer's
+    /// has none for `none`.
+    pub(super) fn effort_name(self, effort: &str) -> Option<&'static str> {
+        match (self, effort) {
+            (_, "none" | "off") => Some("none"),
+            (_, "minimal" | "low") => Some("low"),
+            (Self::Glimmer, "medium") => Some("medium"),
+            (_, "medium" | "high") => Some("high"),
+            (_, "xhigh" | "max") => Some("xhigh"),
+            _ => None,
         }
     }
 }

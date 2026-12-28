@@ -36,6 +36,21 @@ pub struct Tool {
     pub parameters: Value,
 }
 
+/// Where the prompt leaves the model: what its output begins with.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Opening {
+    /// Qwen4's reasoning, which a tag ends.
+    Reasoning,
+    /// Qwen4's answer.
+    Answer,
+    /// The header of a message: Muse Glimmer opens its reasoning itself.
+    Header,
+    /// The same, of a model whose reasoning is not to reach the client.
+    HeaderUnseen,
+    /// The text of Muse Glimmer's message to the user.
+    Message,
+}
+
 /// How the model's output is to be read.
 #[derive(Debug, Clone)]
 pub enum Format {

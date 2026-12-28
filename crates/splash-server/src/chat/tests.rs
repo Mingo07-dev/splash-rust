@@ -7,6 +7,8 @@ use serde_json::{Value, json};
 use super::*;
 use crate::tiny;
 
+mod glimmer;
+
 fn chat() -> Chat {
     Chat::new(ChatFormat::Qwen4, tiny::tokenizer(), tiny::template())
 }
@@ -20,7 +22,11 @@ fn text(body: Value) -> String {
 }
 
 fn refusal(body: Value) -> String {
-    let error = render(body).map(|_| ()).expect_err("must be refused");
+    refused(render(body))
+}
+
+fn refused(rendered: Result<Rendered, ApiError>) -> String {
+    let error = rendered.map(|_| ()).expect_err("must be refused");
     assert_eq!(error.status, 400, "{error}");
     error.message
 }
@@ -293,7 +299,7 @@ fn a_tool_without_a_type_is_a_function() {
 
 #[test]
 fn reasoning_is_open_when_the_prompt_ends_inside_it() {
-    let thinking = |body: Value| render(body).unwrap().thinking;
+    let thinking = |body: Value| render(body).unwrap().opening == Opening::Reasoning;
     assert!(thinking(json!({"messages": [user("u")]})));
     assert!(!thinking(
         json!({"messages": [user("u")], "enable_thinking": false})

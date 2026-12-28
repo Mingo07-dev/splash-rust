@@ -10,7 +10,7 @@ use crate::chat::Chat;
 use crate::error::ApiError;
 use crate::fields::{self, Delivery, Generation, given};
 use crate::log::Thinking;
-use crate::output::Format;
+use crate::output::{Format, Opening};
 
 pub(super) struct Request {
     pub kind: Kind,
@@ -44,6 +44,7 @@ impl Request {
         let rendered = chat.render(body)?;
         let tools = fields::callable_tools(body)?;
         let prompt = chat.ids(&rendered);
+        let thinking = rendered.opening == Opening::Reasoning;
         // The renderer refuses any effort but the few it knows.
         let effort = given(body, "reasoning_effort").and_then(Value::as_str);
         Ok(Self {
@@ -52,13 +53,10 @@ impl Request {
             prompt,
             generation,
             delivery,
-            format: Format::Chat {
-                thinking: rendered.thinking,
-                tools,
-            },
+            format: Format::Chat { thinking, tools },
             thinking: Some(Thinking {
                 effort: effort.map(str::to_owned),
-                on: rendered.thinking,
+                on: thinking,
             }),
         })
     }

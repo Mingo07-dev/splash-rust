@@ -1,18 +1,21 @@
 //! What a request asks of the template besides the messages.
 //!
 //! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
-//! server/chat_templates.py and server/tool_schema.py (Apache-2.0; see
-//! NOTICE). Changes: the Qwen family's effort names only; a tool's name may be in
-//! any Unicode form.
+//! server/chat_templates.py and server/tool_schema.py, and 1.9.1-m1.1
+//! (353ce8f3), server/frontend.py (Apache-2.0; see NOTICE). Changes: each
+//! family's effort names are given, not probed; a tool's name may be in any
+//! Unicode form.
 
 use std::collections::HashSet;
 
 use serde_json::{Map, Value, json};
 use splash_tokenizer::RenderOptions;
 
+use super::ChatFormat;
 use crate::error::ApiError;
 use crate::fields::{flag, given};
 
+const EFFORT: &str = "reasoning_effort";
 /// Names the renderer sets itself.
 const RESERVED_KWARGS: [&str; 9] = [
     "add_generation_prompt",
@@ -26,15 +29,28 @@ const RESERVED_KWARGS: [&str; 9] = [
     "tools",
 ];
 
-pub(super) fn render_options(body: &Map<String, Value>) -> Result<RenderOptions, ApiError> {
-    Ok(RenderOptions {
-        add_generation_prompt: flag(body, "add_generation_prompt")?.unwrap_or(true),
-        tools: tools(body)?,
-        kwargs: kwargs(body)?,
+/// What a request asks of its prompt.
+pub(super) struct Asked {
+    pub template: RenderOptions,
+    /// The request wants no reasoning and the template cannot tell the model.
+    pub reasoning_off: bool,
+}
+
+pub(super) fn read(format: ChatFormat, body: &Map<String, Value>) -> Result<Asked, ApiError> {
+    let add_generation_prompt = flag(body, "add_generation_prompt")?.unwrap_or(true);
+    let tools = tools(format, body)?;
+    let (kwargs, reasoning_off) = kwargs(format, body)?;
+    Ok(Asked {
+        template: RenderOptions {
+            add_generation_prompt,
+            tools,
+            kwargs,
+        },
+        reasoning_off,
     })
 }
 
-fn tools(body: &Map<String, Value>) -> Result<Option<Value>, ApiError> {
+fn tools(format: ChatFormat, body: &Map<String, Value>) -> Result<Option<Value>, ApiError> {
     let Some(tools) = given(body, "tools") else {
         return Ok(None);
     };
@@ -62,6 +78,12 @@ fn tools(body: &Map<String, Value>) -> Result<Option<Value>, ApiError> {
                          surrounding whitespace",
                     )
                 })?;
+            if format.recipients().contains(&name) {
+                return Err(ApiError::invalid(format!(
+                    "tool {name} cannot be called by this model: a message that opens as its \
+                     call is the model's own reasoning or text"
+                )));
+            }
             if !names.insert(name) {
                 return Err(ApiError::invalid(format!("duplicate tool name: {name}")));
             }
@@ -104,8 +126,12 @@ fn typed(tool: &Value) -> Value {
 }
 
 /// The template's own variables: `chat_template_kwargs` and the request's
-/// thinking and effort, under the names the template knows.
-fn kwargs(body: &Map<String, Value>) -> Result<Map<String, Value>, ApiError> {
+/// thinking and effort, under the names the template knows. With them, whether
+/// the reasoning is off though they do not say so.
+fn kwargs(
+    format: ChatFormat,
+    body: &Map<String, Value>,
+) -> Result<(Map<String, Value>, bool), ApiError> {
     let mut kwargs = match given(body, "chat_template_kwargs") {
         None => Map::new(),
         Some(Value::Object(kwargs)) => kwargs.clone(),
@@ -120,14 +146,18 @@ fn kwargs(body: &Map<String, Value>) -> Result<Map<String, Value>, ApiError> {
         )));
     }
     let thinking = thinking(body, &kwargs)?;
-    let thinking = apply_effort(body, &mut kwargs, thinking)?;
+    let effort = asked_effort(format, body)?;
+    let (thinking, reasoning_off) = match format {
+        ChatFormat::Qwen4 => (apply_effort(effort, &mut kwargs, thinking), false),
+        ChatFormat::Glimmer => (thinking, apply_strength(effort, &mut kwargs, thinking)),
+    };
     if let Some(thinking) = thinking {
         kwargs.insert("enable_thinking".to_owned(), thinking.into());
     }
     if let Some(preserve) = flag(body, "preserve_thinking")? {
         kwargs.insert("preserve_thinking".to_owned(), preserve.into());
     }
-    Ok(kwargs)
+    Ok((kwargs, reasoning_off))
 }
 
 /// `enable_thinking` from the request or its kwargs, which must agree.
@@ -145,45 +175,71 @@ fn thinking(
     }
 }
 
-/// Puts the effort in `kwargs` and gives whether to think after it.
-fn apply_effort(
+/// The template's name for the request's own effort.
+fn asked_effort(
+    format: ChatFormat,
     body: &Map<String, Value>,
-    kwargs: &mut Map<String, Value>,
-    mut thinking: Option<bool>,
-) -> Result<Option<bool>, ApiError> {
-    if let Some(effort) = given(body, "reasoning_effort") {
-        let effort = effort
-            .as_str()
-            .and_then(effort_name)
-            .ok_or_else(|| ApiError::invalid("invalid reasoning_effort"))?;
-        match effort {
-            "none" => thinking = Some(false),
-            _ if thinking != Some(false) => {
-                thinking = Some(true);
-                kwargs.insert("reasoning_effort".to_owned(), effort.into());
-            }
-            _ => {}
-        }
-    }
-    // Given to the template itself, a name it does not know stays.
-    let inner = kwargs.get("reasoning_effort").and_then(Value::as_str);
-    if let Some(effort) = inner.and_then(effort_name) {
-        if effort == "none" && thinking == Some(false) {
-            kwargs.shift_remove("reasoning_effort");
-        } else {
-            kwargs.insert("reasoning_effort".to_owned(), effort.into());
-        }
-    }
-    Ok(thinking)
+) -> Result<Option<&'static str>, ApiError> {
+    given(body, EFFORT)
+        .map(|effort| {
+            named_effort(format, effort)
+                .ok_or_else(|| ApiError::invalid("invalid reasoning_effort"))
+        })
+        .transpose()
 }
 
-/// The template's name for an effort a client may ask for.
-fn effort_name(effort: &str) -> Option<&'static str> {
-    match effort {
-        "none" | "off" => Some("none"),
-        "minimal" | "low" => Some("low"),
-        "medium" | "high" => Some("high"),
-        "xhigh" | "max" => Some("xhigh"),
-        _ => None,
+fn named_effort(format: ChatFormat, effort: &Value) -> Option<&'static str> {
+    effort
+        .as_str()
+        .and_then(|effort| format.effort_name(effort))
+}
+
+/// Puts Qwen4's effort in `kwargs` and gives whether to think after it.
+fn apply_effort(
+    asked: Option<&'static str>,
+    kwargs: &mut Map<String, Value>,
+    mut thinking: Option<bool>,
+) -> Option<bool> {
+    match asked {
+        Some("none") => thinking = Some(false),
+        Some(effort) if thinking != Some(false) => {
+            thinking = Some(true);
+            kwargs.insert(EFFORT.to_owned(), effort.into());
+        }
+        _ => {}
     }
+    // Given to the template itself, a name it does not know stays.
+    let inner = kwargs.get(EFFORT);
+    if let Some(effort) = inner.and_then(|inner| named_effort(ChatFormat::Qwen4, inner)) {
+        if effort == "none" && thinking == Some(false) {
+            kwargs.shift_remove(EFFORT);
+        } else {
+            kwargs.insert(EFFORT.to_owned(), effort.into());
+        }
+    }
+    thinking
+}
+
+/// Puts Muse Glimmer's effort in `kwargs` and gives whether its reasoning is
+/// off: then the least effort stands for none. `enable_thinking` outranks the
+/// request's effort, and the template's own variable is rendered before it.
+fn apply_strength(
+    asked: Option<&'static str>,
+    kwargs: &mut Map<String, Value>,
+    thinking: Option<bool>,
+) -> bool {
+    let off = thinking.map_or(asked == Some("none"), |thinking| !thinking);
+    let own = given(kwargs, EFFORT);
+    let named = own.and_then(|own| named_effort(ChatFormat::Glimmer, own));
+    if own.is_some() && named.is_none() {
+        // The template refuses it by its name.
+        return off;
+    }
+    let off = off || named == Some("none");
+    let effort = named.or(asked.filter(|_| !off));
+    let effort = effort.filter(|&effort| effort != "none");
+    if let Some(effort) = effort.or(off.then_some("low")) {
+        kwargs.insert(EFFORT.to_owned(), effort.into());
+    }
+    off
 }

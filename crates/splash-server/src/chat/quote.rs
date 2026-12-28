@@ -12,7 +12,8 @@ use serde_json::{Map, Value};
 pub(super) struct Quoter {
     /// Unknown to clients, so that none can write it.
     mark: String,
-    /// The added tokens of two characters or more.
+    /// The added tokens of two characters or more, and what else is to stay as
+    /// a client wrote it.
     tokens: Vec<String>,
 }
 

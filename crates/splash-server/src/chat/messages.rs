@@ -45,6 +45,22 @@ pub(super) fn normalize(messages: Option<&Value>) -> Result<Vec<Value>, ApiError
     Ok(turns)
 }
 
+/// Refuses a tool's result that does not say which call it answers: a template
+/// that names the result by its call could only say that it failed.
+pub(super) fn check_results(messages: Option<&Value>) -> Result<(), ApiError> {
+    let nameless = |message: &Value| {
+        message["role"] == "tool" && message["tool_call_id"].as_str().is_none_or(str::is_empty)
+    };
+    let messages = messages.and_then(Value::as_array);
+    match messages.and_then(|messages| messages.iter().position(nameless)) {
+        None => Ok(()),
+        Some(index) => Err(ApiError::invalid(format!(
+            "messages[{index}] is a tool message without a tool_call_id: this model's chat \
+             template names a tool's result by the call it answers"
+        ))),
+    }
+}
+
 fn role_of(message: &Map<String, Value>) -> Result<&str, ApiError> {
     let role = message.get("role").unwrap_or(&Value::Null);
     match role.as_str() {
