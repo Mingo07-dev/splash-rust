@@ -17,8 +17,7 @@ use crate::{ModelError, Result};
 
 /// Of the 30B in Q4_K on an M1 Max after 300 tokens, for as many guesses as its
 /// draft makes.
-const CYCLE_COSTS: [f32; DRAFT_ROWS as usize] =
-    [128.8, 129.0, 129.5, 130.5, 130.9, 131.3, 132.8, 133.8];
+const CYCLE_COSTS: [f32; DRAFT_ROWS as usize] = [97.5, 98.2, 98.6, 98.9, 99.8, 100.4, 102.6, 102.5];
 
 /// Layers of a step the GPU starts on while the others are put together.
 const FIRST_LAYERS: usize = 2;
