@@ -11,7 +11,8 @@ use crate::sampling::Sampling;
 use crate::scratch::Rows;
 use crate::selection::RowMode;
 use crate::target::{
-    DraftTarget, TargetModel, TargetScratch, TargetSizes, TargetStates, check_tokens, step_block,
+    DraftTarget, PictureRows, TargetModel, TargetScratch, TargetSizes, TargetStates, check_tokens,
+    step_block,
 };
 use crate::{ModelError, Result};
 
@@ -107,6 +108,7 @@ impl TargetModel for Model<'_> {
         Ok(Step {
             kv: states.step(device, lanes, block.clone())?,
             tokens: self.embedding.rows(device, &tokens)?,
+            pictures: Vec::new(),
             block,
         })
     }
@@ -117,12 +119,15 @@ impl TargetModel for Model<'_> {
         states: &mut KvStates,
         lane: usize,
         tokens: &[u32],
+        pictures: &[PictureRows],
     ) -> Result<Step> {
         check_tokens(tokens, self.dims.vocabulary)?;
         let block = Block::prompt(device, tokens.len() as u32)?;
+        check_pictures(pictures, self.dims.hidden, block.rows())?;
         Ok(Step {
             kv: states.prefill(device, lane, block.clone())?,
             tokens: self.embedding.rows(device, tokens)?,
+            pictures: pictures.to_vec(),
             block,
         })
     }
@@ -137,6 +142,22 @@ impl TargetModel for Model<'_> {
             self.decode_layer(graph, index, step, scratch)?;
         }
         self.decode_head(graph, step, scratch)
+    }
+}
+
+/// Refuses pictures' rows of another width than `hidden`, or past the
+/// `step_rows`.
+fn check_pictures(pictures: &[PictureRows], hidden: u32, step_rows: u32) -> Result<()> {
+    let fits = |PictureRows { first, count, rows }: &&PictureRows| {
+        let bytes = *count as usize * hidden as usize * size_of::<u16>();
+        rows.len() == bytes && u64::from(*first) + u64::from(*count) <= u64::from(step_rows)
+    };
+    match pictures.iter().find(|picture| !fits(picture)) {
+        Some(PictureRows { first, count, rows }) => Err(ModelError::Unsupported(format!(
+            "{count} picture rows in {} bytes from row {first} of a step of {step_rows}",
+            rows.len()
+        ))),
+        None => Ok(()),
     }
 }
 

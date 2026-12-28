@@ -2,7 +2,7 @@
 //!
 //! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
 //! runtime/ops/RowCopy.cpp (Apache-2.0; see NOTICE). Changes: columns of whole
-//! rows only; from fp32 rows too, as in 1.9.1-m1.1 (353ce8f3).
+//! rows only; from and to fp32 rows too, as in 1.9.1-m1.1 (353ce8f3).
 
 use splash_metal::{Buffer, CommandGraph, PipelineKey, Size3};
 
@@ -54,6 +54,18 @@ pub fn copy_stream_rows(
 ) {
     let ends = [source, destination];
     copy(graph, "copy_rows_f32_bf16", ends, rows, width);
+}
+
+/// Copies `rows` rows of `width` bf16 values over those of a residual stream.
+pub fn replace_stream_rows(
+    graph: &mut CommandGraph,
+    source: RowsAt<'_>,
+    destination: RowsAt<'_>,
+    rows: u32,
+    width: u32,
+) {
+    let ends = [source, destination];
+    copy(graph, "copy_rows_bf16_f32", ends, rows, width);
 }
 
 /// `ends`: the source and the destination.

@@ -15,10 +15,11 @@ use super::weights::{EmbeddingWeights, HeadWeights, LayerWeights, TokenRows, Wei
 use crate::Result;
 use crate::ops::{
     Block, LinearOps, LogitFinish, MAX_BLOCK_ROWS, RowsAt, StreamRows, Target, copy_stream_rows,
-    embed_q4_k, embed_q4_k_f32, finish_logits, norm_tokens,
+    embed_q4_k, embed_q4_k_f32, finish_logits, norm_tokens, replace_stream_rows,
 };
 use crate::scratch::Rows;
 use crate::selection::RowMode;
+use crate::target::PictureRows;
 
 #[derive(Debug)]
 pub struct Model<'a> {
@@ -37,6 +38,7 @@ pub struct Step {
     pub block: Block,
     pub kv: KvStep,
     pub(super) tokens: TokenRows,
+    pub(super) pictures: Vec<PictureRows>,
 }
 
 /// The streams after some layers, kept for a draft.
@@ -131,12 +133,28 @@ impl<'a> Model<'a> {
             tokens.count,
             self.dims.hidden,
         );
+        for picture in &step.pictures {
+            self.embed_picture(graph, picture, stream.buffer);
+        }
         norm_tokens(graph, stream, &self.embedding.norm.buffer);
         step.kv.rope_tables(graph);
         self.layer(0)
             .reader()
             .normalize(graph, stream, &scratch.layers)?;
         Ok(())
+    }
+
+    /// Puts a picture's rows over the embedded ones of the stream.
+    fn embed_picture(&self, graph: &mut CommandGraph, picture: &PictureRows, stream: &Buffer) {
+        let hidden = self.dims.hidden;
+        let at = |buffer, row| RowsAt {
+            buffer,
+            row,
+            stride: hidden,
+            column: 0,
+        };
+        let (from, to) = (at(&picture.rows, 0), at(stream, picture.first));
+        replace_stream_rows(graph, from, to, picture.count, hidden);
     }
 
     /// The embedded `tokens` before their norm, bf16.

@@ -71,7 +71,7 @@ pub fn logits_of<M: TargetModel>(
     let scratch = model.scratch(device, 1, MAX_PROMPT_ROWS, tokens).unwrap();
     let mut states = model.states(device, 1, tokens).unwrap();
     for chunk in prompt.chunks(MAX_PROMPT_ROWS as usize) {
-        let step = model.prompt(device, &mut states, 0, chunk).unwrap();
+        let step = model.prompt(device, &mut states, 0, chunk, &[]).unwrap();
         run(device, |g| model.decode(g, &step, &scratch).unwrap());
         states.keep_prompt(&step);
     }

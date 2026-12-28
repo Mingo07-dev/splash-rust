@@ -216,7 +216,7 @@ fn check_prompt(glimmer: &Glimmer, model: &Model, chunks: &[&[u32]], layers: usi
     let mut states = model.states(device, 1, count).unwrap();
     let mut streams = vec![Vec::new(); layers + 1];
     for chunk in chunks {
-        let step = model.prompt(device, &mut states, 0, chunk).unwrap();
+        let step = model.prompt(device, &mut states, 0, chunk, &[]).unwrap();
         let of_chunk = streams_of(glimmer, model, &step, &scratch, layers);
         for (stream, rows) in streams.iter_mut().zip(of_chunk) {
             stream.extend(rows);

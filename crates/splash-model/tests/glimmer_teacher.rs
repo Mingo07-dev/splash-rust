@@ -106,7 +106,7 @@ fn captured_streams_are_the_oracles_bits() {
     let scratch = model.capturing(device, scratch, &CAPTURED, most).unwrap();
     for start in STARTS {
         let mut states = model.states(device, 1, most).unwrap();
-        let step = model.prompt(device, &mut states, 0, &ids[..start]);
+        let step = model.prompt(device, &mut states, 0, &ids[..start], &[]);
         let step = step.unwrap();
         run(device, |g| model.decode(g, &step, &scratch).unwrap());
         let path = format!("{ORACLE}/glimmer/draft/start_{start}.captures.bf16");

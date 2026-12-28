@@ -13,7 +13,7 @@ use splash_metal::{Buffer, Device};
 use splash_model::float::bf16_round;
 use splash_model::ops::{
     LogitFinish, RowsAt, StreamRows, add_residual, add_residual_and_norm, copy_stream_rows,
-    finish_logits, norm_stream, norm_tokens,
+    finish_logits, norm_stream, norm_tokens, replace_stream_rows,
 };
 use splash_model::reference::{rms_norm, softcap};
 
@@ -145,6 +145,28 @@ fn rows_of_the_stream_are_copied_in_bf16() {
         assert!(row[..WIDTH].iter().all(|&x| x == 0.0));
         assert!(row[WIDTH..] == rounded(want));
     }
+}
+
+#[test]
+fn rows_of_a_picture_replace_those_of_the_stream() {
+    let device = Device::new().unwrap();
+    let text = noise(6 * WIDTH, 9, 3.0);
+    let picture = noise(4 * WIDTH, 10, 3.0);
+    let stream = device.buffer_with(&text).unwrap();
+    let source = device.buffer_with(&to_bf16(&picture)).unwrap();
+    let at = |buffer, row| RowsAt {
+        buffer,
+        row,
+        stride: WIDTH as u32,
+        column: 0,
+    };
+    // Rows 1 and 2 of the picture over the stream's 3 and 4.
+    run(&device, |g| {
+        replace_stream_rows(g, at(&source, 1), at(&stream, 3), 2, WIDTH as u32);
+    });
+    let mut want = text;
+    want[3 * WIDTH..5 * WIDTH].copy_from_slice(&rounded(&picture[WIDTH..3 * WIDTH]));
+    assert!(stream.read::<f32>().unwrap() == want);
 }
 
 #[test]

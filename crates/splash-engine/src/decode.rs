@@ -10,9 +10,10 @@ use splash_model::ops::{
 };
 use splash_model::sampling::Sampling;
 use splash_model::selection::RowMode;
-use splash_model::target::{TargetModel, TargetScratch, TargetStates};
+use splash_model::target::{PictureRows, TargetModel, TargetScratch, TargetStates};
 use splash_model::{ModelError, Result};
 
+use crate::picture::{Encoder, Picture, Pictures};
 use crate::prefix::Prefix;
 use crate::sampler::Sampler;
 use crate::speculation::{Speculation, Trial};
@@ -48,6 +49,8 @@ pub struct Sequence<'a, M: TargetModel> {
     speculation: Option<Speculation<'a>>,
     /// The prompt, for the next one to go on from.
     prefix: Prefix<Copy<M::States>>,
+    /// Those of the prompt.
+    pictures: Pictures<'a>,
 }
 
 /// A decode step that ran.
@@ -80,6 +83,7 @@ impl<'a, M: TargetModel> Sequence<'a, M> {
             draft: None,
             speculation: None,
             prefix: Prefix::new(M::COPIES),
+            pictures: Pictures::default(),
         })
     }
 
@@ -104,6 +108,13 @@ impl<'a, M: TargetModel> Sequence<'a, M> {
         Ok(self)
     }
 
+    /// The sequence, still empty, taking prompts with pictures, whose rows
+    /// `encoder` makes.
+    pub fn with_encoder(mut self, encoder: &'a dyn Encoder) -> Self {
+        self.pictures.encoder = Some(encoder);
+        self
+    }
+
     /// Has the next [`Self::resume`] begin with nothing.
     pub fn forget_prompt(&mut self) {
         self.prefix.forget();
@@ -116,10 +127,30 @@ impl<'a, M: TargetModel> Sequence<'a, M> {
     /// new one with this `sampling` and `seed` would, but for the rounding of a
     /// prompt read in other steps.
     pub fn resume(&mut self, prompt: &[u32], sampling: Sampling, seed: u64) -> Result<usize> {
+        self.resume_with_pictures(prompt, Vec::new(), sampling, seed)
+    }
+
+    /// As [`Self::resume`], for a `prompt` some of whose tokens the `pictures`
+    /// stand in for, given in their order: the rest of it is fed in the same
+    /// way. A picture is encoded when a step first reaches it, and not if it
+    /// lies in what the sequence holds. Pictures that the prompt cannot have
+    /// are refused before anything changes.
+    pub fn resume_with_pictures(
+        &mut self,
+        prompt: &[u32],
+        pictures: Vec<Picture>,
+        sampling: Sampling,
+        seed: u64,
+    ) -> Result<usize> {
+        self.pictures.check(&pictures, prompt.len())?;
+        let places: Vec<_> = pictures.iter().map(Picture::place).collect();
         let (device, model) = (self.device, self.model);
         self.stepped = None;
         self.sampler = Sampler::new(device, model.sizes().vocabulary, sampling, seed)?;
-        let Some((tokens, copy)) = self.prefix.resume(prompt) else {
+        let resumed = self.prefix.resume(prompt, &places);
+        let held = resumed.as_ref().map_or(0, |(tokens, _)| *tokens);
+        self.pictures.begin(pictures, held);
+        let Some((tokens, copy)) = resumed else {
             self.states.reset()?;
             let rows = step_rows(self.room);
             let speculation = |draft| Speculation::new(device, draft, rows);
@@ -148,8 +179,9 @@ impl<'a, M: TargetModel> Sequence<'a, M> {
     }
 
     /// As [`Self::feed`], but a prompt, whose steps may take minutes, is given
-    /// up before the first step that finds it `cancelled`. It then returns no
-    /// tokens, and the sequence is of no use until a [`Self::resume`].
+    /// up before the first step, or picture to encode, that finds it
+    /// `cancelled`. It then returns no tokens, and the sequence is of no use
+    /// until a [`Self::resume`].
     ///
     /// # Panics
     ///
@@ -161,7 +193,9 @@ impl<'a, M: TargetModel> Sequence<'a, M> {
     ) -> Result<Vec<u32>> {
         assert!(!tokens.is_empty(), "no tokens to feed");
         self.sampler.follow(tokens)?;
-        if tokens.len() > 1 && self.states.takes_prompt(0) {
+        // Only a prompt's step takes a picture's rows, also a single one.
+        let is_prompt = tokens.len() > 1 || !self.pictures.are_read();
+        if is_prompt && self.states.takes_prompt(0) {
             let chosen = self.prompt(tokens, cancelled);
             if chosen.is_err() {
                 self.prefix.forget();
@@ -208,8 +242,13 @@ impl<'a, M: TargetModel> Sequence<'a, M> {
                 }
                 self.keep_copy()?;
             }
+            let start = self.states.committed(0) as usize;
+            let step = start..start + tokens.len();
+            let Some(pictures) = self.pictures.rows(self.device, step, cancelled)? else {
+                return Ok(Vec::new());
+            };
             left -= tokens.len();
-            let next = self.start_prompt(tokens, left)?;
+            let next = self.start_prompt(tokens, &pictures, left)?;
             if let Some(before) = running.replace(next) {
                 before.wait()?;
             }
@@ -236,10 +275,15 @@ impl<'a, M: TargetModel> Sequence<'a, M> {
 
     /// Starts a step of a prompt with `left` tokens after its own; the last one
     /// chooses the next token.
-    fn start_prompt(&mut self, tokens: &[u32], left: usize) -> Result<Running> {
+    fn start_prompt(
+        &mut self,
+        tokens: &[u32],
+        pictures: &[PictureRows],
+        left: usize,
+    ) -> Result<Running> {
         let (device, states) = (self.device, &mut self.states);
         let start = states.committed(0);
-        let step = self.model.prompt(device, states, 0, tokens)?;
+        let step = self.model.prompt(device, states, 0, tokens, pictures)?;
         let mut graph = CommandGraph::new();
         self.model.decode(&mut graph, &step, &self.scratch)?;
         // The draft reads every row: any of them may be in a copy's window.

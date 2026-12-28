@@ -103,16 +103,17 @@ pub trait TargetModel: DraftTarget {
         trees: &[Tree],
     ) -> Result<Self::Step>;
 
-    /// The next `tokens` of a lane's prompt, as many as the scratch has rows.
-    /// The lane must take one ([`TargetStates::takes_prompt`]). Until
-    /// [`TargetStates::keep_prompt`], another step of the lane replaces this
-    /// one.
+    /// The next `tokens` of a lane's prompt, as many as the scratch has rows,
+    /// some of which `pictures` may stand in for. The lane must take one
+    /// ([`TargetStates::takes_prompt`]). Until [`TargetStates::keep_prompt`],
+    /// another step of the lane replaces this one.
     fn prompt(
         &self,
         device: &Device,
         states: &mut Self::States,
         lane: usize,
         tokens: &[u32],
+        pictures: &[PictureRows],
     ) -> Result<Self::Step>;
 
     /// The logits of every row of a decode step, or of a prompt's last.
@@ -142,6 +143,17 @@ pub trait TargetModel: DraftTarget {
         step: &Self::Step,
         scratch: &Self::Scratch,
     ) -> Result<()>;
+}
+
+/// Rows of a picture that a step takes in the place of its tokens' embedded
+/// ones: all of the picture's or a part.
+#[derive(Clone, Debug)]
+pub struct PictureRows {
+    /// The first of the step's rows that they take the place of.
+    pub first: u32,
+    pub count: u32,
+    /// bf16, as wide as the model, one after another.
+    pub rows: Buffer,
 }
 
 /// The sizes of a model that a draft must have been made for.

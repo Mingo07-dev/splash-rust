@@ -7,13 +7,15 @@ use super::dimensions::{DEFAULT_SAMPLING, STOP_TOKENS, inverse_frequencies};
 use super::graph::{Checkpoint, Model, Scratch, States, Step};
 use super::kv::MOST_TOKENS;
 use super::vocabulary::narrower_heads;
-use crate::Result;
 use crate::draft::DraftHead;
 use crate::ops::{DRAFT_ROWS, Tree};
 use crate::planes::Planes;
 use crate::sampling::Sampling;
 use crate::selection::RowMode;
-use crate::target::{DraftTarget, TargetModel, TargetScratch, TargetSizes, TargetStates};
+use crate::target::{
+    DraftTarget, PictureRows, TargetModel, TargetScratch, TargetSizes, TargetStates,
+};
+use crate::{ModelError, Result};
 
 /// Of M6 on an M1 Max after a few hundred tokens, for as many guesses as its
 /// draft makes.
@@ -105,7 +107,11 @@ impl TargetModel for Model<'_> {
         states: &mut States,
         lane: usize,
         tokens: &[u32],
+        pictures: &[PictureRows],
     ) -> Result<Step> {
+        if !pictures.is_empty() {
+            return Err(ModelError::Unsupported("a picture in Qwen4".into()));
+        }
         self.prompt(device, states, lane, tokens)
     }
 

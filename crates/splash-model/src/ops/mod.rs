@@ -29,7 +29,7 @@ pub use attention::{
     attention_rows,
 };
 pub use block::{Block, MAX_BLOCK_ROWS, MAX_PROMPT_ROWS};
-pub use copy::{RowsAt, copy_rows, copy_stream_rows};
+pub use copy::{RowsAt, copy_rows, copy_stream_rows, replace_stream_rows};
 pub use dense::{DenseOps, Epilogue, dense_rows};
 pub(crate) use dense_attention::dense_attention_commit;
 pub use dense_attention::{

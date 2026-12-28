@@ -122,7 +122,9 @@ impl<M: TargetModel> Forced<'_, M> {
         for (lane, text) in texts.iter().enumerate() {
             let (prompt, forced) =
                 text.ids[..text.prompt - 1 + text.top.len()].split_at(text.prompt);
-            let step = model.prompt(device, &mut states, lane, prompt).unwrap();
+            let step = model
+                .prompt(device, &mut states, lane, prompt, &[])
+                .unwrap();
             run(device, |g| model.decode(g, &step, &scratch).unwrap());
             states.keep_prompt(&step);
             logits[lane].extend(self.logits(&scratch, 1));
@@ -157,7 +159,7 @@ impl<M: TargetModel> Forced<'_, M> {
             let mut states = model.states(device, 1, tokens).unwrap();
             let (mut time, mut longest) = (Duration::ZERO, Duration::ZERO);
             for chunk in prompt.chunks(MAX_PROMPT_ROWS as usize) {
-                let step = model.prompt(device, &mut states, 0, chunk).unwrap();
+                let step = model.prompt(device, &mut states, 0, chunk, &[]).unwrap();
                 let mut graph = CommandGraph::new();
                 model.decode(&mut graph, &step, &scratch).unwrap();
                 let report = device.run(&graph).unwrap();
