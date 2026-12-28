@@ -57,8 +57,8 @@ fn a_server_does_what_llmbar_and_its_clients_need() {
 
     let mut served = Served::start("glimmer", 131_072, &model, &draft);
     becomes_ready(&served);
-    // Of these the best token is never a near tie, so ours are the same.
-    for name in ["text_html", "chat_canary_think", "chat_system_list"] {
+    // Ours are the same to the end: none meets a near tie before it.
+    for name in ["text_html", "chat_sql_joins", "chat_multiturn"] {
         completes_as_splash_m1(&served, &streams, name);
     }
     reasons_as_asked(&served);
