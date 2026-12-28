@@ -53,9 +53,8 @@ pub struct DraftScratch {
     pub logits: Buffer,
     /// Rows of the target its passes take at once.
     context_rows: u32,
-    /// Context rows, then their norm; a layer's keys and values.
+    /// Context rows; a layer's keys and values.
     context: Buffer,
-    context_normed: Buffer,
     context_kv: Buffer,
     context_linear: LinearScratch,
     /// A proposal's rows between the layers, and a sublayer's.
@@ -195,7 +194,6 @@ impl Draft {
             logits: block.f32(d.vocabulary)?,
             context_rows: rows,
             context: held.bf16(d.hidden)?,
-            context_normed: held.bf16(d.hidden)?,
             context_kv: held.bf16(2 * self.kv_width())?,
             hidden: block.bf16(d.hidden)?,
             normed: block.bf16(d.hidden)?,
@@ -236,17 +234,18 @@ impl Draft {
             return Err(ModelError::Unsupported(pass));
         }
         let weights = &self.weights;
-        let hidden = self.dims.hidden;
+        let (hidden, held) = (self.dims.hidden, &scratch.context);
         self.linear.project(
             graph,
             &[&weights.context],
             Input::Rows(captured),
-            Target::bf16(&scratch.context, hidden),
+            Target::bf16(held, hidden),
             rows,
             &scratch.context_linear,
         )?;
-        let normed = &scratch.context_normed;
-        self.norm(graph, &scratch.context, &weights.context_norm, normed, rows);
+        // In place: a thread of the kernel writes only what no other reads.
+        let norm = &weights.context_norm;
+        self.norm(graph, held, norm, held, rows);
         let tables = self.tables(graph, device, start, rows)?;
         let layers = weights.layers.iter().zip(&self.context_kv);
         for ((layer, planes), ring) in layers.zip(&context.rings) {
@@ -254,7 +253,7 @@ impl Draft {
             self.linear.project(
                 graph,
                 &[planes],
-                Input::Rows(normed),
+                Input::Rows(held),
                 Target::bf16(packed, planes.rows),
                 rows,
                 &scratch.context_linear,
