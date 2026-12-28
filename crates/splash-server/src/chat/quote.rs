@@ -13,19 +13,24 @@ pub(super) struct Quoter {
     /// Unknown to clients, so that none can write it.
     mark: String,
     /// The added tokens of two characters or more, and what else is to stay as
-    /// a client wrote it.
+    /// a client wrote it, without those that another of them begins.
     tokens: Vec<String>,
 }
 
 impl Quoter {
     pub fn new<'a>(tokens: impl Iterator<Item = &'a str>) -> Self {
         let random = || RandomState::new().build_hasher().finish();
+        let mut tokens: Vec<String> = tokens
+            .filter(|token| token.chars().nth(1).is_some())
+            .map(str::to_owned)
+            .collect();
+        // Where a token is spelled, or begins to be, so is each that begins it:
+        // of Muse Glimmer's 2,000, tried at every character, a few remain.
+        tokens.sort_unstable();
+        tokens.dedup_by(|token, kept| token.starts_with(kept.as_str()));
         Self {
             mark: format!("__splash_quoted_{:016x}{:016x}__", random(), random()),
-            tokens: tokens
-                .filter(|token| token.chars().nth(1).is_some())
-                .map(str::to_owned)
-                .collect(),
+            tokens,
         }
     }
 
@@ -64,5 +69,42 @@ impl Quoter {
             }
         }
         quoted
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every text of up to six of these letters is marked where the rule says
+    /// so for each token by itself.
+    #[test]
+    fn a_token_that_another_begins_needs_no_look_of_its_own() {
+        let tokens = ["<|ab|>", "<|", "<|a", "ab", "b<a", "b<", "<", "é|", "é|a"];
+        let quoter = Quoter::new(tokens.into_iter());
+        assert_eq!(quoter.tokens, ["<|", "ab", "b<", "é|"]);
+        let letters = ['<', '|', 'a', 'b', 'é'];
+        let mut texts = vec![String::new()];
+        for _ in 0..6 {
+            let longer = |text: &String| letters.map(|letter| format!("{text}{letter}"));
+            texts.extend(texts.iter().flat_map(longer).collect::<Vec<_>>());
+            texts.sort_unstable();
+            texts.dedup();
+        }
+        let asked = tokens.into_iter().filter(|token| token.chars().count() > 1);
+        let asked: Vec<&str> = asked.collect();
+        for text in &texts {
+            let marked = text.char_indices().map(|(at, letter)| {
+                let rest = &text[at..];
+                let spelled = |token: &&str| rest.starts_with(token) || token.starts_with(rest);
+                let mark = if asked.iter().any(spelled) {
+                    quoter.mark()
+                } else {
+                    ""
+                };
+                format!("{letter}{mark}")
+            });
+            assert_eq!(quoter.quote(text), marked.collect::<String>(), "{text}");
+        }
     }
 }
