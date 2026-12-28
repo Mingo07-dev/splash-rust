@@ -1,5 +1,6 @@
-// splash-rust: copied unchanged from paperniuk/splash tag 1.8.2-m1
-// (9fbac1ee), runtime/metal/kernels/shared/gguf_linear.metal. Apache-2.0; see NOTICE.
+// splash-rust: from paperniuk/splash tag 1.8.2-m1 (9fbac1ee),
+// runtime/metal/kernels/shared/gguf_linear.metal. Apache-2.0; see NOTICE.
+// Change: the dense kernels of Q4_1, as in tag 1.9.1-m1.1.
 // GGUF quantized GEMMs (K-quants, i-quants, Q8_0) for Apple9 and Apple10.
 // Decode weights with FP32 group coefficients, then round once to the half tile,
 // matching llama.cpp Metal dequantize.h / mul_mm.metal (MIT notice in THIRD_PARTY_NOTICES). Keep activations BF16.
@@ -444,6 +445,7 @@ kernel void gguf_prefill_u(device bfloat *input [[buffer(0)]], device uchar *w0 
   GGUF_PREFILL_DENSE_EPILOGUE(F, f, _residual, DenseResidual, float)                                               \
   GGUF_PREFILL_DENSE_EPILOGUE(F, f, _scaled_residual, DenseScaledResidual, float)
 GGUF_PREFILL_DENSE_FORMAT(FmtQ80, q80)
+GGUF_PREFILL_DENSE_FORMAT(FmtQ41, q41)
 #undef GGUF_PREFILL_DENSE_FORMAT
 #undef GGUF_PREFILL_DENSE_EPILOGUE
 #undef GGUF_PREFILL_DENSE

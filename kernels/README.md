@@ -6,6 +6,10 @@
   carries a change notice. They are copied unchanged by
   `scripts/import-kernels.sh` (needs `reference/` from `scripts/fetch-reference.sh`);
   rerun it only when deliberately syncing to a new pin.
+- Muse Glimmer's vision tower has upstream's kernels too, those of 1.9.1-m1.1: the
+  script copies `abi/Vision.h` and `shared/{muse_glimmer_vision,vision_mma}.metal`
+  from there, and `shared/gguf_linear.metal` is 1.8.2-m1's with the dense kernels
+  of Q4_1 added. The text models use nothing that differs in them.
 - `crates/splash-metal/build.rs` compiles every `.metal` file of the three phase
   directories with splash-m1's production flags (`-std=metal4.0 -O3 -Wall -Wextra
   -Werror -mmacosx-version-min=26.4`, include root `src/`) and links

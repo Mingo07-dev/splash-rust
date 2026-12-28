@@ -1,15 +1,16 @@
-//! RMS normalization.
+//! RMS normalization, and that by mean and variance.
 //!
 //! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee) and, for the
 //! epsilon of 1e-5, 1.9.1-m1.1 (353ce8f3), runtime/ops/Normalization.cpp
-//! (Apache-2.0; see NOTICE). Changes: only fp32 and bf16 weights over bf16
-//! rows, the fp32 ones with an epsilon of 1e-6 alone.
+//! (Apache-2.0; see NOTICE). Changes: of the RMS norms only fp32 and bf16
+//! weights over bf16 rows, the fp32 ones with an epsilon of 1e-6 alone.
 
 use splash_gguf::TensorType;
 use splash_metal::{Buffer, CommandGraph, PipelineKey, Size3};
 
-use super::{GROUP_THREADS, dispatch};
+use super::{GROUP_THREADS, StreamRows, dispatch};
 use crate::planes::Floats;
+use crate::vision::weights::LayerNormWeights;
 
 /// The staged kernel's limits; it normalizes a row on more threads.
 const STAGED_ROWS: u32 = 64;
@@ -90,5 +91,59 @@ pub fn rms_norm_with(
         &width,
         Size3::new(rows, 1, 1),
         threads,
+    ));
+}
+
+/// `LayerNormParams`.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LayerNormParams {
+    width: u32,
+    epsilon: f32,
+}
+
+/// Normalizes the rows of an fp32 residual stream by their mean and variance to
+/// bf16 rows.
+pub fn layer_norm(
+    graph: &mut CommandGraph,
+    stream: StreamRows<'_>,
+    weights: &LayerNormWeights,
+    epsilon: f32,
+    output: &Buffer,
+) {
+    push_layer_norm(graph, "norm_layer", stream, weights, epsilon, output);
+}
+
+/// [`layer_norm`] in place, fp32.
+pub fn layer_norm_stream(
+    graph: &mut CommandGraph,
+    stream: StreamRows<'_>,
+    weights: &LayerNormWeights,
+    epsilon: f32,
+) {
+    let output = stream.buffer;
+    push_layer_norm(graph, "norm_layer_f32", stream, weights, epsilon, output);
+}
+
+fn push_layer_norm(
+    graph: &mut CommandGraph,
+    kernel: &'static str,
+    stream: StreamRows<'_>,
+    weights: &LayerNormWeights,
+    epsilon: f32,
+    output: &Buffer,
+) {
+    let LayerNormWeights { weight, bias } = weights;
+    graph.push(dispatch(
+        PipelineKey::new(kernel),
+        [stream.buffer, weight, bias, output]
+            .map(Buffer::clone)
+            .to_vec(),
+        &LayerNormParams {
+            width: stream.width,
+            epsilon,
+        },
+        Size3::linear(stream.rows),
+        GROUP_THREADS,
     ));
 }

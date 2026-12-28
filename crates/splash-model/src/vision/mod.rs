@@ -4,6 +4,7 @@
 
 pub mod dimensions;
 mod grid;
+pub mod reference;
 pub mod weights;
 
 pub use dimensions::Dimensions;

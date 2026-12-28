@@ -4,6 +4,7 @@
 mod attention;
 mod block;
 mod copy;
+mod dense;
 mod dense_attention;
 mod draft;
 mod embedding;
@@ -20,6 +21,7 @@ mod sampling;
 mod selector;
 mod stream_norm;
 mod tree;
+mod vision;
 
 pub(crate) use attention::KvLayer;
 pub use attention::{
@@ -28,6 +30,7 @@ pub use attention::{
 };
 pub use block::{Block, MAX_BLOCK_ROWS, MAX_PROMPT_ROWS};
 pub use copy::{RowsAt, copy_rows, copy_stream_rows};
+pub use dense::{DenseOps, Epilogue, dense_rows};
 pub(crate) use dense_attention::dense_attention_commit;
 pub use dense_attention::{
     DENSE_ATTENTION_PACKED, DenseAttentionScratch, DenseAttentionSize, dense_attention,
@@ -49,7 +52,7 @@ pub use linear::{
 pub use logits::{LogitFinish, finish_logits};
 pub use moe::{MoePlan, MoeScratch, moe_combine, moe_experts, moe_route};
 pub use ngram::{ngram_commit, ngram_convolution, ngram_gate};
-pub use normalization::{NormEpsilon, rms_norm, rms_norm_with};
+pub use normalization::{NormEpsilon, layer_norm, layer_norm_stream, rms_norm, rms_norm_with};
 pub use rope::{DRAFT_PAIRS, TARGET_PAIRS, draft_rope_tables, target_rope_tables};
 pub use sampling::{
     Drawn, Guesses, LaneRows, MAX_LANES, PENALTY_COUNT, PENALTY_PROMPT, SamplingScratch, select,
@@ -62,6 +65,7 @@ pub use stream_norm::{
     ProjectionInput, StreamRows, add_residual, add_residual_and_norm, norm_stream, norm_tokens,
 };
 pub use tree::{Tree, path_rows};
+pub use vision::{HeadRows, attend_heads, merge_patches, patch_positions, patch_rows, turn_heads};
 
 use splash_metal::{Buffer, Dispatch, Grid, PipelineKey, Size3};
 
