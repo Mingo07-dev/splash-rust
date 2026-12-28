@@ -5,6 +5,7 @@
 
 pub mod draft;
 pub mod glimmer;
+pub mod prefill;
 pub mod profile;
 pub mod rows;
 pub mod steps;

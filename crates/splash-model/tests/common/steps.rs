@@ -75,21 +75,37 @@ pub fn logits_of<M: TargetModel>(
         run(device, |g| model.decode(g, &step, &scratch).unwrap());
         states.keep_prompt(&step);
     }
-    let vocabulary = model.sizes().vocabulary as usize;
+    logits_after(device, model, &mut states, &scratch, steps)
+}
+
+/// The logits of the kept rows of `steps` after what the `states` hold, and the
+/// GPU's mean time a step.
+pub fn logits_after<M: TargetModel>(
+    device: &Device,
+    model: &M,
+    states: &mut M::States,
+    scratch: &M::Scratch,
+    steps: &[Rows],
+) -> (Vec<Vec<f32>>, Duration) {
     let (mut logits, mut time) = (Vec::new(), Duration::ZERO);
     for Rows { tokens, tree, path } in steps {
         let trees = std::slice::from_ref(tree);
-        let step = model.step_trees(device, &mut states, &[0], &[tokens], trees);
+        let step = model.step_trees(device, states, &[0], &[tokens], trees);
         let step = step.unwrap();
         let mut graph = CommandGraph::new();
-        model.decode(&mut graph, &step, &scratch).unwrap();
+        model.decode(&mut graph, &step, scratch).unwrap();
         states.accept(device, &mut graph, &step, &[*path]).unwrap();
         time += device.run(&graph).unwrap().gpu_time;
-        let row = vocabulary * size_of::<f32>();
-        let kept = path_rows(*path).map(|r| scratch.logits().view(r as usize * row, row).unwrap());
-        logits.extend(kept.map(|row| row.read::<f32>().unwrap()));
+        logits.extend(path_rows(*path).map(|row| logits_row(model, scratch, row as usize)));
     }
     (logits, time / steps.len() as u32)
+}
+
+/// A row of the last step's logits.
+pub fn logits_row<M: TargetModel>(model: &M, scratch: &M::Scratch, row: usize) -> Vec<f32> {
+    let bytes = model.sizes().vocabulary as usize * size_of::<f32>();
+    let row = scratch.logits().view(row * bytes, bytes).unwrap();
+    row.read().unwrap()
 }
 
 /// The rows of which a logit's bits differ, and how many do.
