@@ -7,7 +7,6 @@ use std::thread;
 
 use super::dimensions::{CHANNELS, MUSE_GLIMMER, PATCH_COLUMNS};
 use super::{PatchGrid, Window};
-use crate::float::bf16_round;
 use crate::reference::project;
 
 const HIDDEN: usize = MUSE_GLIMMER.hidden as usize;
@@ -55,7 +54,7 @@ pub fn layer_norm(input: &[f32], [weight, bias]: [&[f32]; 2]) -> Vec<f32> {
     rows.collect()
 }
 
-/// Rows of [`PATCH_COLUMNS`], bf16: a patch's pixels from -1 to 1, colour by
+/// Rows of [`PATCH_COLUMNS`]: a patch's pixels from -1 to 1, colour by
 /// colour, those of each twice, one frame after another.
 pub fn patches(pixels: &[u8], grid: PatchGrid) -> Vec<f32> {
     let (side, colours) = (MUSE_GLIMMER.patch as usize, CHANNELS as usize);
@@ -67,7 +66,7 @@ pub fn patches(pixels: &[u8], grid: PatchGrid) -> Vec<f32> {
             for _frame in 0..MUSE_GLIMMER.frames {
                 for (y, x) in (0..side * side).map(|at| (top + at / side, left + at % side)) {
                     let pixel = pixels[(y * width + x) * colours + colour];
-                    patch.push(bf16_round(f32::from(pixel) / 127.5 - 1.0));
+                    patch.push(f32::from(pixel) / 127.5 - 1.0);
                 }
             }
         }

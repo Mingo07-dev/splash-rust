@@ -55,10 +55,10 @@ fn patches_are_the_pictures_pixels_in_the_windows_order() {
         let given = device.buffer_with(&pixels).unwrap();
         let rows = no_bf16(&device, (grid.patches() * PATCH_COLUMNS) as usize);
         run(&device, |graph| patch_rows(graph, grid, &given, &rows));
-        assert!(
-            read_bf16(&rows) == reference::patches(&pixels, grid),
-            "{grid:?}"
-        );
+        let wanted = reference::patches(&pixels, grid)
+            .into_iter()
+            .map(bf16_round);
+        assert!(read_bf16(&rows).into_iter().eq(wanted), "{grid:?}");
     }
 }
 

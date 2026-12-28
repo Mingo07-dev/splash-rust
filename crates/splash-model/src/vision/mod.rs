@@ -5,7 +5,9 @@
 pub mod dimensions;
 mod grid;
 pub mod reference;
+mod tower;
 pub mod weights;
 
 pub use dimensions::Dimensions;
 pub use grid::{PatchGrid, Window};
+pub use tower::VisionTower;
