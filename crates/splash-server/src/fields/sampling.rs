@@ -9,18 +9,6 @@ use super::{flag, given};
 use crate::engine::Sampling;
 use crate::error::ApiError;
 
-/// How tokens are drawn when a request does not say (upstream's
-/// `QWEN_SAMPLING` in install/families.py).
-const DEFAULTS: Sampling = Sampling {
-    temperature: 1.0,
-    top_p: 0.95,
-    top_k: 20,
-    min_p: 0.0,
-    repetition_penalty: 1.0,
-    presence_penalty: 0.0,
-    frequency_penalty: 0.0,
-    seed: None,
-};
 /// A temperature above 0 and below this is raised to it.
 const LEAST_TEMPERATURE: f64 = 0.01;
 /// The least positive `f32`: anything lower would reach the engine as 0.
@@ -39,17 +27,22 @@ pub(crate) struct Generation {
     pub cache_salt: Option<String>,
 }
 
-pub(crate) fn generation(body: &Map<String, Value>) -> Result<Generation, ApiError> {
+/// What `body` asks for; how tokens are drawn is `defaults` where it does not
+/// say.
+pub(crate) fn generation(
+    body: &Map<String, Value>,
+    defaults: &Sampling,
+) -> Result<Generation, ApiError> {
     check_extras(body)?;
     Ok(Generation {
-        sampling: sampling(body)?,
+        sampling: sampling(body, defaults)?,
         stops: stops(body)?,
         timeout: timeout(body)?,
         cache_salt: cache_salt(body)?,
     })
 }
 
-fn sampling(body: &Map<String, Value>) -> Result<Sampling, ApiError> {
+fn sampling(body: &Map<String, Value>, defaults: &Sampling) -> Result<Sampling, ApiError> {
     let number = |name, default: f32, range, rule| {
         number(body, name, range, rule).map(|given| given.unwrap_or(default.into()))
     };
@@ -57,7 +50,7 @@ fn sampling(body: &Map<String, Value>) -> Result<Sampling, ApiError> {
     let penalty = "a number in [-2, 2]";
     let mut temperature = number(
         "temperature",
-        DEFAULTS.temperature,
+        defaults.temperature,
         0.0..=2.0,
         "a number in [0, 2]",
     )?;
@@ -66,37 +59,37 @@ fn sampling(body: &Map<String, Value>) -> Result<Sampling, ApiError> {
     }
     let top_p = number(
         "top_p",
-        DEFAULTS.top_p,
+        defaults.top_p,
         LEAST_POSITIVE..=1.0,
         "a number in (0, 1]",
     )?;
     let repetition = number(
         "repetition_penalty",
-        DEFAULTS.repetition_penalty,
+        defaults.repetition_penalty,
         LEAST_POSITIVE..=f32::MAX.into(),
         "a positive number",
     )?;
     let presence = number(
         "presence_penalty",
-        DEFAULTS.presence_penalty,
+        defaults.presence_penalty,
         -2.0..=2.0,
         penalty,
     )?;
     let frequency = number(
         "frequency_penalty",
-        DEFAULTS.frequency_penalty,
+        defaults.frequency_penalty,
         -2.0..=2.0,
         penalty,
     )?;
     Ok(Sampling {
         temperature: temperature as f32,
         top_p: top_p as f32,
-        top_k: top_k(body)?,
-        min_p: number("min_p", DEFAULTS.min_p, 0.0..=1.0, unit)? as f32,
+        top_k: top_k(body, defaults.top_k)?,
+        min_p: number("min_p", defaults.min_p, 0.0..=1.0, unit)? as f32,
         repetition_penalty: repetition as f32,
         presence_penalty: presence as f32,
         frequency_penalty: frequency as f32,
-        seed: seed(body)?,
+        seed: seed(body, defaults.seed)?,
     })
 }
 
@@ -117,9 +110,9 @@ fn number(
         .transpose()
 }
 
-fn top_k(body: &Map<String, Value>) -> Result<u32, ApiError> {
+fn top_k(body: &Map<String, Value>, default: u32) -> Result<u32, ApiError> {
     let Some(value) = given(body, "top_k") else {
-        return Ok(DEFAULTS.top_k);
+        return Ok(default);
     };
     match (value.as_i64(), value.as_u64()) {
         (Some(-1), _) => Ok(0),
@@ -132,9 +125,9 @@ fn top_k(body: &Map<String, Value>) -> Result<u32, ApiError> {
 }
 
 /// -1 asks for a random seed; another negative one is taken as its 64 bits.
-fn seed(body: &Map<String, Value>) -> Result<Option<u64>, ApiError> {
+fn seed(body: &Map<String, Value>, default: Option<u64>) -> Result<Option<u64>, ApiError> {
     let Some(value) = given(body, "seed") else {
-        return Ok(None);
+        return Ok(default);
     };
     match (value.as_u64(), value.as_i64()) {
         (Some(seed), _) => Ok(Some(seed)),

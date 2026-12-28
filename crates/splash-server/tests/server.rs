@@ -15,10 +15,18 @@ use std::sync::atomic::Ordering;
 
 use common::{FakeEngine, config, connect, get, post, read_answer, send, start};
 use serde_json::json;
-use splash_server::{Chat, Config, Log, Server};
+use splash_server::{Chat, ChatFormat, Config, Log, Server};
 
 fn chat() -> Chat {
-    Chat::new(tiny::tokenizer(), tiny::template())
+    Chat::new(ChatFormat::Qwen4, tiny::tokenizer(), tiny::template())
+}
+
+fn glimmer_chat() -> Chat {
+    Chat::new(
+        ChatFormat::Glimmer,
+        tiny::glimmer_tokenizer(),
+        tiny::glimmer_template(),
+    )
 }
 
 fn serve(config: Config) -> (SocketAddr, Arc<FakeEngine>) {
@@ -127,6 +135,22 @@ fn raw_text_is_tokenized() {
         assert_eq!(answer.status, status, "{body}");
         assert_eq!(answer.json()["error"]["message"], message);
     }
+}
+
+#[test]
+fn a_raw_text_gets_the_token_its_model_begins_with_once() {
+    let engine = Arc::new(FakeEngine::default());
+    let log = Log::new(std::io::sink());
+    let address = start(config(), glimmer_chat(), engine, log);
+    let tokens = |body: serde_json::Value| post(address, "/tokenize", &body).json();
+    for body in [
+        json!({"content": "a", "add_special": true}),
+        json!({"content": "<|begin_of_text|>a", "add_special": true}),
+        json!({"content": "<|begin_of_text|>a"}),
+    ] {
+        assert_eq!(tokens(body.clone()), json!({"tokens": [256, 97]}), "{body}");
+    }
+    assert_eq!(tokens(json!({"content": "a"})), json!({"tokens": [97]}));
 }
 
 #[test]

@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use common::{FakeEngine, config, post, start};
 use serde_json::{Value, json};
-use splash_server::{Chat, Log};
+use splash_server::{Chat, ChatFormat, Log};
 use splash_tokenizer::{ChatTemplate, Tokenizer};
 
 /// The reference file written by the oracle script.
@@ -36,6 +36,7 @@ fn model() -> Chat {
     let file = splash_gguf::GgufFile::open(PathBuf::from(path)).expect("the GGUF file must open");
     let metadata = &file.header().metadata;
     Chat::new(
+        ChatFormat::Qwen4,
         Tokenizer::from_metadata(metadata).expect("the metadata must build a tokenizer"),
         ChatTemplate::from_metadata(metadata).expect("the template must compile"),
     )

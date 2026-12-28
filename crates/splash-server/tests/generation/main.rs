@@ -12,6 +12,7 @@ mod tiny;
 
 mod complete;
 mod endings;
+mod glimmer;
 mod streamed;
 
 use std::net::SocketAddr;
@@ -20,7 +21,7 @@ use std::time::Duration;
 
 use common::{FakeEngine, Lines, Step, config, start};
 use serde_json::{Value, json};
-use splash_server::{Chat, Config, Event, FinishReason, Log};
+use splash_server::{Chat, ChatFormat, Config, Event, FinishReason, Log};
 
 const CHAT: &str = "/v1/chat/completions";
 const TEXT: &str = "/v1/completions";
@@ -37,10 +38,27 @@ fn serve(script: Vec<Step>) -> Served {
 }
 
 fn serve_as(config: Config, script: Vec<Step>) -> Served {
+    serve_chat(
+        Chat::new(ChatFormat::Qwen4, tiny::tokenizer(), tiny::template()),
+        config,
+        script,
+    )
+}
+
+/// As `serve`, of a model that chats as Muse Glimmer does.
+fn serve_glimmer(script: Vec<Step>) -> Served {
+    let chat = Chat::new(
+        ChatFormat::Glimmer,
+        tiny::glimmer_tokenizer(),
+        tiny::glimmer_template(),
+    );
+    serve_chat(chat, config(), script)
+}
+
+fn serve_chat(chat: Chat, config: Config, script: Vec<Step>) -> Served {
     let engine = Arc::new(FakeEngine::default());
     engine.play(script);
     let log = Lines::default();
-    let chat = Chat::new(tiny::tokenizer(), tiny::template());
     let address = start(config, chat, engine.clone(), Log::new(log.clone()));
     Served {
         address,

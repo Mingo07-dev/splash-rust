@@ -3,6 +3,7 @@
 //! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
 //! server/frontend.py (Apache-2.0; see NOTICE).
 
+mod format;
 mod messages;
 mod options;
 mod quote;
@@ -12,10 +13,12 @@ use splash_tokenizer::{ChatTemplate, ChatTemplateError, Tokenizer};
 
 use crate::error::ApiError;
 use crate::output::Tag;
+pub use format::ChatFormat;
 use quote::Quoter;
 
 /// The model's tokenizer and chat template.
 pub struct Chat {
+    format: ChatFormat,
     tokenizer: Tokenizer,
     template: ChatTemplate,
     quoter: Quoter,
@@ -39,13 +42,14 @@ impl Rendered {
 }
 
 impl Chat {
-    pub fn new(tokenizer: Tokenizer, template: ChatTemplate) -> Self {
+    pub fn new(format: ChatFormat, tokenizer: Tokenizer, template: ChatTemplate) -> Self {
         let quoter = Quoter::new(tokenizer.added_tokens().map(|(text, _)| text));
         let tags = Tag::ALL
             .into_iter()
             .filter_map(|tag| Some((tag, tokenizer.token_to_id(tag.text())?)))
             .collect();
         Self {
+            format,
             tokenizer,
             template,
             quoter,
@@ -53,9 +57,18 @@ impl Chat {
         }
     }
 
+    pub(crate) fn format(&self) -> ChatFormat {
+        self.format
+    }
+
     /// The ids of a raw text, special tokens read as such.
     pub(crate) fn tokenize(&self, content: &str) -> Vec<u32> {
         self.tokenizer.encode(content, true)
+    }
+
+    /// As `tokenize`, after the token the model begins a raw text with, if any.
+    pub(crate) fn raw_ids(&self, content: &str) -> Vec<u32> {
+        self.tokenizer.encode_raw(content)
     }
 
     /// The ids of a prompt: special only where the template wrote the token.

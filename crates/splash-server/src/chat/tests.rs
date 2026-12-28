@@ -8,7 +8,7 @@ use super::*;
 use crate::tiny;
 
 fn chat() -> Chat {
-    Chat::new(tiny::tokenizer(), tiny::template())
+    Chat::new(ChatFormat::Qwen4, tiny::tokenizer(), tiny::template())
 }
 
 fn render(body: Value) -> Result<Rendered, ApiError> {

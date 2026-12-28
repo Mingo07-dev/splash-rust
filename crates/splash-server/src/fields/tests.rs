@@ -8,10 +8,15 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::*;
+use crate::chat::ChatFormat;
 use crate::engine::Sampling;
 
 fn fields(body: &Value) -> &Map<String, Value> {
     body.as_object().expect("an object")
+}
+
+fn generation(body: &Map<String, Value>) -> Result<Generation, ApiError> {
+    super::generation(body, &ChatFormat::Qwen4.default_sampling())
 }
 
 fn sampling(body: Value) -> Sampling {
@@ -34,6 +39,16 @@ const DEFAULTS: Sampling = Sampling {
     frequency_penalty: 0.0,
     seed: None,
 };
+
+#[test]
+fn a_family_draws_from_its_own_most_likely_tokens() {
+    assert_eq!(ChatFormat::Qwen4.default_sampling(), DEFAULTS);
+    let glimmer = Sampling {
+        top_k: 64,
+        ..DEFAULTS
+    };
+    assert_eq!(ChatFormat::Glimmer.default_sampling(), glimmer);
+}
 
 #[test]
 fn an_absent_or_null_field_takes_the_models_default() {

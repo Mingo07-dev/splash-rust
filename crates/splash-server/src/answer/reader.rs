@@ -112,12 +112,13 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+    use crate::chat::ChatFormat;
     use crate::output::Tool;
     use crate::tiny;
 
     /// The reasoning's tokens in `text`, whose tags are tokens.
     fn counted(text: &str, thinking: bool, tools: bool) -> u32 {
-        let chat = Chat::new(tiny::tokenizer(), tiny::template());
+        let chat = Chat::new(ChatFormat::Qwen4, tiny::tokenizer(), tiny::template());
         let tool = Tool {
             name: "f".to_owned(),
             parameters: json!({}),
@@ -150,7 +151,7 @@ mod tests {
 
     #[test]
     fn tokens_after_a_stop_are_not_part_of_the_answer() {
-        let chat = Chat::new(tiny::tokenizer(), tiny::template());
+        let chat = Chat::new(ChatFormat::Qwen4, tiny::tokenizer(), tiny::template());
         let stops = vec!["cd".to_owned()];
         let mut reader = Reader::new(&chat, Format::Text, Mode::Streamed, stops);
         let read = reader.read(&chat.tokenize("ab<|im_end|>cdef"));

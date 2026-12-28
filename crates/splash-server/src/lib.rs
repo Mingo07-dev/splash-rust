@@ -17,7 +17,7 @@ mod server;
 #[path = "../tests/common/tiny.rs"]
 mod tiny;
 
-pub use chat::Chat;
+pub use chat::{Chat, ChatFormat};
 pub use engine::{Engine, Event, FinishReason, Job, Sampling, SubmitError};
 pub use error::ApiError;
 pub use log::Log;

@@ -18,7 +18,7 @@ use splash_metal::Device;
 use splash_model::ModelError;
 use splash_model::draft::Draft;
 use splash_model::target::TargetModel;
-use splash_server::{Chat, Config, Log, Server};
+use splash_server::{Chat, ChatFormat, Config, Log, Server};
 use splash_tokenizer::{ChatTemplate, Tokenizer};
 
 use options::ApiKey;
@@ -46,7 +46,8 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     };
     let metadata = &file.header().metadata;
     let tokenizer = Tokenizer::from_metadata(metadata)?;
-    let chat = Chat::new(tokenizer, ChatTemplate::from_metadata(metadata)?);
+    let template = ChatTemplate::from_metadata(metadata)?;
+    let chat = Chat::new(ChatFormat::Qwen4, tokenizer, template);
 
     let (worker, inbox) = worker::channel(options.context);
     let worker = Arc::new(worker);

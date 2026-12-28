@@ -39,7 +39,7 @@ impl Request {
 
     fn chat(chat: &Chat, context: u32, body: &Map<String, Value>) -> Result<Self, ApiError> {
         let delivery = fields::delivery(body)?;
-        let generation = fields::generation(body)?;
+        let generation = fields::generation(body, &chat.format().default_sampling())?;
         fields::check_chat(body)?;
         let rendered = chat.render(body)?;
         let tools = fields::callable_tools(body)?;
@@ -66,7 +66,7 @@ impl Request {
     fn text(chat: &Chat, context: u32, body: &Map<String, Value>) -> Result<Self, ApiError> {
         let delivery = fields::delivery(body)?;
         fields::check_text(body)?;
-        let generation = fields::generation(body)?;
+        let generation = fields::generation(body, &chat.format().default_sampling())?;
         let prompt = text_prompt(chat, body.get("prompt"))?;
         Ok(Self {
             kind: Kind::Text,
@@ -84,7 +84,7 @@ impl Request {
 fn text_prompt(chat: &Chat, prompt: Option<&Value>) -> Result<Vec<u32>, ApiError> {
     let shape = || ApiError::invalid("prompt must be one string or one array of token ids");
     let ids = match prompt {
-        Some(Value::String(text)) => chat.tokenize(text),
+        Some(Value::String(text)) => chat.raw_ids(text),
         Some(Value::Array(ids)) if ids.iter().all(|id| id.is_i64() || id.is_u64()) => ids
             .iter()
             .map(|id| known_token(chat, id))

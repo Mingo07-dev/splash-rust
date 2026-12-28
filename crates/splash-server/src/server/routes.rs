@@ -165,13 +165,10 @@ fn tokenize(state: &State, body: &Map<String, Value>) -> Result<Response, ApiErr
         .get("content")
         .and_then(Value::as_str)
         .ok_or_else(|| ApiError::invalid("content must be a string"))?;
-    // Accepted for llama.cpp's clients: this tokenizer has nothing to add.
-    if body
+    let add_special = body
         .get("add_special")
-        .is_some_and(|flag| !flag.is_boolean())
-    {
-        return Err(ApiError::invalid("add_special must be a boolean"));
-    }
+        .map_or(Some(false), Value::as_bool)
+        .ok_or_else(|| ApiError::invalid("add_special must be a boolean"))?;
     for (name, only) in [("parse_special", true), ("with_pieces", false)] {
         if body.get(name).is_some_and(|flag| flag != only) {
             return Err(ApiError::invalid(format!(
@@ -179,9 +176,12 @@ fn tokenize(state: &State, body: &Map<String, Value>) -> Result<Response, ApiErr
             )));
         }
     }
-    Ok(Response::ok(
-        json!({"tokens": state.chat.tokenize(content)}),
-    ))
+    let tokens = if add_special {
+        state.chat.raw_ids(content)
+    } else {
+        state.chat.tokenize(content)
+    };
+    Ok(Response::ok(json!({"tokens": tokens})))
 }
 
 fn apply_template(state: &State, body: &Map<String, Value>) -> Result<Response, ApiError> {
