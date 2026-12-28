@@ -35,26 +35,12 @@ pub struct Planes {
 }
 
 impl Planes {
-    /// Weights as stored, `rows` of them in `native`, in the planes of `format`.
-    pub fn repacked(
+    /// Weights to [`Self::fill`], `rows` of them, in the planes of `format`.
+    pub(crate) fn empty(
         device: &Device,
         format: &'static QuantFormat,
         rows: u32,
         columns: u32,
-        native: &[u8],
-    ) -> Result<Self> {
-        let native = native.chunks_exact(native.len() / rows as usize);
-        Self::of_rows(device, format, rows, columns, native, STAGED)
-    }
-
-    /// [`Self::repacked`] of rows from anywhere, about `staged` bytes at a time.
-    fn of_rows<'a>(
-        device: &Device,
-        format: &'static QuantFormat,
-        rows: u32,
-        columns: u32,
-        native: impl Iterator<Item = &'a [u8]>,
-        staged: usize,
     ) -> Result<Self> {
         let layout = format.layout(rows, columns);
         let plane1_at = layout.plane0.next_multiple_of(SECTION);
@@ -69,7 +55,7 @@ impl Planes {
             )));
         }
         let image = device.buffer(meta_at + layout.meta, Storage::Private)?;
-        let planes = Self {
+        Ok(Self {
             format,
             rows,
             columns,
@@ -78,7 +64,27 @@ impl Planes {
                 .then(|| image.view(plane1_at, layout.plane1))
                 .transpose()?,
             meta: image.view(meta_at, layout.meta)?,
-        };
+        })
+    }
+
+    /// Fills the planes, all of one allocation, with the `native` bytes of
+    /// their rows as stored.
+    pub(crate) fn fill(&self, device: &Device, native: &[u8]) -> Result<()> {
+        let staging = device.buffer_with(native)?;
+        self.repack(device, &staging, native.len() / self.rows as usize)
+    }
+
+    /// Weights as stored, `rows` of them from anywhere in `native`, about
+    /// `staged` bytes at a time.
+    fn of_rows<'a>(
+        device: &Device,
+        format: &'static QuantFormat,
+        rows: u32,
+        columns: u32,
+        native: impl Iterator<Item = &'a [u8]>,
+        staged: usize,
+    ) -> Result<Self> {
+        let planes = Self::empty(device, format, rows, columns)?;
         let mut native = native.peekable();
         let row_bytes = native.peek().map_or(0, |row| row.len());
         let tiles = (staged / (row_bytes * TILE_ROWS as usize)).max(1);
@@ -484,6 +490,15 @@ mod tests {
             // Two tiles at a time, and one, however little is staged.
             assert!(planes(2 * TILE_ROWS as usize * row_bytes) == whole);
             assert!(planes(1) == whole);
+
+            let filled = Planes::empty(&device, format, ROWS, COLUMNS).unwrap();
+            for rows in [0..2 * TILE_ROWS, 2 * TILE_ROWS..ROWS] {
+                let bytes = rows.start as usize * row_bytes..rows.end as usize * row_bytes;
+                let run = filled.rows_in(rows).unwrap();
+                run.fill(&device, &native[bytes]).unwrap();
+            }
+            let filled = [&filled.plane0, &filled.plane1_slot(), &filled.meta];
+            assert!(filled.map(|plane| bits(&device, plane)) == whole);
         }
     }
 }
