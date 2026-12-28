@@ -8,26 +8,26 @@ use crate::output::decode::{Piece, Tag};
 use crate::output::{End, Format, Opening, Output};
 
 /// A message as the model writes one that another follows.
-fn message(recipient: &str, text: &str) -> String {
+pub(super) fn message(recipient: &str, text: &str) -> String {
     format!("{}<|eom|>", last(recipient, text))
 }
 
 /// The same, ended by a stop token, which is not passed on.
-fn last(recipient: &str, text: &str) -> String {
+pub(super) fn last(recipient: &str, text: &str) -> String {
     format!("<|start|>assistant to={recipient}<|message|>{text}")
 }
 
 /// What the model writes of `turn`, whose first message the prompt begins.
-fn written(turn: &str) -> &str {
+pub(super) fn written(turn: &str) -> &str {
     turn.strip_prefix("<|start|>assistant").unwrap_or(turn)
 }
 
-fn chat(opening: Opening, tools: Vec<Tool>) -> Format {
+pub(super) fn chat(opening: Opening, tools: Vec<Tool>) -> Format {
     Format::Chat { opening, tools }
 }
 
 /// What is read of `turn`, the same in pieces of every size.
-fn read(turn: &str, opening: Opening, tools: &[Tool], end: End) -> Read {
+pub(super) fn read(turn: &str, opening: Opening, tools: &[Tool], end: End) -> Read {
     let text = written(turn);
     let read = |size| {
         let format = chat(opening, tools.to_vec());

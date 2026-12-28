@@ -56,14 +56,19 @@ enum Sink {
 pub struct Parameter {
     name: String,
     sink: Sink,
-    /// The newline after the parameter's tag has been passed.
-    started: bool,
+    /// What may stand before the value, until its first text has come.
+    lead: &'static str,
 }
 
 impl Parameter {
-    /// `name` as written, of the types its schema gives it, none if any.
-    pub fn open(call: &mut Call, name: &str, types: impl Fn(&str) -> Option<Types>) -> Parameter {
-        let name = name.to_owned();
+    /// `name` as written, of the types its schema gives it, none if any; a
+    /// value that begins with `lead` is read without it.
+    pub fn open(
+        call: &mut Call,
+        name: String,
+        lead: &'static str,
+        types: impl Fn(&str) -> Option<Types>,
+    ) -> Parameter {
         let kept = call.seen.insert(name.clone()) && !name.is_empty();
         let text_only = Types::of([JsonType::String]);
         let sink = match types(&name) {
@@ -77,19 +82,15 @@ impl Parameter {
                 Sink::Streamed
             }
         };
-        Parameter {
-            name,
-            sink,
-            started: false,
-        }
+        Parameter { name, sink, lead }
     }
 
     pub fn put(&mut self, call: &mut Call, text: &str) {
         let mut text = unmark(text);
-        if !self.started && !text.is_empty() {
-            self.started = true;
-            if text.starts_with('\n') {
-                text.remove(0);
+        if !text.is_empty() {
+            let lead = std::mem::take(&mut self.lead);
+            if text.starts_with(lead) {
+                text.drain(..lead.len());
             }
         }
         match &mut self.sink {

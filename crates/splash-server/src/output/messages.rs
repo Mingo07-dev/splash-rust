@@ -1,5 +1,7 @@
 //! Reads Muse Glimmer's answer: messages, each to whom its header names.
 //!
+//! A call is one to a function, whose header and text the projector reads.
+//!
 //! Translated in part from paperniuk/splash 1.9.1-m1.1 (353ce8f3),
 //! server/output.py, ReasoningSplitter (Apache-2.0; see NOTICE). Changes: this
 //! format only; a message is told by its tokens, not looked for in the text.
@@ -79,7 +81,8 @@ impl Messages {
     /// Whether `tag` parts messages here; if not it is text.
     pub fn frames(&self, tag: Tag) -> bool {
         match tag {
-            Tag::Start | Tag::Eom => true,
+            Tag::Eom => true,
+            Tag::Start => !self.projector.in_value(),
             Tag::Message => matches!(self.state, State::Header(_)),
             _ => false,
         }
@@ -93,6 +96,7 @@ impl Messages {
                 if let State::Header(header) = state {
                     self.leave_unopened(&header, deltas);
                 }
+                self.projector.end_call(deltas);
                 if tag == Tag::Start {
                     self.state = State::Header(String::new());
                 }
@@ -143,7 +147,7 @@ impl Messages {
             self.apart = self.said;
             State::Text
         } else {
-            // What the model wrote, for a reader who can tell what it is.
+            // A call, or what the model wrote.
             let opened = format!("{START}{header}{MESSAGE}");
             self.projector.put(&opened, deltas);
             State::Other

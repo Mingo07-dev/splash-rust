@@ -1,8 +1,8 @@
 //! Reads the tool calls out of an answer as it is written.
 //!
-//! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
-//! server/output.py, StreamingToolCallProjector (Apache-2.0; see NOTICE).
-//! Changes: the tagged format only; the arguments are a readable object by
+//! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee) and 1.9.1-m1.1
+//! (353ce8f3), server/output.py, StreamingToolCallProjector (Apache-2.0; see
+//! NOTICE). Changes: the tagged formats only; the arguments are a readable object by
 //! construction, so no call is rejected.
 
 use super::call::{Call, Parameter};
@@ -24,6 +24,9 @@ enum State {
     Content,
     /// The function's name.
     Name,
+    /// After the name, as written, of a function that was not offered, where
+    /// [`Syntax::block_open`] may follow.
+    Unopened(String),
     /// Between the parameters of a call.
     Arguments(Call),
     /// A parameter's name.
@@ -95,6 +98,11 @@ impl Projector {
         !matches!(self.state, State::Content | State::Closing)
     }
 
+    /// The text ends inside the value of a parameter, which may hold any tag.
+    pub fn in_value(&self) -> bool {
+        matches!(self.state, State::Value(..))
+    }
+
     /// The bytes held until more text tells what they are.
     #[cfg(test)]
     pub fn held(&self) -> usize {
@@ -106,7 +114,8 @@ impl Projector {
         let cut = incomplete && self.in_call();
         if cut {
             // A call already given as it came stays, unfinished.
-            if self.mode == Mode::Streamed && !matches!(self.state, State::Name) {
+            let given = !matches!(self.state, State::Name | State::Unopened(_));
+            if self.mode == Mode::Streamed && given {
                 self.calls += 1;
             }
             self.pending.clear();
@@ -135,8 +144,8 @@ impl Projector {
         }
     }
 
-    /// Closes what the model left open when it ended its answer.
-    fn end_call(&mut self, deltas: &mut Vec<Delta>) {
+    /// Closes the call the model left open when it ended its message.
+    pub fn end_call(&mut self, deltas: &mut Vec<Delta>) {
         if matches!(self.state, State::Name) {
             let name = std::mem::take(&mut self.pending);
             self.state = self.begin_call(&name, deltas);
@@ -147,6 +156,10 @@ impl Projector {
             State::Value(mut call, parameter) => {
                 parameter.close(&mut call);
                 Some(call)
+            }
+            State::Unopened(name) => {
+                let written = name + &std::mem::take(&mut self.pending);
+                return self.not_a_call(&written, deltas);
             }
             State::Name | State::Closing => None,
         };
@@ -164,6 +177,7 @@ impl Projector {
                 Some(name) => Step::Go(self.begin_call(&name, deltas)),
                 None => Step::Wait(State::Name),
             },
+            State::Unopened(name) => self.read_opening(name, deltas),
             State::Arguments(call) => self.read_arguments(call, deltas),
             State::Parameter(call) => self.read_parameter(call),
             State::Value(call, parameter) => self.read_value(call, parameter),
@@ -213,26 +227,52 @@ impl Projector {
             && name.chars().count() <= MAX_NAME_LENGTH
             && !name.contains(['<', '>', '\n', '\r']);
         if !valid {
-            let opening = self.syntax.call_open;
-            self.content.push(&format!("{opening}{written}"), deltas);
+            self.not_a_call(written, deltas);
             return State::Content;
         }
-        let call = Call::new(self.declared(name));
+        match self.offered(name) {
+            Some(offered) => self.open_call(offered, deltas),
+            None if self.syntax.block_open.is_empty() => self.open_call(name.to_owned(), deltas),
+            None => State::Unopened(written.to_owned()),
+        }
+    }
+
+    fn open_call(&mut self, name: String, deltas: &mut Vec<Delta>) -> State {
+        let call = Call::new(name);
         if self.mode == Mode::Streamed {
             self.start(&call, deltas);
         }
         State::Arguments(call)
     }
 
-    /// The tool's name that `name` means: itself, or the only one that
-    /// differs from it in case.
-    fn declared(&self, name: &str) -> String {
+    /// Gives back what looked like the opening of a call.
+    fn not_a_call(&mut self, written: &str, deltas: &mut Vec<Delta>) {
+        let opening = self.syntax.call_open;
+        self.content.push(&format!("{opening}{written}"), deltas);
+    }
+
+    fn read_opening(&mut self, written: String, deltas: &mut Vec<Delta>) -> Step {
+        let open = self.syntax.block_open;
+        if self.pending.starts_with(open) {
+            let name = written.trim_matches(NAME_SPACE).to_owned();
+            Step::Go(self.open_call(name, deltas))
+        } else if open.starts_with(&self.pending) {
+            Step::Wait(State::Unopened(written))
+        } else {
+            self.not_a_call(&written, deltas);
+            Step::Go(State::Content)
+        }
+    }
+
+    /// The offered function that `name` means: the one of that name, or the
+    /// only one that differs from it in case.
+    fn offered(&self, name: &str) -> Option<String> {
         let names = || self.tools.iter().map(|(declared, _)| declared);
         let folded = name.to_lowercase();
         let mut close = names().filter(|declared| declared.to_lowercase() == folded);
         match (close.next(), close.next()) {
-            (Some(only), None) if names().all(|declared| declared != name) => only.clone(),
-            _ => name.to_owned(),
+            (Some(only), None) => Some(only.clone()),
+            _ => names().find(|declared| *declared == name).cloned(),
         }
     }
 
@@ -265,9 +305,14 @@ impl Projector {
             self.pending.drain(..end.len());
         }
         let tool = self.tools.iter().find(|(tool, _)| *tool == call.name);
-        let parameter = Parameter::open(&mut call, name.trim_matches(NAME_SPACE), |name| {
-            tool.and_then(|(_, signature)| signature.types(name))
-        });
+        let types = |name: &str| tool.and_then(|(_, signature)| signature.types(name));
+        let name = name.trim_matches(NAME_SPACE);
+        let name = if self.syntax.escapes_names {
+            unescape(name)
+        } else {
+            name.to_owned()
+        };
+        let parameter = Parameter::open(&mut call, name, self.syntax.value_lead, types);
         Step::Go(State::Value(call, parameter))
     }
 
@@ -291,7 +336,11 @@ impl Projector {
         if rest.starts_with(close) {
             let end = self.pending.len() - rest.len() + close.len();
             self.pending.drain(..end);
-            Step::Go(State::Content)
+            Step::Go(if self.syntax.is_message {
+                State::Closing
+            } else {
+                State::Content
+            })
         } else if close.starts_with(rest) {
             Step::Wait(State::Closing)
         } else {
@@ -328,6 +377,23 @@ impl Projector {
             give(self.calls, &mut call.unsent, deltas);
         }
     }
+}
+
+/// `name` without the escapes of XML.
+fn unescape(name: &str) -> String {
+    let escapes = [
+        ("&quot;", "\""),
+        ("&#39;", "'"),
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+    ];
+    let name = escapes
+        .into_iter()
+        .fold(name.to_owned(), |name, (escape, character)| {
+            name.replace(escape, character)
+        });
+    // Last, or it would make escapes of its own.
+    name.replace("&amp;", "&")
 }
 
 /// Moves `arguments` into deltas of bounded length.

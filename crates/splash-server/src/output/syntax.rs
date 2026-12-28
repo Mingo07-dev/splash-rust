@@ -12,12 +12,21 @@ pub struct Syntax {
     pub call_open: &'static str,
     /// What ends the function's name.
     pub name_end: &'static str,
+    /// What follows the name of a function that was not offered, if it is a
+    /// call; a name alone tells one if empty.
+    pub block_open: &'static str,
+    /// A call is a message of its own: white space after it is no text.
+    pub is_message: bool,
     /// What the text around the calls may hold that is not text, with tools
     /// offered and without.
     pub text_markers: [&'static [&'static str]; 2],
     pub parameter_open: &'static str,
     /// What ends the name of a parameter.
     pub parameter_named: &'static str,
+    /// The names of parameters are escaped as in XML.
+    pub escapes_names: bool,
+    /// What may stand before a value and is no part of it.
+    pub value_lead: &'static str,
     /// What may follow the function's name or a parameter: another parameter,
     /// the end of the arguments, or [`Syntax::call_close`].
     pub call_tags: &'static [&'static str],
@@ -42,9 +51,13 @@ impl Syntax {
 pub const QWEN4: Syntax = Syntax {
     call_open: CALL_OPEN,
     name_end: ">",
+    block_open: "",
+    is_message: false,
     text_markers: [&[CALL_OPEN, THINK_END], &[THINK_END]],
     parameter_open: "<parameter=",
     parameter_named: ">",
+    escapes_names: false,
+    value_lead: "\n",
     call_tags: &["<parameter=", "</function>", TOOL_CALL_CLOSE],
     call_close: TOOL_CALL_CLOSE,
     value_ends: &[
@@ -55,14 +68,20 @@ pub const QWEN4: Syntax = Syntax {
     value_closes: &["\n</parameter>\n"],
 };
 
+const HEADER_OPEN: &str = "\u{FDD0}<|start|>assistant to=";
+
 /// A message to the function, whose text holds the arguments. The line breaks
 /// between its tags may be missing.
 pub const GLIMMER: Syntax = Syntax {
-    call_open: "\u{FDD0}<|start|>assistant to=",
+    call_open: HEADER_OPEN,
     name_end: MESSAGE,
-    text_markers: [&[], &[]],
+    block_open: "\u{FDD0}<|message|><atem:function_calls>",
+    is_message: true,
+    text_markers: [&[HEADER_OPEN], &[]],
     parameter_open: "<atem:parameter name=\"",
     parameter_named: "\">",
+    escapes_names: true,
+    value_lead: "",
     call_tags: &["<atem:parameter name=\"", "</atem:invoke>"],
     call_close: "</atem:function_calls>",
     value_ends: &[
