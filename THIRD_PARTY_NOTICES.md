@@ -142,7 +142,8 @@ assumed by the product vendor.
 The NEON arithmetic of libjpeg-turbo is under the zlib licence:
 
 ```text
-Copyright (C) 2020 Arm Limited and the libjpeg-turbo authors.
+Copyright (C) 2020, Arm Limited.
+Copyright (C) 2020, 2024-2025, D. R. Commander.
 
 This software is provided 'as-is', without any express or implied
 warranty.  In no event will the authors be held liable for any damages
