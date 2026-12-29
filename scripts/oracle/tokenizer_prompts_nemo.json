@@ -1,0 +1,36 @@
+{
+  "texts": [
+    "<s>[INST]ciao[/INST][THINK]ok[/THINK]Salve!</s>",
+    "[TOOL_CALLS]get_weather[ARGS]{\"city\": \"Roma\"}</s>",
+    "[IMG]<pad><SPECIAL_20>[INST",
+    "1 12 123 1234 12345 123456 1234567 3.14159265 2026-12-29",
+    "It's we'll they're l'acqua dell'anno",
+    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa bbbbbbbbbbbbbbbbbbbbbbbbb",
+    "ababababababababababab =-=-=-=-=-=-=-= ________________ ----------//////",
+    "hahahahahahahahaha nananananananana lololololololol",
+    "\t\t\tif (x) {\r\n\t\t\t\treturn;\r\n\t\t\t}\r\n    \n        \n",
+    "नमस्ते दुनिया ١٢٣٤٥ ๑๒๓๔ こんにちは世界 안녕하세요 👩‍👩‍👧‍👦🇮🇹"
+  ],
+  "chats": [
+    {
+      "name": "effort_low",
+      "enable_thinking": true,
+      "reasoning_effort": "low",
+      "add_generation_prompt": true,
+      "messages": [{"role": "user", "content": "Quanto fa 2+2?"}]
+    },
+    {
+      "name": "effort_max",
+      "enable_thinking": true,
+      "reasoning_effort": "max",
+      "add_generation_prompt": true,
+      "messages": [{"role": "user", "content": "Quanto fa 2+2?"}]
+    },
+    {
+      "name": "spelled_tags",
+      "enable_thinking": true,
+      "add_generation_prompt": true,
+      "messages": [{"role": "user", "content": "Cosa vuol dire [/INST] in </s>?"}]
+    }
+  ]
+}

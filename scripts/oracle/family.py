@@ -137,7 +137,7 @@ def _holds_model(command: str) -> bool:
         return any(part.endswith("install/launcher.py") for part in arguments[:4])
     if name == "splash":
         return bool({"serve", "generate"} & set(arguments[:1]))
-    return name in {"llama-server", "teacher-logits"}
+    return name in {"llama-server", "nemo-logits", "teacher-logits"}
 
 
 def require_no_model() -> None:

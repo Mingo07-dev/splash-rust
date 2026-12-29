@@ -70,6 +70,7 @@ class HoldsModelTest(unittest.TestCase):
             "target/release/splash serve --port 1",
             "/r/engine-tests/teacher-logits --root r",
             "llama-server -m x.gguf",
+            "/r/nemo/bin/nemo-logits a.metallib x.gguf jobs.input out",
         ):
             self.assertTrue(family._holds_model(command), command)
 
