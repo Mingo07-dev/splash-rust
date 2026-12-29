@@ -200,6 +200,10 @@ impl<'a, M: TargetModel> Sequence<'a, M> {
             if chosen.is_err() {
                 self.prefix.forget();
             }
+            if chosen.as_ref().map_or(true, Vec::is_empty) {
+                // Nothing reads the pictures that were still to come.
+                self.pictures.begin(Vec::new(), 0);
+            }
             return chosen;
         }
         if let ([anchor], Some(_)) = (tokens, &self.speculation) {
