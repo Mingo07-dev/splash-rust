@@ -2,6 +2,7 @@
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
+use std::mem::MaybeUninit;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::process::{Child, Command, ExitStatus};
 use std::thread;
@@ -32,16 +33,26 @@ impl Drop for Served {
 
 impl Served {
     /// Starts it as `name` with LLMBar's command line, on a port that is free.
-    pub fn start(name: &str, context: u32, model: &str, draft: &str) -> Self {
+    /// Without a `projector` it is for language only.
+    pub fn start(
+        name: &str,
+        context: u32,
+        model: &str,
+        draft: &str,
+        projector: Option<&str>,
+    ) -> Self {
         let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
         let address = free.local_addr().expect("its address");
         drop(free);
         let path = format!("{}/{name}-serve.log", env!("CARGO_TARGET_TMPDIR"));
         let log = File::create(&path).expect("a log");
+        let sees = projector.map(|projector| ["--mmproj", projector]);
+        let sees = sees.as_ref().map_or(&["--language-only"][..], |sees| sees);
         let process = Command::new(env!("CARGO_BIN_EXE_splash"))
             .args(["serve", "--model", &format!("local/{name}")])
             .args(["--model-dir", model])
-            .args(["--draft-model", draft, "--language-only", "--offline"])
+            .args(["--draft-model", draft, "--offline"])
+            .args(sees)
             .args(["--max-context", &context.to_string()])
             .args(["--max-cache-disk", "0"])
             .args(["--verify-rows", "all", "--kv-format", "bf16"])
@@ -111,8 +122,23 @@ impl Served {
         stream
     }
 
+    /// The most memory it has taken so far, in bytes.
+    fn peak_footprint(&self) -> f64 {
+        let process = self.process.id() as libc::pid_t;
+        let mut usage = MaybeUninit::<libc::rusage_info_v4>::zeroed();
+        // SAFETY: the kernel writes no more than the structure of that version.
+        let error = unsafe {
+            libc::proc_pid_rusage(process, libc::RUSAGE_INFO_V4, usage.as_mut_ptr().cast())
+        };
+        assert_eq!(error, 0, "its memory");
+        // SAFETY: it is all numbers, zero where the kernel left them.
+        let usage = unsafe { usage.assume_init() };
+        usage.ri_lifetime_max_phys_footprint as f64
+    }
+
     /// Asks the process to end, as LLMBar does.
     pub fn terminate(&mut self) -> ExitStatus {
+        println!("{:.1} GB of memory at most", self.peak_footprint() / 1e9);
         let process = self.process.id() as libc::pid_t;
         // SAFETY: the process is a child nobody has waited for yet, so the
         // number is still its own.
@@ -225,7 +251,10 @@ pub fn numbers(done: &str) -> [u32; 3] {
     let time = parts[5].strip_prefix("TTFT ").expect("a time");
     let time = time.strip_suffix('s').expect("seconds");
     time.parse::<f64>().expect("a number");
-    let speed = parts[6].strip_suffix(" tok/s").expect("a speed");
-    speed.parse::<f64>().expect("a number");
+    // A single token has none.
+    if let Some(speed) = parts.get(6) {
+        let speed = speed.strip_suffix(" tok/s").expect("a speed");
+        speed.parse::<f64>().expect("a number");
+    }
     tokens
 }

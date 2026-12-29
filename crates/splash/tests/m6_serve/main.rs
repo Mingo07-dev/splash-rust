@@ -74,7 +74,7 @@ fn a_server_does_what_llmbar_and_its_clients_need() {
         (name, prompt, text)
     });
 
-    let mut served = Served::start("m6", 262_144, &model, &draft);
+    let mut served = Served::start("m6", 262_144, &model, &draft, None);
     becomes_ready(&served);
     for (name, prompt, text) in &texts {
         completes_as_generate(&served, name, prompt, text);

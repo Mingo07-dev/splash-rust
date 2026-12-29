@@ -2,17 +2,22 @@
 //! to its SIGTERM.
 //!
 //! Run: `SPLASH_RUST_GLIMMER_GGUF=<path> SPLASH_RUST_GLIMMER_DRAFT=<folder>
-//! cargo test -p splash --release --test glimmer_serve -- --ignored
-//! --nocapture`, with `decode/streams.json` and `long/ids.u32` of the Glimmer
-//! oracle in `testdata/oracle/glimmer/`.
+//! SPLASH_RUST_GLIMMER_MMPROJ=<path> cargo test -p splash --release --test
+//! glimmer_serve -- --ignored --nocapture`, with `decode/streams.json`,
+//! `long/ids.u32` and `vision/` of the Glimmer oracle in
+//! `testdata/oracle/glimmer/`.
 
 // GPU tests need an Apple-silicon Mac; elsewhere they are not built.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
 #[path = "../common/client.rs"]
 mod client;
+mod pictures;
+#[path = "../../../splash-server/tests/common/vision.rs"]
+mod vision;
 
 use std::net::TcpStream;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use client::{Served, Streamed, await_that, numbers, read_until};
@@ -46,16 +51,37 @@ fn long_prompt() -> Vec<u32> {
     ids.iter().map(|&id| u32::from_le_bytes(id)).collect()
 }
 
-/// All in one test: two would load the model twice at once.
+/// The memory for a model: two do not fit in it.
+fn room() -> MutexGuard<'static, ()> {
+    static ROOM: Mutex<()> = Mutex::new(());
+    ROOM.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The path that the variable `name` holds.
+fn path(name: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| panic!("set {name}"))
+}
+
+#[test]
+#[ignore = "needs Glimmer's GGUF, draft and projector (SPLASH_RUST_GLIMMER_GGUF, SPLASH_RUST_GLIMMER_DRAFT, SPLASH_RUST_GLIMMER_MMPROJ)"]
+fn a_server_with_a_projector_answers_about_pictures() {
+    let _room = room();
+    let model = path("SPLASH_RUST_GLIMMER_GGUF");
+    let draft = path("SPLASH_RUST_GLIMMER_DRAFT");
+    pictures::answers_as_splash_m1(&model, &draft, &path("SPLASH_RUST_GLIMMER_MMPROJ"));
+}
+
+/// All that needs no picture, in one test: each server takes long to load.
 #[test]
 #[ignore = "needs Glimmer's GGUF and draft (SPLASH_RUST_GLIMMER_GGUF, SPLASH_RUST_GLIMMER_DRAFT)"]
 fn a_server_does_what_llmbar_and_its_clients_need() {
-    let model = std::env::var("SPLASH_RUST_GLIMMER_GGUF").expect("set SPLASH_RUST_GLIMMER_GGUF");
-    let draft = std::env::var("SPLASH_RUST_GLIMMER_DRAFT").expect("set SPLASH_RUST_GLIMMER_DRAFT");
+    let _room = room();
+    let model = path("SPLASH_RUST_GLIMMER_GGUF");
+    let draft = path("SPLASH_RUST_GLIMMER_DRAFT");
     let streams = serde_json::from_slice(&oracle("decode/streams.json")).expect("JSON");
     let long = long_prompt();
 
-    let mut served = Served::start("glimmer", 131_072, &model, &draft);
+    let mut served = Served::start("glimmer", 131_072, &model, &draft, None);
     becomes_ready(&served);
     // Ours are the same to the end: none meets a near tie before it.
     for name in ["text_html", "chat_sql_joins", "chat_multiturn"] {
