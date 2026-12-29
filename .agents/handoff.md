@@ -1,24 +1,17 @@
 # Handoff
 
-- **Date:** 2026-12-28 (Next, repositories); the rest 2026-12-25
+- **Date:** 2026-12-29 (Next, speeds, repositories); the rest 2026-12-25
 - **Plan:** `.agents/plans/2026-12-19-rust-port/plan.md` (phases; local only), with one file a phase beside it.
 
 ## Next
 
-**Autopilot run `p9-glimmer`, paused on 2026-12-28 at about 00:30 because the computer was switched off.** The user says "riprendiamo l'autopilot p9-glimmer" to go on: `mingo autopilot resume`, then read `.agents/autopilot/2026-12-27-p9-glimmer/brief.md` (limits, permissions, nothing to be asked again), its `log.md` and `.agents/plans/2026-12-19-rust-port/p9-glimmer.md`. The user is away during the run: park questions in `log.md`.
+P9 (Muse Glimmer) is finished: the autopilot run `p9-glimmer` ended on 2026-12-29 with all six checks of its plan met (`.agents/autopilot/2026-12-27-p9-glimmer/report.md`: evidence, decisions, parked questions, cleanup that waits for the user's yes).
 
-Slices 1 to 5 are done and committed on `dev` (not pushed): Muse Glimmer runs with its draft through `splash generate`. Next is slice 6, in the order written there:
+1. The user's part: the parked questions and the cleanup in the report; pushing (`dev` and `main` are ahead of GitHub; `main` waits to be fast-forwarded to `dev`); LLMBar started with our server.
+2. M6 on real use: 89.1 tok/s against 91.8 of splash-m1 1.9.1-m1.1; the lead is in `.agents/TODO.md` (its MoE kernels).
+3. Then P8 (NemoChonk; notes in `.agents/autopilot/2026-12-27-nemochonk-choice/`) or P10 (faster kernels, sparsity).
 
-1. Memory at 128K with the draft: about 21.4 GB computed, the limit is 20. Prompts to the draft in smaller parts, fewer prefix copies (`MOST` in `crates/splash-engine/src/prefix.rs`), then `glimmer_needle` and `glimmer_resume` with the draft.
-2. Done on 2026-12-28: splash-m1 1.9.1 timed with a free GPU, **the bar of check 3 is 24.5 tok/s** (ours 23.2), 25.9 at 4K and 8K (ours 27.7 and 21.2). Its cycle is as long as ours (148.6 ms against 147.5); it keeps more tokens of each (3.65 against 3.44), as it tries trees of 8 rows and we only chains.
-3. Experiment A of `p9-speed-notes.md`: a wide tile for uniform Q4 blocks (A0 says at least 12 ms less of a 147 ms cycle).
-4. Spares beside the chain (+3 to +6 % simulated): what the whole gap to splash-m1 comes from. Step 3 or this one alone should pass the bar narrowly, both by about 10 %.
-
-Then slice 7 (server: `p9-server-notes.md`) and slice 8 (images: `p9-vision.md`, with a focused security review of the image parsers), `report.md`, `mingo autopilot stop`, commit of the run files.
-
-Checks of the plan: 1 (upstream's best tokens), 2 (same tokens with the draft) met; 4 (needles, memory) met without the draft; 5 (M6 unchanged) holds so far; 3 (speed) and 6 (images) open.
-
-To know: this Mac has 24 GPU cores; one model in memory at a time; the GPU slows by about 12 % after 15-20 s of load; the tests' environment variables are in `AGENTS.md`, the paths of the models in `~/models/glimmer/` and `~/models/qwen4-m6/`, splash-m1 1.9.1 in `~/models/engines/splash-m1-1.9.1-m1.1`. The run's scratchpad was under `/private/tmp` and may be gone.
+To know: this Mac has 24 GPU cores; one model in memory at a time; the GPU slows by about 12 % after 15-20 s of load; the user wants 15-minute rests between long GPU jobs; the tests' environment variables are in `AGENTS.md`, the paths of the models in `~/models/glimmer/` and `~/models/qwen4-m6/`, splash-m1 1.9.1 in `~/models/engines/splash-m1-1.9.1-m1.1`.
 
 ## Goal
 
@@ -29,7 +22,7 @@ The MTP head as the draft in long contexts was measured offline and dropped at i
 ## State
 
 - P7 is finished: coding, maths, tool calls, refusals and Italian equal within noise of splash-m1 on 720 answers a server, the 20 judged briefs too (`p7-quality.md`, `.agents/autopilot/2026-12-24-p7-quality/report.md`). The harness is `scripts/oracle/quality/`; its answers stay in `testdata/oracle/quality/`, so a rerun of ours alone compares with splash-m1's kept ones.
-- P3 to P6 are finished, but for P5's speed: 91.7 tok/s mean greedy on the 20 oracle prompts, 56.0 at 4K, 46.3 at 8K, 82.0 sampled (41.9 without the draft; splash-m1 83.6, 54.6 and 44.7, goal 100). On 12 prompts like real use (4K-16K, `m6_use`): 87.6 mean against splash-m1's 86.2, a tie.
+- P3 to P6 are finished, but for P5's speed: 93.3 tok/s mean greedy on the 20 oracle prompts, 57.1 at 4K, 46.7 at 8K, 83.2 sampled (41.9 without the draft; splash-m1 83.6, 54.6 and 44.7, goal 100). On 12 prompts like real use (4K-16K, `m6_use`): 89.1 mean against splash-m1 1.8.2's 86.2 and 1.9.1's 91.8.
 - Speed levers done on 2026-12-25: the draft's head over part of the vocabulary (small, Latin, Chinese or whole), the exact tree of guesses, then cheaper cycles: a wide tile for the long projections, fused hyper-connections, MoE rows read in place and one pass for its route, the GDN spine in 16 SIMD groups, the GPU started on the first two layers while the host puts the rest together (`FIRST_LAYERS`).
 - `CYCLE_COSTS` are medians of whole cycles (27.4 ms for 1 row, 41.3 for 8). They must follow when a step's cost changes, and with them the chances in the tests of `speculation.rs`.
 - Exact mode (`RowMode::Independent`) is the default of `generate` and `serve`: a row's bits do not depend on its step's other rows (`m6_rows`). The oracle tests keep `RowMode::Shared`, equal to upstream.
@@ -48,8 +41,8 @@ Not investigated:
 `blk.40` (the MTP block) is not loaded; it holds Qwen's current weights within Q5_K rounding.
 
 .:
-- Branch: `dev` is ahead of `main` by P9's slices 1 to 5; both are ahead of GitHub (400cacc): pushing is left to the user. `main` waits for the run's end.
-- Uncommitted: the run folders `2026-12-27-nemochonk-choice` (finished) and `2026-12-27-p9-glimmer` (paused) in `.agents/autopilot/`
-- Left over: branches `p9-slice3a`, `p9-slice3b`, `p9-slice5a` (all on `dev`) and their worktrees in the run's scratchpad; removing them waits for the user's yes.
+- Branch: `dev` holds all of P9; `main` waits to be fast-forwarded; both are ahead of GitHub, pushing is left to the user.
+- Uncommitted: the run folder `2026-12-27-nemochonk-choice` (finished, another run's).
+- Left over: the run's worktrees and `p9-*` branches, all their work on `dev`; removing them waits for the user's yes (list in the report).
 
 reference/ clones: untouched, clean.

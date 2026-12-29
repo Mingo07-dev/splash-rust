@@ -13,5 +13,7 @@ Things the user asked to keep for later.
 
 Missing or left-over work noticed by agents, outside the task they were doing.
 
-- [ ] 2026-12-25 — P9 (Muse Glimmer 1.5, build G1 Unbound): slices 1 to 5 done, slice 6 (memory at 128K with the draft, speed) next (`.agents/plans/2026-12-19-rust-port/p9-glimmer.md`); the projector for its vision slice is in `~/models/glimmer/mmproj-meta-int4/`
-- [ ] 2026-12-25 — Beat splash-m1 1.9.1-m1.1 on real use: it decodes M6 at 91.8 tok/s on the 12 prompts (ours 87.6, 1.8.2-m1 87.4) and 90.4 on the 20 texts (ours 91.7); one run each. Find what changed between the two pinned sources
+- [ ] 2026-12-25 — Beat splash-m1 1.9.1-m1.1 on real use: it decodes M6 at 91.8 tok/s on the 12 prompts, ours 89.1 since its newer MMA tile (2026-12-29; 87.6 before); on the 20 texts ours is ahead (93.3 against 90.4). Next lead: its `moe_gguf_mma.metal` (pair-table codes, 32-bit store offsets, early loads; needs `MOE_CONSTANT_STAGED_ONLY`, 7 in its ABI, 6 in ours), then `CYCLE_COSTS` measured again
+- [ ] 2026-12-29 — Glimmer's quality, seed 2: stopped at about 14 of 180 answers per server (about 11 h of GPU each left); `quality.py ask … --seeds 1 2` goes on from them, then `compare glimmer-ours glimmer-m1 --seeds 1 2`
+- [ ] 2026-12-29 — Glimmer, optional: spares beside the chain (6d, +3 to 6 % simulated); decoded pictures kept between turns; time to the first token after a picture measured again with the faster encoder and tile
+- [ ] 2026-12-29 — `splash serve`, for the user to decide: count the stop token in `completion_tokens` as splash-m1 does; a client that leaves during a long Glimmer prompt or picture frees the engine only after 20 to 45 s; a few slow clients can hold the 1 GiB for request bodies (503 for the others)
