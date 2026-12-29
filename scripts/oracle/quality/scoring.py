@@ -61,11 +61,7 @@ def report(items: list[Item], ours: list[dict], theirs: list[dict], names: tuple
     lines = [_HEAD.format(*names)]
     for area in AREAS:
         lines.append(_row(area, compare(*(_only(area, area_of, one) for one in scores))))
-    lines.append(f"\nControl, {names[1]} against itself (lower seeds as ours, then the upper ones):\n")
-    lines.append(_HEAD.format("one half", "other half"))
-    for area in AREAS:
-        low, high = halves(_only(area, area_of, scores[1]))
-        lines += [_row(area, compare(low, high)), _row(f"{area}, swapped", compare(high, low))]
+    lines += _control(area_of, scores[1], names[1])
     lines.append("\nBy mode:\n")
     for mode in sorted({mode for _, mode, _ in scores[0]}):
         for area in AREAS:
@@ -82,6 +78,18 @@ def report(items: list[Item], ours: list[dict], theirs: list[dict], names: tuple
         if counts[0] != counts[1]:
             lines.append(f"- {item.id}: {counts[0]} / {counts[1]}")
     return "\n".join(lines)
+
+
+def _control(area_of: dict[str, str], passed: dict[Key, bool], name: str) -> list[str]:
+    """The table of a server against itself, or nothing when it was asked one seed only."""
+    if len({seed for _, _, seed in passed}) < 2:
+        return []
+    lines = [f"\nControl, {name} against itself (lower seeds as ours, then the upper ones):\n"]
+    lines.append(_HEAD.format("one half", "other half"))
+    for area in AREAS:
+        low, high = halves(_only(area, area_of, passed))
+        lines += [_row(area, compare(low, high)), _row(f"{area}, swapped", compare(high, low))]
+    return lines
 
 
 _HEAD = (

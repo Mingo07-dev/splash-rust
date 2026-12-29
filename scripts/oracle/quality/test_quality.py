@@ -173,6 +173,13 @@ class Scoring(unittest.TestCase):
         self.assertIn("| tools | 4 | 100.0% | 100.0% | 0 | 0 | 1.000 | +0.0% | equal within noise |", text)
         self.assertIn("- coding: 3 / 4", text)
 
+    def test_one_seed_is_compared_without_the_control(self):
+        areas = [items.Item(area, area, [], lambda answer: True) for area in items.AREAS]
+        records = [{**self.kept, "id": area, "mode": "think", "seed": 1} for area in items.AREAS]
+        text = scoring.report(areas, records, records, ("ours", "m1"))
+        self.assertIn("| coding | 1 | 100.0% | 100.0% |", text)
+        self.assertNotIn("Control", text)
+
 
 class Briefs(unittest.TestCase):
     runs = {"ours:1": {"a": "x", "b": "p"}, "m1:1": {"a": "y", "b": "q"}, "m1:2": {"a": "z", "b": "r"}}
