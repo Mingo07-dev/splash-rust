@@ -8,7 +8,7 @@
 //! scratch is the picture's and not the tower's.
 
 use splash_gguf::GgufFile;
-use splash_metal::{Buffer, CommandGraph, CommandReport, Device, Storage};
+use splash_metal::{Buffer, CommandGraph, CommandReport, Device, Storage, SubmitOptions};
 
 use super::dimensions::PATCH_COLUMNS;
 use super::weights::{BlockWeights, DenseWeights, LayerNormWeights, TowerWeights};
@@ -46,6 +46,23 @@ impl VisionTower {
         Ok(self.encode_reported(device, pixels, grid)?.0)
     }
 
+    /// [`Self::encode`], given up when it is `cancelled`: `None` then.
+    pub fn encode_unless(
+        &self,
+        device: &Device,
+        pixels: &[u8],
+        grid: PatchGrid,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<Buffer>> {
+        let (graph, rows) = self.pass(device, pixels, grid)?;
+        let running = device.start_unless(graph, SubmitOptions::default(), cancelled)?;
+        let Some(running) = running else {
+            return Ok(None);
+        };
+        running.wait()?;
+        Ok(Some(rows))
+    }
+
     /// [`Self::encode`], and what it took of the GPU.
     pub fn encode_reported(
         &self,
@@ -53,6 +70,18 @@ impl VisionTower {
         pixels: &[u8],
         grid: PatchGrid,
     ) -> Result<(Buffer, CommandReport)> {
+        let (graph, rows) = self.pass(device, pixels, grid)?;
+        let report = device.run(&graph)?;
+        Ok((rows, report))
+    }
+
+    /// The graph that encodes a picture, and where it leaves the rows.
+    fn pass(
+        &self,
+        device: &Device,
+        pixels: &[u8],
+        grid: PatchGrid,
+    ) -> Result<(CommandGraph, Buffer)> {
         if pixels.len() != grid.pixel_bytes() {
             return Err(ModelError::Unsupported(format!(
                 "{} bytes for a picture of {} x {} patches, which takes {}",
@@ -80,8 +109,7 @@ impl VisionTower {
             pass.mlp(weights)?;
         }
         pass.finish(&self.weights, &rows)?;
-        let report = device.run(&pass.work.graph)?;
-        Ok((rows, report))
+        Ok((pass.work.graph, rows))
     }
 }
 

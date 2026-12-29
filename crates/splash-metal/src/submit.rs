@@ -21,6 +21,9 @@ use crate::graph::{CommandGraph, Dispatch, Grid, Size3, values_bytes};
 const MAX_BIND_INDEX: usize = 31;
 /// Addresses in the 4 KiB that Metal copies inline.
 const MAX_ADDRESSES: usize = 4096 / size_of::<u64>();
+/// Parts of a command that may still be given up that the GPU has at a time:
+/// enough for it not to wait for the next.
+const PARTS_AHEAD: usize = 3;
 /// Bytes of an indirect threadgroup grid (three u32).
 const INDIRECT_GRID_BYTES: usize = 12;
 
@@ -58,7 +61,11 @@ pub struct CommandReport {
     pub wall_time: Duration,
 }
 
-type CommandBuffer = Retained<ProtocolObject<dyn MTLCommandBuffer>>;
+/// A command buffer the GPU has been given.
+struct Part {
+    command: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    completion: Completion,
+}
 
 impl Device {
     /// Runs `graph` with the default options and waits for it.
@@ -71,40 +78,60 @@ impl Device {
     /// waits for the last part; fails if any part failed or the command timed
     /// out. Buffers stay alive until the GPU is done with them.
     pub fn submit(&self, graph: &CommandGraph, options: SubmitOptions) -> Result<CommandReport> {
-        self.commit(graph, options)?.wait()
+        let mut command = Committed::new(options);
+        self.commit(graph, options, &mut command, |_| Ok(true))?;
+        command.wait()
     }
 
     /// Like [`Self::submit`], without waiting: a command started while another
     /// runs is ready when that one ends. They run in the order of their starts.
     pub fn start(&self, graph: CommandGraph, options: SubmitOptions) -> Result<Running> {
-        let command = Some(self.commit(&graph, options)?);
-        Ok(Running {
-            command,
-            _graph: graph,
-        })
+        let mut command = Committed::new(options);
+        self.commit(&graph, options, &mut command, |_| Ok(true))?;
+        Ok(Running::new(command, graph))
     }
 
-    fn commit(&self, graph: &CommandGraph, options: SubmitOptions) -> Result<Committed> {
+    /// As [`Self::start`], for a command that takes long: the GPU gets its parts
+    /// only shortly before it is ready for them, and this returns with the last
+    /// one's commit. Once one finds the command `cancelled`, it and those after
+    /// it never run, and `None` is returned when the GPU is done with the others.
+    pub fn start_unless(
+        &self,
+        graph: CommandGraph,
+        options: SubmitOptions,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<Running>> {
+        let mut command = Committed::new(options);
+        let whole = self.commit(&graph, options, &mut command, |command| {
+            command.wait_until_few_run()?;
+            Ok(!cancelled())
+        });
+        let running = Running::new(command, graph);
+        // Dropping it otherwise waits for the parts that run.
+        Ok(whole?.then_some(running))
+    }
+
+    /// Encodes `graph` and commits it part by part into `command`, as long as
+    /// `goes_on` says so before each; returns whether that was to the end.
+    fn commit(
+        &self,
+        graph: &CommandGraph,
+        options: SubmitOptions,
+        command: &mut Committed,
+        goes_on: impl Fn(&Committed) -> Result<bool>,
+    ) -> Result<bool> {
         let pipelines = self.prepare(graph)?;
-        let parts = graph.parts(options.dispatches_per_buffer.max(1));
-        let started = Instant::now();
-        let completion = Completion::new();
-        let buffers = autoreleasepool(|_| -> Result<Vec<CommandBuffer>> {
-            let mut committed = Vec::with_capacity(parts.len());
-            for part in &parts {
-                let notify = (part.end == graph.len()).then_some(&completion);
-                let dispatches = &graph.dispatches()[part.clone()];
-                let pipelines = &pipelines[part.clone()];
-                committed.push(self.encode(dispatches, pipelines, graph.reached(), notify)?);
+        for part in graph.parts(options.dispatches_per_buffer.max(1)) {
+            if !goes_on(command)? {
+                return Ok(false);
             }
-            Ok(committed)
-        })?;
-        Ok(Committed {
-            buffers,
-            completion,
-            started,
-            timeout: options.timeout,
-        })
+            let dispatches = &graph.dispatches()[part.clone()];
+            let pipelines = &pipelines[part];
+            let committed =
+                autoreleasepool(|_| self.encode(dispatches, pipelines, graph.reached()))?;
+            command.parts.push(committed);
+        }
+        Ok(true)
     }
 
     /// Checks every dispatch and resolves its pipeline before anything is encoded.
@@ -128,14 +155,13 @@ impl Device {
     }
 
     /// Encodes `dispatches` into one command buffer, for which it makes `reached`
-    /// resident, and commits it; `completion`, if given, is signalled when it completes.
+    /// resident, and commits it.
     fn encode(
         &self,
         dispatches: &[Dispatch],
         pipelines: &[Pipeline],
         reached: &[Buffer],
-        completion: Option<&Completion>,
-    ) -> Result<CommandBuffer> {
+    ) -> Result<Part> {
         let command = self.queue.commandBuffer().ok_or(MetalError::Encoding)?;
         let encoder = command
             .computeCommandEncoder()
@@ -149,29 +175,46 @@ impl Device {
             encode_dispatch(&encoder, dispatch, pipeline);
         }
         encoder.endEncoding();
-        if let Some(completion) = completion {
-            completion.attach(&command);
-        }
+        let completion = Completion::new();
+        completion.attach(&command);
         command.commit();
-        Ok(command)
+        Ok(Part {
+            command,
+            completion,
+        })
     }
 }
 
-/// The command buffers of a graph, all committed.
+/// The parts of a graph committed so far.
 struct Committed {
-    buffers: Vec<CommandBuffer>,
-    completion: Completion,
+    parts: Vec<Part>,
     started: Instant,
     timeout: Duration,
 }
 
 impl Committed {
-    fn wait(self) -> Result<CommandReport> {
-        if self.buffers.is_empty() {
-            return Ok(CommandReport::default());
+    fn new(options: SubmitOptions) -> Self {
+        Self {
+            parts: Vec::new(),
+            started: Instant::now(),
+            timeout: options.timeout,
         }
-        self.completion.wait(self.timeout)?;
-        report(&self.buffers, self.started.elapsed())
+    }
+
+    /// Waits until the GPU has fewer than [`PARTS_AHEAD`] of them left.
+    fn wait_until_few_run(&self) -> Result<()> {
+        let Some(last) = self.parts.len().checked_sub(PARTS_AHEAD) else {
+            return Ok(());
+        };
+        self.parts[last].completion.wait(self.timeout)
+    }
+
+    fn wait(self) -> Result<CommandReport> {
+        let Some(last) = self.parts.last() else {
+            return Ok(CommandReport::default());
+        };
+        last.completion.wait(self.timeout)?;
+        report(&self.parts, self.started.elapsed())
     }
 }
 
@@ -186,6 +229,13 @@ pub struct Running {
 }
 
 impl Running {
+    fn new(command: Committed, graph: CommandGraph) -> Self {
+        Self {
+            command: Some(command),
+            _graph: graph,
+        }
+    }
+
     /// Waits for the command; fails if it did, or if it takes longer than its
     /// options allow.
     pub fn wait(mut self) -> Result<CommandReport> {
@@ -329,10 +379,10 @@ impl Completion {
     }
 }
 
-fn report(buffers: &[CommandBuffer], wall_time: Duration) -> Result<CommandReport> {
+fn report(parts: &[Part], wall_time: Duration) -> Result<CommandReport> {
     let mut gpu_time = Duration::ZERO;
     let mut longest_buffer = Duration::ZERO;
-    for command in buffers {
+    for Part { command, .. } in parts {
         // Earlier parts ran before the last on the same queue, but their completion
         // handlers may lag: wait for each (immediate when done).
         command.waitUntilCompleted();
@@ -349,7 +399,7 @@ fn report(buffers: &[CommandBuffer], wall_time: Duration) -> Result<CommandRepor
         longest_buffer = longest_buffer.max(elapsed);
     }
     Ok(CommandReport {
-        command_buffers: buffers.len(),
+        command_buffers: parts.len(),
         gpu_time,
         longest_buffer,
         wall_time,

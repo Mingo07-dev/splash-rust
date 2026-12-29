@@ -181,9 +181,9 @@ impl<'a, M: TargetModel> Sequence<'a, M> {
     }
 
     /// As [`Self::feed`], but a prompt, whose steps may take minutes, is given
-    /// up before the first step, or picture to encode, that finds it
-    /// `cancelled`. It then returns no tokens, and the sequence is of no use
-    /// until a [`Self::resume`].
+    /// up when it is `cancelled`, also within a step or a picture's encoding, a
+    /// few of whose command buffers still run. It then returns no tokens, and
+    /// the sequence is of no use until a [`Self::resume`].
     ///
     /// # Panics
     ///
@@ -254,7 +254,9 @@ impl<'a, M: TargetModel> Sequence<'a, M> {
                 return Ok(Vec::new());
             };
             left -= tokens.len();
-            let next = self.start_prompt(tokens, &pictures, left)?;
+            let Some(next) = self.start_prompt(tokens, &pictures, left, cancelled)? else {
+                return Ok(Vec::new());
+            };
             if let Some(before) = running.replace(next) {
                 before.wait()?;
             }
@@ -280,13 +282,15 @@ impl<'a, M: TargetModel> Sequence<'a, M> {
     }
 
     /// Starts a step of a prompt with `left` tokens after its own; the last one
-    /// chooses the next token.
+    /// chooses the next token. `None` if it is `cancelled` before all of it is
+    /// with the GPU.
     fn start_prompt(
         &mut self,
         tokens: &[u32],
         pictures: &[PictureRows],
         left: usize,
-    ) -> Result<Running> {
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<Running>> {
         let (device, states) = (self.device, &mut self.states);
         let start = states.committed(0);
         let step = self.model.prompt(device, states, 0, tokens, pictures)?;
@@ -301,7 +305,8 @@ impl<'a, M: TargetModel> Sequence<'a, M> {
             self.sampler
                 .select(&mut graph, device, self.scratch.logits(), row, None)?;
         }
-        let running = device.start(graph, SubmitOptions::default())?;
+        let running = device.start_unless(graph, SubmitOptions::default(), cancelled)?;
+        // Also of a step given up, which may have written over what a copy lacks.
         states.keep_prompt(&step);
         self.prefix.read(tokens);
         Ok(running)

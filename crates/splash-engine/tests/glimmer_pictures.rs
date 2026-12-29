@@ -58,7 +58,10 @@ fn ask(
 /// The logits after the prompt of `case` and `tokens`.
 fn logits(device: &Device, model: &Model, tower: &Tower, case: &Case, tokens: &[u32]) -> Vec<f32> {
     let ids = [&case.prompt, tokens].concat();
-    let rows = |picture: &Picture| (picture.offset, tower.encode(device, picture).unwrap());
+    let rows = |picture: &Picture| {
+        let rows = tower.encode(device, picture, &|| false).unwrap();
+        (picture.offset, rows.unwrap())
+    };
     let pictures: Vec<(usize, Buffer)> = case.pictures.iter().map(rows).collect();
     let row = model.sizes().hidden as usize * size_of::<u16>();
     let count = ids.len() as u32;

@@ -23,7 +23,7 @@ fn a_used_sequence_chooses_a_new_ones_tokens() {
     let file = common::m6();
     let device = Device::new().unwrap();
     let (model, draft) = common::load(&device, &file);
-    let prompts = Prompts::read("", 2500);
+    let prompts = Prompts::read("", 2500, [4, 18]);
 
     for drafted in [false, true] {
         println!("draft {drafted}");

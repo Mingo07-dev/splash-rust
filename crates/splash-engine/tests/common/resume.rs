@@ -45,11 +45,14 @@ fn resume<M: TargetModel>(
     println!("resumed in {:.1} ms", start.elapsed().as_secs_f64() * 1e3);
 }
 
-/// Has `prompt` cancelled before its step `steps`, from 0 on.
-fn give_up<M: TargetModel>(sequence: &mut Sequence<'_, M>, prompt: &[u32], steps: u32) {
+/// Has `prompt` cancelled when it asks for the time `last`, from 0 on: once
+/// before each step and once before each part of it.
+fn give_up<M: TargetModel>(sequence: &mut Sequence<'_, M>, prompt: &[u32], last: u32) {
     let asked = Cell::new(0);
-    let cancelled = || asked.replace(asked.get() + 1) == steps;
+    let cancelled = || asked.replace(asked.get() + 1) == last;
+    let start = Instant::now();
     let chosen = sequence.feed_unless(prompt, &cancelled).unwrap();
+    println!("given up after {:.1} s", start.elapsed().as_secs_f64());
     assert!(chosen.is_empty(), "the prompt was read to its end");
 }
 
@@ -60,17 +63,21 @@ pub struct Prompts {
     long: [Vec<u32>; 2],
     /// Tokens of a prompt after those of its copy.
     rest: usize,
+    /// When a client leaves, as [`give_up`] counts: within the first step and
+    /// within the second.
+    leaves: [u32; 2],
 }
 
 impl Prompts {
     /// Those in the oracle's sets of a family, whose names begin with `folder`.
-    pub fn read(folder: &str, rest: usize) -> Self {
+    pub fn read(folder: &str, rest: usize, leaves: [u32; 2]) -> Self {
         let mut short = teacher_of(&format!("{folder}decode")).into_iter();
         let mut long = streams(&format!("{folder}long")).into_iter();
         Self {
             short: [(); 2].map(|()| short.next().unwrap().0.prompt),
             long: [(); 2].map(|()| long.next().unwrap().prompt),
             rest,
+            leaves,
         }
     }
 }
@@ -91,8 +98,10 @@ pub fn other_prompts<'a, M: TargetModel + 'a>(
     };
     decode(&mut used, long);
     check(&mut used, first, Sampling::GREEDY, "after a finished job");
-    resume(&mut used, long, Sampling::GREEDY, 0);
-    give_up(&mut used, long, 1);
+    for last in prompts.leaves {
+        resume(&mut used, long, Sampling::GREEDY, 0);
+        give_up(&mut used, long, last);
+    }
     check(&mut used, second, Sampling::GREEDY, "after a cancelled one");
     // Not a prompt's step: a draft guesses with nothing read before.
     check(&mut used, &first[..1], Sampling::GREEDY, "a single token");
@@ -131,8 +140,10 @@ pub fn prompts_that_begin_alike<'a, M: TargetModel + 'a>(
     assert_eq!(decode(&mut used, &edited[COPIED..]), want, "an edited one");
 
     // One given up after the copy it begins with, and before its end.
-    resume(&mut used, &whole, penalized, COPIED);
-    give_up(&mut used, &whole[COPIED..], 1);
+    for last in prompts.leaves {
+        resume(&mut used, &whole, penalized, COPIED);
+        give_up(&mut used, &whole[COPIED..], last);
+    }
     resume(&mut used, &edited, penalized, COPIED);
     assert_eq!(decode(&mut used, &edited[COPIED..]), want, "after that");
 

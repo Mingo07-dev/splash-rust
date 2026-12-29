@@ -30,13 +30,23 @@ pub struct Picture {
 /// What makes the rows that stand for a picture: a vision tower.
 pub trait Encoder {
     /// The rows of `picture`, bf16 and as wide as the model, one for each of
-    /// its tokens.
-    fn encode(&self, device: &Device, picture: &Picture) -> Result<Buffer>;
+    /// its tokens: `None` if it is `cancelled` before they are whole.
+    fn encode(
+        &self,
+        device: &Device,
+        picture: &Picture,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<Buffer>>;
 }
 
 impl Encoder for VisionTower {
-    fn encode(&self, device: &Device, picture: &Picture) -> Result<Buffer> {
-        self.encode(device, &picture.pixels, picture.grid)
+    fn encode(
+        &self,
+        device: &Device,
+        picture: &Picture,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<Buffer>> {
+        self.encode_unless(device, &picture.pixels, picture.grid, cancelled)
     }
 }
 
@@ -150,7 +160,7 @@ impl Pictures<'_> {
 
     /// The rows for the tokens `step` of the prompt, which follow those of the
     /// call before: `None` if it is `cancelled` before a picture is encoded or
-    /// while it is, which may take the GPU half a minute.
+    /// while it is, which may take the GPU 17 s.
     pub(crate) fn rows(
         &mut self,
         device: &Device,
@@ -165,9 +175,10 @@ impl Pictures<'_> {
             }
             let rows = match self.seen.rows(picture.digest) {
                 Some(rows) => rows,
-                None if cancelled() => return Ok(None),
                 None => {
-                    let rows = encoder.encode(device, picture)?;
+                    let Some(rows) = encoder.encode(device, picture, cancelled)? else {
+                        return Ok(None);
+                    };
                     self.seen.keep(picture.digest, rows.clone());
                     if cancelled() {
                         return Ok(None);
@@ -206,11 +217,19 @@ mod tests {
     }
 
     impl Encoder for Numbering {
-        fn encode(&self, device: &Device, picture: &Picture) -> Result<Buffer> {
+        fn encode(
+            &self,
+            device: &Device,
+            picture: &Picture,
+            cancelled: &dyn Fn() -> bool,
+        ) -> Result<Option<Buffer>> {
+            if cancelled() {
+                return Ok(None);
+            }
             let name = picture.digest[0];
             self.encoded.borrow_mut().push(name);
             let rows = (0..picture.grid.tokens() as u16).map(|row| u16::from(name) * 100 + row);
-            Ok(device.buffer_with(&rows.collect::<Vec<_>>())?)
+            Ok(Some(device.buffer_with(&rows.collect::<Vec<_>>())?))
         }
     }
 

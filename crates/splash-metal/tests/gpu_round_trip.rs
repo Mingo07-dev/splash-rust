@@ -3,6 +3,8 @@
 // GPU tests need an Apple-silicon Mac; elsewhere they are not built.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
+use std::cell::Cell;
+
 use splash_metal::{
     Buffer, CommandGraph, Device, Dispatch, Grid, MetalError, PipelineKey, Size3, Storage,
     SubmitOptions,
@@ -179,6 +181,44 @@ fn started_commands_run_in_order() {
 
     let empty = device.start(CommandGraph::new(), SubmitOptions::default());
     assert_eq!(empty.unwrap().wait().unwrap().command_buffers, 0);
+}
+
+#[test]
+fn a_cancelled_command_runs_no_further() {
+    let device = Device::new().unwrap();
+    let values = pattern(256);
+    let source = device.buffer_with(&values).unwrap();
+    let zeros = [0u16; 256];
+    // Asked before each part, `cancelled` from the one `last` on.
+    let start = |last: usize| {
+        let copies: Vec<Buffer> = (0..8)
+            .map(|_| device.buffer_with(&zeros).unwrap())
+            .collect();
+        let mut graph = CommandGraph::new();
+        for copy in &copies {
+            graph
+                .push(copy_rows(&source, copy, whole_rows(4, 64)))
+                .cut();
+        }
+        let asked = Cell::new(0);
+        let cancelled = || asked.replace(asked.get() + 1) >= last;
+        let running = device.start_unless(graph, SubmitOptions::default(), &cancelled);
+        (copies, running.unwrap())
+    };
+    for last in [0, 1, 5] {
+        let (copies, running) = start(last);
+        assert!(running.is_none());
+        // Without a wait: what had begun is over.
+        for (index, copy) in copies.iter().enumerate() {
+            let want = if index < last { &values[..] } else { &zeros };
+            assert_eq!(copy.read::<u16>().unwrap(), want, "{index} of {last}");
+        }
+    }
+    let (copies, running) = start(8);
+    assert_eq!(running.unwrap().wait().unwrap().command_buffers, 8);
+    for copy in copies {
+        assert_eq!(copy.read::<u16>().unwrap(), values);
+    }
 }
 
 #[test]

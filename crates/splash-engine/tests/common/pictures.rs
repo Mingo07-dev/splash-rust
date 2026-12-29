@@ -135,8 +135,15 @@ impl Tower {
 }
 
 impl Encoder for Tower {
-    fn encode(&self, device: &Device, picture: &Picture) -> Result<Buffer> {
-        self.encoded.set(self.encoded.get() + 1);
-        Encoder::encode(&self.tower, device, picture)
+    fn encode(
+        &self,
+        device: &Device,
+        picture: &Picture,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Option<Buffer>> {
+        let rows = Encoder::encode(&self.tower, device, picture, cancelled)?;
+        self.encoded
+            .set(self.encoded.get() + usize::from(rows.is_some()));
+        Ok(rows)
     }
 }
