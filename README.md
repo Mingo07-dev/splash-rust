@@ -5,11 +5,12 @@ LLM engine. Not affiliated with Splash or incoai.
 
 ## Status
 
-Early: `splash generate` runs one model (M6 Cyber, a Qwen4-35B-A3B GGUF) on the
-GPU, greedy or sampled, up to 524,288 tokens with the prompt. A DFlash2 draft
-speeds it up: greedy output stays the same, sampled output as likely as without.
-`splash serve` answers an OpenAI-compatible API with it (chat and text
-completions, whole or streamed, tool calls), one request at a time.
+Early: `splash generate` runs two models on the GPU, greedy or sampled: M6 Cyber
+(a Qwen4-35B-A3B GGUF), up to 524,288 tokens with the prompt, and Muse Glimmer
+1.5 30B, up to 131,072. A DFlash2 draft speeds each up: greedy output stays the
+same, sampled output as likely as without. `splash serve` answers an
+OpenAI-compatible API with them (chat and text completions, whole or streamed,
+tool calls; pictures with Muse Glimmer and its projector), one request at a time.
 
 ## Target hardware
 
