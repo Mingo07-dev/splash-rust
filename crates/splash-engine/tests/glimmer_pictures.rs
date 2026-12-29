@@ -199,29 +199,31 @@ fn a_prompt_goes_on_from_the_same_pictures_alone() {
     let got = read(&mut used, &next, &other, 0);
     assert_eq!(got, read(&mut new(), &next, &other, 0), "another picture");
 
-    // A client that leaves while the first of two is encoded.
+    // A client that leaves while the first of two is encoded, as it is again.
+    used.forget_prompt();
     used.resume_with_pictures(&two.prompt, two.pictures, Sampling::GREEDY, 0)
         .unwrap();
     let gone = || tower.has_encoded();
     assert!(used.feed_unless(&two.prompt, &gone).unwrap().is_empty());
     assert_eq!(tower.encoded(), 1, "a client that left");
     let got = read(&mut used, &exact.prompt, &exact.pictures, 0);
-    assert_eq!(got, first, "after a client that left");
+    assert_eq!(got, (first.0, 0), "after a client that left, seen before");
 
     // Its copy on the way ends inside the first picture.
     let span = pictures[0].offset..pictures[0].offset + pictures[0].grid.tokens() as usize;
     assert!(span.contains(&COPIED));
     let first = read(&mut used, &long, &pictures, 0);
-    assert_eq!(first.1, 2);
+    assert_eq!(first.1, 1, "the second was seen before");
     let got = read(&mut used, &long, &pictures, COPIED);
-    assert_eq!(got, first, "the same prompt");
+    assert_eq!(got, (first.0.clone(), 0), "the same prompt");
     let next = turn(&long, &first.0);
     let (_, encoded) = read(&mut used, &next, &pictures, long.len());
     assert_eq!(encoded, 0, "the next turn of the long one");
     let mut others = pictures.clone();
     others[1] = oracle.picture("uneven", pictures[1].offset);
     let got = read(&mut used, &long, &others, COPIED);
-    assert_eq!(got, read(&mut new(), &long, &others, 0), "another second");
+    let want = read(&mut new(), &long, &others, 0);
+    assert_eq!((got.0, got.1, want.1), (want.0, 1, 2), "another second");
     // The copy is no use with another first picture.
     others[0].digest[0] ^= 1;
     let held = used.resume_with_pictures(&long, others, Sampling::GREEDY, 0);

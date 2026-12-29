@@ -115,9 +115,11 @@ impl<'a, M: TargetModel> Sequence<'a, M> {
         self
     }
 
-    /// Has the next [`Self::resume`] begin with nothing.
+    /// Has the next [`Self::resume`] begin with nothing, and encode a picture
+    /// that a prompt before it had.
     pub fn forget_prompt(&mut self) {
         self.prefix.forget();
+        self.pictures.forget();
     }
 
     /// Makes the sequence ready for another `prompt`, whatever became of the
@@ -133,8 +135,8 @@ impl<'a, M: TargetModel> Sequence<'a, M> {
     /// As [`Self::resume`], for a `prompt` some of whose tokens the `pictures`
     /// stand in for, given in their order: the rest of it is fed in the same
     /// way. A picture is encoded when a step first reaches it, and not if it
-    /// lies in what the sequence holds. Pictures that the prompt cannot have
-    /// are refused before anything changes.
+    /// lies in what the sequence holds or was seen lately. Pictures that the
+    /// prompt cannot have are refused before anything changes.
     pub fn resume_with_pictures(
         &mut self,
         prompt: &[u32],

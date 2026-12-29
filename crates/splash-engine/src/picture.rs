@@ -1,5 +1,5 @@
-//! The pictures of a prompt: which of its tokens they stand for, and their rows
-//! for as long as its steps take them.
+//! The pictures of a prompt: which of its tokens they stand for, and their
+//! rows, also for a later prompt with the same picture.
 
 use std::collections::VecDeque;
 use std::ops::Range;
@@ -9,6 +9,9 @@ use splash_model::target::PictureRows;
 use splash_model::vision::{PatchGrid, VisionTower};
 use splash_model::{ModelError, Result};
 
+/// Bytes of rows that are kept: those of four of the largest pictures.
+const SEEN_ROOM: usize = 256 << 20;
+
 /// A picture of a prompt, whose rows stand for as many of its tokens as the
 /// grid has.
 #[derive(Clone, Debug)]
@@ -17,7 +20,8 @@ pub struct Picture {
     pub offset: usize,
     pub grid: PatchGrid,
     /// The same for the same grid and pixels alone: by it a prompt goes on from
-    /// one with the same picture and not from one with another.
+    /// one with the same picture and not from one with another, and a picture
+    /// seen before is not encoded again.
     pub digest: [u8; 16],
     /// Red, green and blue of the picture's rows from the top.
     pub pixels: Vec<u8>,
@@ -59,14 +63,54 @@ impl Picture {
     }
 }
 
+/// The rows of the pictures encoded last, by digest.
+struct Seen {
+    /// The one used last at the end.
+    rows: VecDeque<([u8; 16], Buffer)>,
+    room: usize,
+}
+
+impl Default for Seen {
+    fn default() -> Self {
+        Self::with_room(SEEN_ROOM)
+    }
+}
+
+impl Seen {
+    /// Room for `room` bytes, or for the last picture if it takes more.
+    fn with_room(room: usize) -> Self {
+        let rows = VecDeque::new();
+        Self { rows, room }
+    }
+
+    /// The rows of the picture `digest`, if they are still held.
+    fn rows(&mut self, digest: [u8; 16]) -> Option<Buffer> {
+        let at = self.rows.iter().position(|(held, _)| *held == digest)?;
+        let found = self.rows.remove(at)?;
+        let rows = found.1.clone();
+        self.rows.push_back(found);
+        Some(rows)
+    }
+
+    fn keep(&mut self, digest: [u8; 16], rows: Buffer) {
+        self.rows.push_back((digest, rows));
+        while self.rows.len() > 1 && self.bytes() > self.room {
+            self.rows.pop_front();
+        }
+    }
+
+    fn bytes(&self) -> usize {
+        self.rows.iter().map(|(_, rows)| rows.len()).sum()
+    }
+}
+
 /// The pictures of the prompt that a sequence reads.
 #[derive(Default)]
 pub(crate) struct Pictures<'a> {
     pub(crate) encoder: Option<&'a dyn Encoder>,
     /// Those with tokens to come, in their order.
     unread: VecDeque<Picture>,
-    /// The rows of the first of them, once a step has taken some.
-    encoded: Option<Buffer>,
+    seen: Seen,
 }
 
 impl Pictures<'_> {
@@ -90,9 +134,13 @@ impl Pictures<'_> {
     /// Takes the `pictures` of another prompt, of which `read` tokens need not
     /// be read.
     pub(crate) fn begin(&mut self, pictures: Vec<Picture>, read: usize) {
-        self.encoded = None;
         self.unread = pictures.into();
         self.unread.retain(|picture| picture.span().end > read);
+    }
+
+    /// Has the next prompt encode each of its pictures, as if none was seen.
+    pub(crate) fn forget(&mut self) {
+        self.seen = Seen::default();
     }
 
     /// Whether no token to come is a picture's.
@@ -115,11 +163,12 @@ impl Pictures<'_> {
             if span.start >= step.end {
                 break;
             }
-            let rows = match self.encoded.take() {
+            let rows = match self.seen.rows(picture.digest) {
                 Some(rows) => rows,
                 None if cancelled() => return Ok(None),
                 None => {
                     let rows = encoder.encode(device, picture)?;
+                    self.seen.keep(picture.digest, rows.clone());
                     if cancelled() {
                         return Ok(None);
                     }
@@ -134,7 +183,6 @@ impl Pictures<'_> {
                 rows: rows.view((part.start - span.start) * bytes, part.len() * bytes)?,
             });
             if span.end > step.end {
-                self.encoded = Some(rows);
                 break;
             }
             self.unread.pop_front();
@@ -210,7 +258,7 @@ mod tests {
         let whole = (300..308).collect();
         let rest = [(0, (202..208).collect()), (8, whole)];
         assert_eq!(parts(&mut pictures, 12..40), rest);
-        assert!(pictures.are_read() && pictures.encoded.is_none());
+        assert!(pictures.are_read());
         assert_eq!(*encoder.encoded.borrow(), [1, 2, 3]);
     }
 
@@ -225,7 +273,40 @@ mod tests {
         assert_eq!(parts(&mut pictures, 16..30), [(0, vec![206, 207])]);
         pictures.begin(vec![picture(2, 1), picture(10, 2)], 18);
         assert!(pictures.are_read());
-        assert_eq!(*encoder.encoded.borrow(), [2, 2]);
+        assert_eq!(*encoder.encoded.borrow(), [2]);
+    }
+
+    #[test]
+    fn a_picture_seen_before_is_not_encoded_again() {
+        let encoder = Numbering::default();
+        let mut pictures = pictures(&encoder);
+        pictures.begin(vec![picture(0, 1), picture(8, 2)], 0);
+        parts(&mut pictures, 0..16);
+        // In another prompt, elsewhere.
+        pictures.begin(vec![picture(3, 2)], 0);
+        assert_eq!(parts(&mut pictures, 0..11), [(3, (200..208).collect())]);
+        assert_eq!(*encoder.encoded.borrow(), [1, 2]);
+        // Unless what was seen is to be forgotten.
+        pictures.forget();
+        pictures.begin(vec![picture(3, 2)], 0);
+        parts(&mut pictures, 0..11);
+        assert_eq!(*encoder.encoded.borrow(), [1, 2, 2]);
+    }
+
+    #[test]
+    fn the_rows_seen_longest_ago_make_room_for_others() {
+        let device = Device::new().unwrap();
+        let rows = |values: usize| device.buffer_with(&vec![0u16; values]).unwrap();
+        let mut seen = Seen::with_room(40);
+        seen.keep([1; 16], rows(8));
+        seen.keep([2; 16], rows(8));
+        assert!(seen.rows([1; 16]).is_some());
+        seen.keep([3; 16], rows(8));
+        let held = |seen: &mut Seen, name: u8| seen.rows([name; 16]).is_some();
+        assert!(held(&mut seen, 1) && !held(&mut seen, 2) && held(&mut seen, 3));
+        // The last ones stay however many they are: their prompt still takes them.
+        seen.keep([4; 16], rows(100));
+        assert!(!held(&mut seen, 1) && !held(&mut seen, 3) && held(&mut seen, 4));
     }
 
     #[test]
@@ -239,12 +320,14 @@ mod tests {
         assert!(pictures.rows(&device, 0..20, &gone).unwrap().is_none());
         assert_eq!(*encoder.encoded.borrow(), [1]);
         // Nor is the step begun that a last picture was encoded for.
-        pictures.begin(vec![picture(2, 1)], 0);
+        pictures.begin(vec![picture(2, 3)], 0);
         encoder.encoded.borrow_mut().clear();
         assert!(pictures.rows(&device, 0..4, &gone).unwrap().is_none());
-        // A step without a new picture is not given up here.
-        pictures.begin(vec![picture(2, 1)], 0);
-        assert_eq!(parts(&mut pictures, 0..4), [(2, vec![100, 101])]);
+        // A step without a new picture is not given up here, and what was
+        // encoded for the client that left is of use to the next.
+        pictures.begin(vec![picture(2, 3)], 0);
+        assert_eq!(parts(&mut pictures, 0..4), [(2, vec![300, 301])]);
+        assert_eq!(*encoder.encoded.borrow(), [3]);
         assert!(pictures.rows(&device, 4..20, &gone).unwrap().is_some());
         // Another prompt has nothing of the one before.
         pictures.begin(Vec::new(), 0);
