@@ -1,9 +1,9 @@
 //! How fast a prompt goes into Muse Glimmer in steps of several sizes, and
 //! whether the logits after it are the same bits. The speed is a measurement:
 //! only the commands' success is checked, since it depends on the machine. On an
-//! M1 Max, steps of 2048, 1024 and 512 rows take in 107.4, 107.1 and 106.1
-//! tokens/s of a prompt of 8K tokens, 101.2, 100.8 and 100.0 of one of 32K, and
-//! each size rounds its own way: nearly every logit differs, by 0.22 at most.
+//! M1 Max, steps of 2048, 1024 and 512 rows take in 118.7, 118.1 and 116.8
+//! tokens/s of a prompt of 8K tokens, and each size rounds its own way: nearly
+//! every logit differs, by 0.22 at most.
 //!
 //! Run, with nothing else on the GPU: `SPLASH_RUST_GLIMMER_GGUF=<path> cargo
 //! test -p splash-model --release --test glimmer_prefill -- --ignored

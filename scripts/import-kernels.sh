@@ -3,7 +3,7 @@
 # headers into kernels/src/, keeping upstream's relative layout (the sources
 # include "metal/abi/..." and "metal/kernels/common/..."), and prepends a change
 # notice to each file: those of 1.8.2-m1, but for the few that Muse Glimmer's
-# vision tower takes from 1.9.1-m1.1. Needs reference/ from
+# vision tower takes from 1.9.1-m1.1, and the faster MMA tile of it. Needs reference/ from
 # scripts/fetch-reference.sh.
 # Re-running replaces only the files it copied: those rewritten here and our own
 # stay as they are.
@@ -14,6 +14,7 @@ dest="$root/kernels/src"
 dirs=(metal/abi metal/kernels/common metal/kernels/prefill metal/kernels/decode metal/kernels/shared)
 newer=(
   metal/abi/Vision.h
+  metal/kernels/common/gguf_mma_tile.h
   metal/kernels/shared/muse_glimmer_vision.metal
   metal/kernels/shared/vision_mma.metal
 )

@@ -1,5 +1,6 @@
-// splash-rust: copied unchanged from paperniuk/splash tag 1.8.2-m1
-// (9fbac1ee), runtime/metal/kernels/shared/gguf_linear_mma.metal. Apache-2.0; see NOTICE.
+// splash-rust: copied from paperniuk/splash tag 1.9.1-m1.1 (353ce8f3),
+// runtime/metal/kernels/shared/gguf_linear_mma.metal; changed: the parameters keep
+// the name they have in 1.8.2-m1's ABI (GgufPrefillParams). Apache-2.0; see NOTICE.
 // GGUF quantized GEMMs for Apple7/8 (M1/M2) on simdgroup MMAs (kernels/common/gguf_mma_tile.h): the bindings,
 // grids and outputs of the staged kernels of gguf_linear.metal, which run MPP matmul2d there. Decode tiles hold 8, 16
 // or 32 rows (and 24, for prefill chunks of 17 to 24 rows) in two simdgroups of 32 columns, each over its own stage;
@@ -99,7 +100,10 @@ GGUF_DECODE_MMA_FUSED(8) GGUF_DECODE_MMA_FUSED(16) GGUF_DECODE_MMA_FUSED(24) GGU
 #undef GGUF_SEGMENT
 
 // The prefill kernels: grid (64-row tiles of the chunk, column tiles of the segment), four simdgroups; the residual
-// and gate kernels read aux at buffer 5, the plain one binds none (as gguf_prefill_*).
+// and gate kernels read aux at buffer 5, the plain one binds none (as gguf_prefill_*). An element's offset is 32-bit
+// from the tile's first (its row is below 64): with a 64-bit address each, the 32 elements a lane stores set the
+// kernels' registers (89, against 79-85 in their K loops), and the 2048-row chunks of Q6_K 8192 x 256, whose K is 8
+// steps, ran 2.7% slower on an M1 Pro.
 template <class F, GgufEpilogue Ep, class Out = bfloat>
 inline void gguf_prefill_mma(device bfloat *input, device uchar *w0, device uchar *w1, device uchar *meta,
                              device Out *output, device bfloat *aux, constant GgufPrefillParams &p, uint2 group,
@@ -108,10 +112,13 @@ inline void gguf_prefill_mma(device bfloat *input, device uchar *w0, device ucha
   const uint stride = p.out_stride;
   const uint first = group.x * kPrefillRows, rows = p.rows > first ? p.rows - first : 0;
   const uint origin = group.y * GGUF_TILE_COLUMNS;
+  const ulong tile = ulong(first) * stride + p.out_offset + origin;
+  device Out *out = output + tile;
+  device bfloat *in = Ep == EpNone ? aux : aux + tile;
   prefill_tile<F>(input + ulong(first) * p.input_size, w0, w1, meta, p.input_size, origin, rows, stage, tl, simd_lane,
                   simd_group, [&](uint row, uint column, float v) {
-                    const ulong o = ulong(first + row) * stride + p.out_offset + origin + column;
-                    output[o] = gguf_epilogue<Ep, Out>(v, aux, o);
+                    const uint o = row * stride + column;
+                    out[o] = gguf_epilogue<Ep, Out>(v, in, o);
                   });
 }
 #define GGUF_PREFILL_MMA_BUFFERS(Out)                                                                              \
