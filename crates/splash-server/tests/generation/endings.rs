@@ -173,7 +173,7 @@ fn the_log_follows_each_request() {
         format!("Started · request 1 · {input} · effort none · thinking off")
     );
     assert!(lines[1].starts_with("TTFT of request 1: "), "{lines:?}");
-    let done = format!("Done · request 1 · {input} · output 4 · TTFT 0.0s · ");
+    let done = format!("Done · request 1 · {input} · output 5 · TTFT 0.0s · ");
     assert!(lines[2].starts_with(&done), "{lines:?}");
     assert!(lines[2].ends_with(" tok/s"), "{lines:?}");
     assert_eq!(lines[3], "Started · request 2 · input 3 · cached 7");

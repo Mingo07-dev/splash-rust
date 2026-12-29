@@ -80,7 +80,7 @@ fn a_chat_comes_in_chunks_of_one_answer() {
     assert_eq!(joined(&deltas, "reasoning_content"), "hm");
     assert_eq!(joined(&deltas, "content"), "Hello");
     assert_eq!(reason(&events), "stop");
-    assert_eq!(events.last().unwrap()["timings"]["predicted_n"], 10);
+    assert_eq!(events.last().unwrap()["timings"]["predicted_n"], 11);
 }
 
 #[test]

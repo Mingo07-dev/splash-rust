@@ -29,9 +29,10 @@ const TEXT: &str = "/v1/completions";
 const COUNT: u32 = 257;
 /// A prompt of eight steps, whose reading takes minutes.
 const LONG: usize = 16_384;
-/// More than the two steps of a prompt that may be under way, 20 s each, and
-/// much less than the whole of it.
-const TWO_STEPS: Duration = Duration::from_secs(60);
+/// For the next answer after a client left: more than the few command buffers
+/// that still run take, half a second each, and less than a prompt's step or a
+/// large picture, 17 s.
+const FREED: Duration = Duration::from_secs(10);
 /// From LLMBar's asking the process to end to its killing it.
 const LLMBAR_KILLS_AFTER: Duration = Duration::from_secs(20);
 
@@ -126,9 +127,7 @@ fn completes_as_splash_m1(served: &Served, streams: &Value, name: &str) {
     assert_eq!(choice["text"], stream["text"], "{name}");
     assert_eq!(choice["finish_reason"], stream["finish_reason"], "{name}");
     let count = |answer: &Value| answer["completion_tokens"].as_u64().expect("a count");
-    // splash-m1 counts the token that ends an answer too.
-    let ended = u64::from(choice["finish_reason"] == "stop");
-    assert_eq!(count(&answer["usage"]) + ended, count(stream), "{name}");
+    assert_eq!(count(&answer["usage"]), count(stream), "{name}");
 }
 
 /// Whole answers, whose reasoning stands apart or is left out.
@@ -229,7 +228,7 @@ fn a_client_that_leaves_frees_the_engine(served: &Served, long: &[u32]) {
     read_until(&mut stream, "\"reasoning_content\":\"");
     leaves(served, stream, Duration::from_secs(5));
     for stream in [true, false] {
-        leaves(served, begin_long(served, long, stream), TWO_STEPS);
+        leaves(served, begin_long(served, long, stream), FREED);
     }
 }
 

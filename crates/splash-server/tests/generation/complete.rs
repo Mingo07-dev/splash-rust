@@ -50,12 +50,12 @@ fn a_chat_answer_has_its_reasoning_apart() {
     );
     assert_eq!(
         answer["usage"],
-        json!({"prompt_tokens": prompt.len(), "completion_tokens": 11,
-               "total_tokens": prompt.len() + 11,
+        json!({"prompt_tokens": prompt.len(), "completion_tokens": 12,
+               "total_tokens": prompt.len() + 12,
                "prompt_tokens_details": {"cached_tokens": 5},
                "completion_tokens_details": {"reasoning_tokens": 2}})
     );
-    assert_eq!(answer["timings"]["predicted_n"], 11);
+    assert_eq!(answer["timings"]["predicted_n"], 12);
     let job = served.engine.job();
     assert_eq!(job.sampling, DEFAULTS);
     assert_eq!(job.max_tokens as usize, 4096 - prompt.len());

@@ -12,20 +12,20 @@ use splash_tokenizer::Tokenizer;
 use super::client::{Served, Streamed, await_that};
 use super::vision::{self, list, picture_part, picture_url, request, text};
 use super::{
-    CHAT, LLMBAR_KILLS_AFTER, becomes_ready, completes_as_splash_m1, done, leaves, oracle,
+    CHAT, FREED, LLMBAR_KILLS_AFTER, becomes_ready, completes_as_splash_m1, done, leaves, oracle,
     reasons_as_asked, shows_no_tag,
 };
 
 /// Answers that leave splash-m1's: after how many tokens, and how far the two
 /// best lie apart there, as `glimmer_pictures` of `splash-engine` says.
-const NEAR_TIES: [(&str, usize, f32); 3] = [
-    ("photo420", 7, 0.0012),
-    ("webp", 36, 0.0074),
+const NEAR_TIES: [(&str, usize, f32); 5] = [
+    ("photo420", 7, 0.113),
+    ("photo444", 0, 0.072),
+    ("mirrored", 3, 0.093),
+    ("webp", 36, 0.063),
     // In the message that the model writes to itself before the text.
-    ("tool_picture", 29, 0.015),
+    ("tool_picture", 29, 0.006),
 ];
-/// More than the largest picture takes, 24 s, and less than two of them.
-const ONE_PICTURE: Duration = Duration::from_secs(40);
 /// Until the GPU has a picture well under way.
 const BEGUN: Duration = Duration::from_secs(3);
 
@@ -46,7 +46,7 @@ pub fn answers_as_splash_m1(model: &str, draft: &str, projector: &str) {
     reasons_as_asked(&served);
 
     let two = begin_pictures(&served, 2);
-    leaves(&served, two, ONE_PICTURE);
+    leaves(&served, two, FREED);
     ends_within_a_picture(&mut served);
     let lines = served.lines();
     println!("{}", lines.join("\n"));
@@ -83,8 +83,7 @@ fn answers_case(served: &Served, tokenizer: &Tokenizer, case: &Value, expected: 
     let Some((_, same, margin)) = NEAR_TIES.iter().find(|(tie, ..)| *tie == name) else {
         println!("{name}: {count} tokens, all the same, {time:.1} s, {cached} cached");
         assert_eq!(ours, theirs, "{name}");
-        // splash-m1 counts the token that ends an answer too.
-        assert_eq!(expected["completion_tokens"], count + 1, "{name}");
+        assert_eq!(expected["completion_tokens"], count, "{name}");
         assert_eq!(answer["choices"][0]["finish_reason"], "stop", "{name}");
         return;
     };

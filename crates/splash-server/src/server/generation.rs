@@ -115,7 +115,11 @@ impl Run<'_> {
             match event {
                 Ok(Event::Started { cached_tokens }) => self.start(cached_tokens)?,
                 Ok(Event::Tokens(tokens)) => self.pass_on(&tokens)?,
-                Ok(Event::Finished(FinishReason::Stop)) => return Ok(End::Stop),
+                Ok(Event::Finished(FinishReason::Stop)) => {
+                    // The token that ends the answer was generated too.
+                    self.count(1);
+                    return Ok(End::Stop);
+                }
                 Ok(Event::Finished(FinishReason::Length)) => return Ok(End::Length),
                 Ok(Event::Failed(message)) => return Err(broken(message)),
                 Err(RecvTimeoutError::Timeout) => {}
@@ -143,15 +147,19 @@ impl Run<'_> {
 
     fn pass_on(&mut self, tokens: &[u32]) -> io::Result<()> {
         let read = self.reader.read(tokens);
-        if self.tally.add(read.tokens, Instant::now()) {
-            self.log(&log::first_token(self.number, &self.tally));
-        }
+        self.count(read.tokens);
         match &mut self.sink {
             Sink::Whole(message) => {
                 message.extend(read.deltas);
                 Ok(())
             }
             Sink::Stream { events, .. } => events.send(chunks(&self.answer, &read.deltas)),
+        }
+    }
+
+    fn count(&mut self, tokens: u32) {
+        if self.tally.add(tokens, Instant::now()) {
+            self.log(&log::first_token(self.number, &self.tally));
         }
     }
 

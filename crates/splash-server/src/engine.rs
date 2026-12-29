@@ -73,6 +73,7 @@ pub enum Event {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FinishReason {
+    /// At a token that ends an answer, which no event gave.
     Stop,
     Length,
 }
