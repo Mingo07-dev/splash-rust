@@ -284,6 +284,23 @@ impl<'a> TensorLoader<'a> {
 
     /// The rows of `parts` one after another, repacked into one projection.
     pub fn plane_parts(&self, parts: &[RowRange<'_>], columns: u32) -> Result<Planes> {
+        self.plane_parts_and_zeros(parts, columns, 0)
+    }
+
+    /// [`Self::plane_parts`], then as many outputs that are zero as fill the
+    /// last tile.
+    pub fn padded_plane_parts(&self, parts: &[RowRange<'_>], columns: u32) -> Result<Planes> {
+        let rows: u32 = parts.iter().map(|p| p.rows).sum();
+        let zeros = rows.next_multiple_of(TILE_ROWS) - rows;
+        self.plane_parts_and_zeros(parts, columns, zeros)
+    }
+
+    fn plane_parts_and_zeros(
+        &self,
+        parts: &[RowRange<'_>],
+        columns: u32,
+        zeros: u32,
+    ) -> Result<Planes> {
         let first = self.tensor(parts[0].tensor, parts[0].tensor_rows, columns)?;
         let format =
             QuantFormat::of(first.dtype).ok_or_else(|| unloadable(&first, "a projection"))?;
@@ -299,7 +316,10 @@ impl<'a> TensorLoader<'a> {
             .iter()
             .zip(parts)
             .flat_map(|(t, p)| stored_rows(t, p));
-        let rows = parts.iter().map(|p| p.rows).sum();
+        // Every block of zero bytes holds zeros.
+        let zero = vec![0; first.bytes.len() / parts[0].tensor_rows as usize];
+        let native = native.chain((0..zeros).map(|_| &zero[..]));
+        let rows = parts.iter().map(|p| p.rows).sum::<u32>() + zeros;
         Planes::of_rows(self.device, format, rows, columns, native, STAGED)
     }
 

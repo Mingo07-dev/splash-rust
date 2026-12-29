@@ -9,6 +9,7 @@ pub mod float;
 pub mod fractional;
 pub mod glimmer;
 mod metadata;
+pub mod nemochonk;
 pub mod ops;
 pub mod planes;
 pub mod quant;

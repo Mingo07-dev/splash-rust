@@ -36,12 +36,13 @@ pub struct QuantFormat {
 }
 
 #[rustfmt::skip]
-const FORMATS: [QuantFormat; 8] = [
+const FORMATS: [QuantFormat; 9] = [
     QuantFormat { id: 0,  dtype: Some(TensorType::Q4_K),   name: "q4k",   plane0: 16, plane1: 0, meta: 16, meta_groups: 8, register: true, sums: true, wide: false },
     QuantFormat { id: 2,  dtype: Some(TensorType::IQ4_NL), name: "iq4nl", plane0: 16, plane1: 0, meta: 2,  meta_groups: 1, register: true, sums: false, wide: false },
     QuantFormat { id: 3,  dtype: Some(TensorType::Q5_K),   name: "q5k",   plane0: 16, plane1: 4, meta: 16, meta_groups: 8, register: true, sums: true, wide: false },
     QuantFormat { id: 4,  dtype: Some(TensorType::Q6_K),   name: "q6k",   plane0: 16, plane1: 8, meta: 20, meta_groups: 8, register: true, sums: true, wide: false },
     QuantFormat { id: 6,  dtype: Some(TensorType::Q8_0),   name: "q80",   plane0: 32, plane1: 0, meta: 2,  meta_groups: 1, register: true, sums: false, wide: true },
+    QuantFormat { id: 9,  dtype: Some(TensorType::IQ3_XXS), name: "iq3xxs", plane0: 8, plane1: 4, meta: 2, meta_groups: 8, register: true, sums: false, wide: false },
     QuantFormat { id: 16, dtype: Some(TensorType::Q4_1),   name: "q41",   plane0: 16, plane1: 0, meta: 4,  meta_groups: 1, register: true, sums: true, wide: false },
     QuantFormat { id: 41, dtype: Some(TensorType::BF16),   name: "bf16",  plane0: 64, plane1: 0, meta: 4,  meta_groups: 8, register: true, sums: false, wide: false },
     QuantFormat { id: 42, dtype: Some(TensorType::F16),    name: "f16",   plane0: 64, plane1: 0, meta: 4,  meta_groups: 8, register: false, sums: false, wide: true },
@@ -175,6 +176,21 @@ mod tests {
                 meta: 64 * 20
             }
         );
+    }
+
+    #[test]
+    fn iq3_xxs_keeps_grid_indices_then_signs_and_scales() {
+        let iq3xxs = QuantFormat::of(TensorType::IQ3_XXS).unwrap();
+        // One tile of the 768 inputs of a NemoChonk expert.
+        assert_eq!(
+            iq3xxs.layout(64, 768),
+            PlaneLayout {
+                plane0: 64 * 24 * 8,
+                plane1: 64 * 24 * 4,
+                meta: 64 * 3 * 2
+            }
+        );
+        assert!(iq3xxs.register_takes(768));
     }
 
     #[test]

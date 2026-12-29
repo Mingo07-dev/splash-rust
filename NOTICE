@@ -5,6 +5,9 @@ This project is an unofficial Rust port of Splash by incoai
 (https://github.com/incoai/splash, Apache License 2.0) and of its Apple M1
 fork by paperniuk (https://github.com/paperniuk/splash). It is not affiliated
 with, endorsed by, or supported by Splash, incoai, or paperniuk.
+NemoChonk's kernels and graph come in part from iansltx's fork
+(https://github.com/iansltx/splash, Apache License 2.0), at commit bb82b06f,
+which is not affiliated with this project either.
 
 Files translated or copied from those projects carry a change notice naming
 the upstream file. Upstream has no NOTICE file at the pinned versions.

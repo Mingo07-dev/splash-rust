@@ -29,4 +29,8 @@
   `common/rms_epsilon.h`) and those of its draft that M6's lacks
   (`shared/draft_e5.metal`) are such files, written after those of 1.9.1-m1.1 on the
   1.8.2-m1 headers here: the newer headers would change M6's.
+- NemoChonk's kernels come from iansltx/splash (bb82b06f), a fork of upstream, or are
+  written after its: `abi/NemoChonk.h` as it is; `shared/{gdp,dsa_attention,wide_residual}.metal`
+  with the changes their notices name; `shared/nemo_moe.metal`, `abi/NemoMoe.h` and
+  `common/rms_inverse_at.h` new.
 - Requires the Xcode Metal toolchain (`xcrun -sdk macosx metal --version`).

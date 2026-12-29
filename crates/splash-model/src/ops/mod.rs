@@ -9,8 +9,10 @@ mod dense_attention;
 mod draft;
 mod embedding;
 mod gdn;
+mod gdp;
 mod hyper;
 mod indexer;
+mod latent_moe;
 mod linear;
 mod logits;
 mod moe;
@@ -19,9 +21,11 @@ mod normalization;
 mod rope;
 mod sampling;
 mod selector;
+mod sparse_attention;
 mod stream_norm;
 mod tree;
 mod vision;
+mod wide_residual;
 
 pub(crate) use attention::KvLayer;
 pub use attention::{
@@ -41,11 +45,13 @@ pub use draft::{
 };
 pub use embedding::{embed_iq4_nl, embed_q4_k, embed_q4_k_f32};
 pub use gdn::{GdnPrefillScratch, PACKED_STRIDE, gdn_decode, gdn_prefill};
+pub use gdp::{GdpScratch, gdp};
 pub use hyper::{FusedScratch, HyperMix, HyperOps, HyperScratch};
 pub use indexer::{
     SelectionScratch, indexer_commit, indexer_pool, indexer_project, indexer_project_pool,
     indexer_prompt, indexer_select, indexer_select_rows, prompt_score_rows,
 };
+pub use latent_moe::{LatentMoe, LatentMoeScratch};
 pub use linear::{
     Input, InputTable, LinearOps, LinearScratch, ScratchSize, Target, float_projection,
 };
@@ -61,11 +67,15 @@ pub use sampling::{
 pub use selector::{
     CANDIDATES, Columns, Lattice, PROPOSED, SELECTOR_RANK, SelectorScratch, draft_select,
 };
+pub use sparse_attention::{
+    SparseScratch, attend_keys, layer_norm_rows, select_keys, selects, store_keys,
+};
 pub use stream_norm::{
     ProjectionInput, StreamRows, add_residual, add_residual_and_norm, norm_stream, norm_tokens,
 };
 pub use tree::{Tree, path_rows};
 pub use vision::{HeadRows, attend_heads, merge_patches, patch_positions, patch_rows, turn_heads};
+pub use wide_residual::{WideRead, WideRows, WideWrite, clamped_square};
 
 use splash_metal::{Buffer, Dispatch, Grid, PipelineKey, Size3};
 

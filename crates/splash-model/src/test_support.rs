@@ -11,6 +11,7 @@ pub(crate) enum Entry {
     Text(&'static str),
     Floats(Vec<f32>),
     Bools(Vec<bool>),
+    Counts(Vec<i32>),
 }
 
 impl Entry {
@@ -28,6 +29,10 @@ impl Entry {
             Self::Bools(values) => {
                 let bytes = values.iter().map(|&value| u8::from(value));
                 (9, array(7, values.len(), bytes))
+            }
+            Self::Counts(values) => {
+                let bytes = values.iter().flat_map(|value| value.to_le_bytes());
+                (9, array(5, values.len(), bytes))
             }
         }
     }

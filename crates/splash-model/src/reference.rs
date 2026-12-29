@@ -4,20 +4,28 @@
 mod attention;
 mod draft;
 mod gdn;
+mod gdp;
 mod glimmer;
+mod latent_moe;
 mod moe;
 mod ple;
 mod sampling;
 mod selection;
+mod sparse_attention;
+mod wide_residual;
 
 pub use attention::{Attention, AttentionHistory};
 pub use draft::{Draft, DraftConv, DraftLayer, DraftRules};
 pub use gdn::{Gdn, GdnState};
+pub use gdp::{Gdp, GdpState};
 pub use glimmer::{GlimmerAttention, softcap};
+pub use latent_moe::{UngatedExpert, biased_routes};
 pub use moe::{Expert, moe_routes};
 pub use ple::Ple;
 pub use sampling::{distribution, draw, penalize, test_drawn};
 pub use selection::{block_list, block_scores, select_blocks};
+pub use sparse_attention::{SparseAttention, SparseKeys, best_scores, from_8_bits, in_8_bits};
+pub use wide_residual::{clamped_square, wide_read, wide_write};
 
 use crate::float::bf16_round;
 
