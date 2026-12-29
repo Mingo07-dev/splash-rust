@@ -7,7 +7,8 @@ are first copied into this repository.
 ## llama.cpp (https://github.com/ggml-org/llama.cpp)
 
 The IQ4_NL values (`KVALUES_IQ4NL`, ggml's `kvalues_iq4nl` in
-`ggml/src/ggml-common.h`) and the block layouts decoded in
+`ggml/src/ggml-common.h`), the IQ3_XXS grid (`IQ3XXS_GRID`, its `iq3xxs_grid`)
+and the block layouts decoded in
 `crates/splash-gguf/src/dequant.rs` follow ggml's `dequantize_row_*`
 (`ggml/src/ggml-quants.c`).
 

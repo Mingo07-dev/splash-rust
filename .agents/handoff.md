@@ -9,7 +9,7 @@ P9 (Muse Glimmer) is finished: the autopilot run `p9-glimmer` ended on 2026-12-2
 
 Order set by the user on 2026-12-29:
 
-1. P8, NemoChonk: draft plan `.agents/plans/2026-12-19-rust-port/p8-nemochonk.md`, notes in `.agents/autopilot/2026-12-27-nemochonk-choice/`; the decisions at the plan's end first.
+1. P8, NemoChonk, started: final plan `.agents/plans/2026-12-19-rust-port/p8-nemochonk.md` (decisions settled there, but for the drafts' download, asked at slice 5). Slices 0 (oracle) and 1 (tokenizer, template, IQ3_XXS on the CPU) are done; next is slice 2, from `runtime/model/NemoChonk.cpp` and `runtime/metal/kernels/shared/{gdp,dsa_attention,wide_residual}.metal` of iansltx's engine. Its paths: engine `~/models/engines/splash-iansltx-nemo`, model `~/models/nemochonk/r3-engine/`; `~/models/nemochonk/r3-libershift/` stays until slice 5 has decided on the draft. GPU jobs go through `.agents/plans/2026-12-19-rust-port/scripts/gpu.py`.
 2. The public release, so that others may help (`.agents/TODO.md`); pushing and `main` wait for the user's word (both branches are ahead of GitHub).
 3. Postponed: M6 on real use (branch `m6-moe-191`, notes in `.agents/plans/2026-12-29-m6-moe-191/`), Glimmer's optional work, P10 (faster kernels, sparsity). LLMBar has not started our server yet: its settings are the user's.
 

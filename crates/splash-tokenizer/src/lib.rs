@@ -18,8 +18,7 @@ pub use pretokenize::PreTokenizer;
 use std::collections::HashMap;
 
 use aho_corasick::{AhoCorasick, AhoCorasickBuilder, MatchKind};
-use fancy_regex::Regex;
-use pretokenize::split_pieces;
+use pretokenize::Splitter;
 use splash_gguf::{Metadata, Value};
 
 use bpe::Bpe;
@@ -69,7 +68,7 @@ pub struct Tokenizer {
     bpe: Bpe,
     added: AhoCorasick,
     added_ids: Vec<u32>,
-    regex: Regex,
+    splitter: Splitter,
     bytes: ByteLevel,
     special: SpecialTokens,
 }
@@ -89,8 +88,7 @@ impl Tokenizer {
         let bpe = Bpe::new(merges, &ids)?;
         check_special_ids(&special, &token_types)?;
         let (added, added_ids) = build_added(&tokens, &token_types)?;
-        let regex =
-            Regex::new(pre.pattern()).map_err(|error| TokenizerError::Regex(error.to_string()))?;
+        let splitter = Splitter::new(pre)?;
         Ok(Self {
             tokens,
             token_types,
@@ -99,7 +97,7 @@ impl Tokenizer {
             bpe,
             added,
             added_ids,
-            regex,
+            splitter,
             bytes,
             special,
         })
@@ -262,7 +260,7 @@ impl Tokenizer {
 
     /// Encodes one segment that holds no added token.
     fn encode_segment(&self, text: &str, out: &mut Vec<u32>) {
-        for piece in split_pieces(&self.regex, text) {
+        for piece in self.splitter.split(text) {
             self.encode_piece(piece, out);
         }
     }

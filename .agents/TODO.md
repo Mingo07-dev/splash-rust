@@ -6,7 +6,7 @@ Kept by people and agents together. One line per item; delete an item when it is
 
 Things the user asked to keep for later.
 
-- [ ] 2026-12-29 — P8, NemoChonk Nano (objective 2; next, user 2026-12-29): draft plan `p8-nemochonk.md`; its oracle is iansltx's engine, as neither upstream nor the M1 fork has the model; open decisions at its end
+- [ ] 2026-12-29 — P8, NemoChonk Nano (objective 2; user 2026-12-29), in progress: plan `p8-nemochonk.md`, slices 0 and 1 done, next slice 2 (GDP, DSA, MoE, full stack); ask before downloading the DFlash2 drafts (slice 5)
 - [ ] 2026-12-29 — Public release, after P8 (user), so that others may help: README (what works, speeds, how to get models and start), CONTRIBUTING, issue templates, CI without a model, a first version and tag, `main` fast-forwarded and pushed
 - [ ] 2026-12-20 — P10: evaluate faster M1 kernels and training-free activation sparsity (TEAL-like: calibrated per-tensor thresholds, sparse matvec skipping near-zero activations), one or both; they stack. Glimmer first (dense, bandwidth-bound: PR #186 got ~22 tok/s vs ~23 bound without draft)
 
