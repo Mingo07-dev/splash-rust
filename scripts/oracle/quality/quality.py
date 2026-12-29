@@ -2,9 +2,9 @@
 """Compare the answers of ``splash serve`` with splash-m1's: coding, maths, tool calls, refusals.
 
 ``ask`` puts the set to one server (ours, or splash-m1: behind LLMBar for M6, started and stopped
-here for Muse Glimmer, whose variables ``family.py`` names) and keeps its answers in
-``testdata/oracle/quality/<label>/``; run again it asks only what is missing. ``compare`` checks
-two sets of answers and prints the comparison. ``packet`` and ``marks`` do the same for the briefs
+here for Muse Glimmer, as iansltx's engine for NemoChonk; ``family.py`` names their variables)
+and keeps its answers in ``testdata/oracle/quality/<label>/``; run again it asks only what is
+missing. ``compare`` checks two sets of answers and prints the comparison. ``packet`` and ``marks`` do the same for the briefs
 that a blind judge reads. One server in memory at a time, on AC power. Standard library only.
 
 Usage: python3 -I scripts/oracle/quality/quality.py ask ours --port 8091 --model qwen4-m6
@@ -126,8 +126,8 @@ def main() -> None:
     commands = parser.add_subparsers(dest="command", required=True)
     asking = commands.add_parser("ask")
     asking.add_argument("label")
-    family.add_arguments(asking)
-    asking.add_argument("--m1", "--llmbar", action="store_true", help="splash-m1: LLMBar's, or Glimmer's run here")
+    family.add_arguments(asking, dumps=False)
+    asking.add_argument("--m1", "--llmbar", action="store_true", help="splash-m1: LLMBar's, or Glimmer's run here; NemoChonk's own engine")
     asking.add_argument("--briefs", action="store_true", help="the judged briefs, thinking, not the set")
     asking.add_argument("--only", nargs="+", metavar="ITEM", help="the ids of the items to ask, not all")
     asking.add_argument("--seeds", type=int, nargs="+", default=SEEDS)

@@ -6,7 +6,9 @@ its own and stops it at the end. Its files are named by three variables:
 ``SPLASH_RUST_GLIMMER_GGUF``, ``SPLASH_RUST_GLIMMER_DRAFT`` (a folder) and
 ``SPLASH_RUST_M1_191``, the folder that holds the unpacked 1.9.1-m1.1 release (its ``home``
 is made there); a fourth, ``SPLASH_RUST_GLIMMER_MMPROJ``, names the vision projector, for the
-dumps that send pictures.
+dumps that send pictures. NemoChonk is run by iansltx's engine alone: its folder, built, is in
+``SPLASH_RUST_NEMO_ENGINE`` and the model in ``SPLASH_RUST_NEMO_GGUF``; ``serve`` starts it too,
+while its references are ``dump_nemo.py``'s.
 """
 
 from __future__ import annotations
@@ -40,8 +42,8 @@ class Family:
     name: str
     # Folder of its references; the haystack of the long ones is shared.
     directory: Path
-    # The pin its teacher-logits tool is built from.
-    pin: str
+    # The pin its teacher-logits tool is built from, if it has one.
+    pin: str | None
     port: int
     model: str
     gguf_variable: str
@@ -97,12 +99,18 @@ FAMILIES = {
         {"current_date": "2026-12-27"},
         (" to=self", "<|message|>"),
     ),
+    "nemochonk": Family(
+        "nemochonk", ORACLE / "nemo", None, 8095, "local/nemochonk", "SPLASH_RUST_NEMO_GGUF", 0
+    ),
 }
 
 
-def add_arguments(parser: argparse.ArgumentParser) -> None:
-    """The options that say which server is asked."""
-    parser.add_argument("--family", choices=sorted(FAMILIES), default="m6")
+def add_arguments(parser: argparse.ArgumentParser, dumps: bool = True) -> None:
+    """The options that say which server is asked.
+
+    One that ``dumps`` references is not for a family with a dump of its own."""
+    known = [name for name, family in FAMILIES.items() if family.pin or not dumps]
+    parser.add_argument("--family", choices=sorted(known), default="m6")
     parser.add_argument("--port", type=int, help="default: the family's")
     parser.add_argument("--model", type=str, help="default: the family's")
 
@@ -159,17 +167,23 @@ def serve(family: Family, args: argparse.Namespace, pictures: bool = False) -> I
         yield json.loads(SETTINGS.read_text())["apiKey"]
         return
     require_no_model()
-    folder = _folder_191()
-    release = folder / RELEASE_191
+    if family.name == "nemochonk":
+        folder = _variable("SPLASH_RUST_NEMO_ENGINE")
+        launcher = [folder / ".venv" / "bin" / "python3", "-u", folder / "install" / "launcher.py"]
+        # As ours when a request names no effort; the engine would think at the least.
+        parts = ["--language-only", "--default-reasoning-effort", "high"]
+    else:
+        folder = _folder_191()
+        release = folder / RELEASE_191
+        launcher = [release / "python" / "bin" / "python3", "-u", release / "install" / "launcher.py"]
+        eyes = ["--mmproj", _variable("SPLASH_RUST_GLIMMER_MMPROJ")] if pictures else ["--language-only"]
+        parts = ["--draft-model", _variable("SPLASH_RUST_GLIMMER_DRAFT"), *eyes]
     home = folder / "home"
     home.mkdir(exist_ok=True)
-    eyes = ["--mmproj", _variable("SPLASH_RUST_GLIMMER_MMPROJ")] if pictures else ["--language-only"]
     command = [
-        release / "python" / "bin" / "python3", "-u", release / "install" / "launcher.py",
-        "serve", "--model", family.model, "--served-model-name", args.model,
-        "--model-dir", _variable(family.gguf_variable),
-        "--draft-model", _variable("SPLASH_RUST_GLIMMER_DRAFT"),
-        *eyes, "--offline", "--disable-ane", "--max-context", "128K",
+        *launcher, "serve", "--model", family.model, "--served-model-name", args.model,
+        "--model-dir", _variable(family.gguf_variable), *parts,
+        "--offline", "--disable-ane", "--max-context", "128K",
         "--max-cache-disk", "0", "--verify-rows", "all", "--kv-format", "bf16",
         "--port", str(args.port),
     ]  # fmt: skip

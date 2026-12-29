@@ -4,7 +4,9 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -14,9 +16,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import family
 
 
-def _arguments(*command: str) -> argparse.Namespace:
-    parser = argparse.ArgumentParser()
-    family.add_arguments(parser)
+def _arguments(*command: str, dumps: bool = True) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(exit_on_error=False)
+    family.add_arguments(parser, dumps)
     return parser.parse_args(command)
 
 
@@ -36,7 +38,33 @@ class FamilyTest(unittest.TestCase):
         self.assertIn("paperniuk-splash-1.9.1-m1.1", chosen.tool.parts)
 
     def test_a_model_draws_among_as_many_tokens_as_it_was_made_for(self) -> None:
-        self.assertEqual([family.FAMILIES[name].top_k for name in ("m6", "glimmer")], [20, 64])
+        self.assertEqual([family.FAMILIES[name].top_k for name in ("m6", "glimmer", "nemochonk")], [20, 64, 0])
+
+    def test_nemochonk_is_served_by_the_engine_of_its_own(self) -> None:
+        started = []
+
+        def start(command: list[str], **_: object) -> mock.Mock:
+            started.extend(command)
+            return mock.Mock()
+
+        args = _arguments("--family", "nemochonk", dumps=False)
+        chosen = family.resolve(args)
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            mock.patch.object(family, "_variable", lambda name: Path(folder)),
+            mock.patch.object(family, "require_no_model"),
+            mock.patch.object(family, "_wait_until_ready"),
+            mock.patch.object(family, "_stop"),
+            mock.patch.object(family.subprocess, "Popen", side_effect=start),
+            family.serve(dataclasses.replace(chosen, directory=Path(folder)), args),
+        ):
+            self.assertEqual(started[0], f"{folder}/.venv/bin/python3")
+            self.assertIn("--language-only", started)
+            self.assertNotIn("--draft-model", started)
+
+    def test_no_dump_of_the_others_writes_over_nemochonks(self) -> None:
+        with self.assertRaises(argparse.ArgumentError):
+            _arguments("--family", "nemochonk")
 
     def test_the_key_of_llmbar_is_read_and_its_server_left_alone(self) -> None:
         settings = mock.Mock(read_text=lambda: '{"apiKey": "a-dummy"}')

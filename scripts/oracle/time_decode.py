@@ -9,9 +9,10 @@ text to the last. A short request goes first: it starts LLMBar's model. The
 read from its settings at run time and never printed or stored. Needs only the standard library.
 
 ``--long`` times the prompts of ``dump_long.py`` and ``dump_use.py`` instead. With ``--family
-glimmer`` it starts splash-m1 1.9.1-m1.1 on Muse Glimmer itself (``family.py``) and stops it.
+glimmer`` it starts splash-m1 1.9.1-m1.1 on Muse Glimmer itself (``family.py``) and stops it, with
+``--family nemochonk`` iansltx's engine on NemoChonk.
 
-Usage: python3 -I scripts/oracle/time_decode.py [--family m6|glimmer] [--port PORT]
+Usage: python3 -I scripts/oracle/time_decode.py [--family m6|glimmer|nemochonk] [--port PORT]
        [--model NAME] [--eos] [--long]
 """
 
@@ -86,7 +87,7 @@ def _long(directory: Path) -> list[tuple[str, list[int]]]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    families.add_arguments(parser)
+    families.add_arguments(parser, dumps=False)
     parser.add_argument("--eos", action="store_true", help="stop at an end of text")
     parser.add_argument("--long", action="store_true", help="the long prompts")
     args = parser.parse_args()
