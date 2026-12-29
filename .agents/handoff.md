@@ -7,9 +7,13 @@
 
 P9 (Muse Glimmer) is finished: the autopilot run `p9-glimmer` ended on 2026-12-29 with all six checks of its plan met (`.agents/autopilot/2026-12-27-p9-glimmer/report.md`: evidence, decisions, parked questions, cleanup that waits for the user's yes).
 
-1. The user's part: the parked questions in the report; pushing (`dev` and `main` are ahead of GitHub; `main` waits to be fast-forwarded to `dev`); LLMBar started with our server.
-2. M6 on real use: 89.1 tok/s against 91.8 of splash-m1 1.9.1-m1.1; the lead is in `.agents/TODO.md` (its MoE kernels).
-3. Then P8 (NemoChonk; notes in `.agents/autopilot/2026-12-27-nemochonk-choice/`) or P10 (faster kernels, sparsity).
+Order set by the user on 2026-12-29:
+
+1. P8, NemoChonk: draft plan `.agents/plans/2026-12-19-rust-port/p8-nemochonk.md`, notes in `.agents/autopilot/2026-12-27-nemochonk-choice/`; the decisions at the plan's end first.
+2. The public release, so that others may help (`.agents/TODO.md`); pushing and `main` wait for the user's word (both branches are ahead of GitHub).
+3. Postponed: M6 on real use (branch `m6-moe-191`, notes in `.agents/plans/2026-12-29-m6-moe-191/`), Glimmer's optional work, P10 (faster kernels, sparsity). LLMBar has not started our server yet: its settings are the user's.
+
+Done on 2026-12-29 after P9: `completion_tokens` counts the token that ends an answer, as splash-m1's; a prompt or picture given up frees the GPU within a few command buffers (`Device::start_unless`).
 
 To know: this Mac has 24 GPU cores; one model in memory at a time; the GPU slows by about 12 % after 15-20 s of load; the user wants 15-minute rests between long GPU jobs; the tests' environment variables are in `AGENTS.md`, the paths of the models in `~/models/glimmer/` and `~/models/qwen4-m6/`, splash-m1 1.9.1 in `~/models/engines/splash-m1-1.9.1-m1.1`.
 
