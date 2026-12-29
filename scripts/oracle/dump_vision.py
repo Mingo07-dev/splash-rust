@@ -20,6 +20,10 @@ memory) and asks it the questions about the pictures, at temperature 0. It write
 - ``answers.json``: each case's answer, its ids and whether a second run gave it too;
 - ``errors.json``: the status and message of each request the server refuses.
 
+``times`` asks for the first token after pictures of 77 to 4,096 tokens, a new prompt each time,
+and prints how long it took: of splash-m1, or of the running server that ``--port`` and
+``--model`` name.
+
 A message of ``prompts.json`` names a picture as ``{"picture": <name>}`` among its parts.
 """
 
@@ -34,6 +38,7 @@ import random
 import secrets
 import struct
 import sys
+import time
 import urllib.error
 import urllib.request
 import warnings
@@ -46,6 +51,7 @@ import family
 GLIMMER = family.FAMILIES["glimmer"]
 OUT = GLIMMER.directory / "vision"
 SHAPES = 5000
+TIMED = ["", "grey", "photo420", "over"]
 BUDGETS = [65_536, 262_144, 1_048_576, 4_194_304]
 
 
@@ -199,10 +205,10 @@ class Asker:
         body = {"messages": messages, "chat_template_kwargs": thinks}
         return body | ({"tools": case["tools"]} if "tools" in case else {})
 
-    def answer(self, body: dict) -> dict:
+    def answer(self, body: dict, count: int = 128) -> dict:
         asked = body | {
             "model": self.model,
-            "max_tokens": 128,
+            "max_tokens": count,
             "temperature": 0,
             "cache_salt": secrets.token_hex(16),
         }
@@ -340,16 +346,43 @@ def dump_answers() -> None:
     print(f"{len(answers)} answers, {sum(one['repeats'] for one in answers)} repeat; {len(errors)} errors")
 
 
-PARTS = {"pixels": dump_pixels, "answers": dump_answers}
+def time_first_tokens(asker: Asker) -> None:
+    known = json.loads((OUT / "cases.json").read_text())["pictures"]
+    files = {case["name"]: case["file"] for case in known}
+    # The first is not counted: a server's first answer takes longer.
+    for name in ["grey", *TIMED, *TIMED]:
+        asked = question([name] if name else [], "What is this?")
+        body = asker.chat({"messages": [asked]}, files)
+        begun = time.monotonic()
+        usage = asker.answer(body, 1)["usage"]
+        taken = time.monotonic() - begun
+        print(f"{name or 'no picture'}: prompt {usage['prompt_tokens']}, {taken:.2f} s", flush=True)
+
+
+def dump_times(args: argparse.Namespace) -> None:
+    if args.port:
+        return time_first_tokens(Asker(args.port, args.model, "none"))
+    args = argparse.Namespace(port=GLIMMER.port, model=GLIMMER.model)
+    with family.serve(GLIMMER, args, pictures=True) as key:
+        time_first_tokens(Asker(args.port, args.model, key))
+
+
+PARTS = {
+    "pixels": lambda _: dump_pixels(),
+    "answers": lambda _: dump_answers(),
+    "times": dump_times,
+}
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("part", choices=PARTS)
-    part = parser.parse_args().part
+    parser.add_argument("--port", type=int, help="of a running server, for times")
+    parser.add_argument("--model", help="its model's name")
+    args = parser.parse_args()
     # Pillow warns of large pictures that the cases hold on purpose.
     warnings.simplefilter("ignore")
-    PARTS[part]()
+    PARTS[args.part](args)
 
 
 if __name__ == "__main__":
