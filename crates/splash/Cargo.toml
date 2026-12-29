@@ -13,6 +13,7 @@ workspace = true
 libc = "0.2"
 splash-engine = { version = "0.0.1", path = "../splash-engine" }
 splash-gguf = { version = "0.0.1", path = "../splash-gguf" }
+splash-image = { version = "0.0.1", path = "../splash-image" }
 splash-metal = { version = "0.0.1", path = "../splash-metal" }
 splash-model = { version = "0.0.1", path = "../splash-model" }
 splash-server = { version = "0.0.1", path = "../splash-server" }
@@ -20,4 +21,3 @@ splash-tokenizer = { version = "0.0.1", path = "../splash-tokenizer" }
 
 [dev-dependencies]
 serde_json = "1"
-splash-image = { version = "0.0.1", path = "../splash-image" }

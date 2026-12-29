@@ -18,6 +18,7 @@ use splash_metal::Device;
 use splash_model::ModelError;
 use splash_model::draft::Draft;
 use splash_model::target::TargetModel;
+use splash_model::vision::VisionTower;
 use splash_server::{Chat, ChatFormat, Config, Log, Server};
 use splash_tokenizer::{ChatTemplate, Tokenizer};
 
@@ -27,6 +28,13 @@ use signals::EndSignals;
 use worker::{Inbox, Worker};
 
 use crate::load::{self, Family};
+
+#[derive(Clone, Copy)]
+struct Files<'a> {
+    model: &'a GgufFile,
+    /// Of the vision tower, if the model sees pictures.
+    projector: Option<&'a GgufFile>,
+}
 
 /// How long the running job may take to stop, as LLMBar kills the process after
 /// 20 s. It ends between two steps of the GPU, of which a prompt has two under
@@ -45,26 +53,39 @@ fn stop_patience(format: ChatFormat) -> Duration {
 pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     // First of all, as it holds only for threads started later.
     let signals = EndSignals::hold()?;
-    let file = GgufFile::open(&options.model)?;
-    match Family::of(&file)? {
-        Family::Qwen4 => serve(options, signals, &file, ChatFormat::Qwen4, load::qwen4),
-        Family::Glimmer => serve(options, signals, &file, ChatFormat::Glimmer, load::glimmer),
+    let model = GgufFile::open(&options.model)?;
+    let family = Family::of(&model)?;
+    let projector = match family {
+        Family::Qwen4 => None,
+        Family::Glimmer => options.projector.as_ref(),
+    };
+    let projector = projector.map(GgufFile::open).transpose();
+    let projector = projector.map_err(|err| format!("--mmproj: {err}"))?;
+    let files = Files {
+        model: &model,
+        projector: projector.as_ref(),
+    };
+    match family {
+        Family::Qwen4 => serve(options, signals, files, ChatFormat::Qwen4, load::qwen4),
+        Family::Glimmer => serve(options, signals, files, ChatFormat::Glimmer, load::glimmer),
     }
 }
 
-/// Listens at once, and answers with the model in `file` once `load` has read
-/// it.
+/// Listens at once, and answers with the model once `load` has read it.
 fn serve<'a, M: TargetModel>(
     options: &Options,
     signals: EndSignals,
-    file: &'a GgufFile,
+    files: Files<'a>,
     format: ChatFormat,
     load: impl FnOnce(&Device, &'a GgufFile, Option<&str>) -> Result<(M, Option<Draft>), ModelError>,
 ) -> Result<(), Box<dyn Error>> {
-    let metadata = &file.header().metadata;
+    let metadata = &files.model.header().metadata;
     let tokenizer = Tokenizer::from_metadata(metadata)?;
     let template = ChatTemplate::from_metadata(metadata)?;
-    let chat = Chat::new(format, tokenizer, template);
+    let mut chat = Chat::new(format, tokenizer, template);
+    if files.projector.is_some() {
+        chat = chat.with_pictures(options.pictures)?;
+    }
 
     let (worker, inbox) = worker::channel(options.context);
     let worker = Arc::new(worker);
@@ -72,9 +93,10 @@ fn serve<'a, M: TargetModel>(
     // Before the model is loaded: clients ask whether it is.
     let server = Server::bind(config(options), chat, worker.clone(), log.clone())?;
     let address = server.local_addr();
-    let ready = ready_line(options, &address.to_string());
+    let sees = files.projector.is_some();
+    let ready = ready_line(options, sees, &address.to_string());
     log.line(&format!("Loading · model {}", options.served_name));
-    if options.projector {
+    if options.projector.is_some() && !sees {
         log.line("--mmproj is ignored: this server takes no images");
     }
     if open_to_all(options, address) {
@@ -82,15 +104,16 @@ fn serve<'a, M: TargetModel>(
     }
     thread::spawn(move || server.serve());
     let stop_log = log.clone();
-    thread::spawn(move || end_when_asked(&signals, &worker, stop_patience(format), &stop_log));
+    let patience = stop_patience(format);
+    thread::spawn(move || end_when_asked(&signals, &worker, patience, &stop_log));
     let loaded = || log.line(&ready);
-    work(options, file, load, inbox, loaded)
+    work(options, files, load, inbox, loaded)
 }
 
 /// Loads the model with `load`, says it is `loaded` and answers jobs with it.
 fn work<'a, M: TargetModel>(
     options: &Options,
-    file: &'a GgufFile,
+    files: Files<'a>,
     load: impl FnOnce(&Device, &'a GgufFile, Option<&str>) -> Result<(M, Option<Draft>), ModelError>,
     inbox: Inbox,
     loaded: impl FnOnce(),
@@ -100,12 +123,17 @@ fn work<'a, M: TargetModel>(
         return Err(format!("--max-context {context} exceeds {most}").into());
     }
     let device = Device::new()?;
-    let (model, draft) = load(&device, file, options.draft.as_deref())?;
+    let (model, draft) = load(&device, files.model, options.draft.as_deref())?;
+    let tower = files.projector.map(|file| VisionTower::load(&device, file));
+    let tower = tower.transpose()?;
     let mut sequence = Sequence::new(&device, &model, context)?;
     if let Some(draft) = &draft {
         sequence = sequence.with_draft(draft)?;
     }
-    decoder::warm_up(&mut sequence)?;
+    if let Some(tower) = &tower {
+        sequence = sequence.with_encoder(tower);
+    }
+    decoder::warm_up(&mut sequence, tower.is_some())?;
     loaded();
     inbox.work(&mut sequence);
     Ok(())
@@ -133,13 +161,15 @@ fn open_to_all(options: &Options, address: SocketAddr) -> bool {
     options.api_key.is_none() && !address.ip().is_loopback()
 }
 
-fn ready_line(options: &Options, address: &str) -> String {
+/// As upstream's, which names what a server is without: whether it `sees`.
+fn ready_line(options: &Options, sees: bool, address: &str) -> String {
     let context = match options.context {
         tokens if tokens.is_multiple_of(1024) => format!("{}K", tokens / 1024),
         tokens => tokens.to_string(),
     };
     let name = &options.served_name;
-    format!("Ready · {name} · context {context} · text only · http://{address}")
+    let without = if sees { "" } else { " · text only" };
+    format!("Ready · {name} · context {context}{without} · http://{address}")
 }
 
 #[cfg(test)]
@@ -162,15 +192,17 @@ mod tests {
 
     #[test]
     fn the_ready_line_tells_what_is_served_and_where() {
-        let line = |context| {
+        let line = |context, sees| {
             let args = ["--model-dir", "m", "--port", "1", "--model", "m6"];
             let context = ["--max-context", context];
             let args = args.iter().chain(&context).map(|arg| (*arg).to_owned());
-            ready_line(&Options::parse(args).unwrap(), "127.0.0.1:8081")
+            ready_line(&Options::parse(args).unwrap(), sees, "127.0.0.1:8081")
         };
         let want = "Ready · m6 · context 128K · text only · http://127.0.0.1:8081";
-        assert_eq!(line("131072"), want);
+        assert_eq!(line("131072", false), want);
+        let want = "Ready · m6 · context 128K · http://127.0.0.1:8081";
+        assert_eq!(line("131072", true), want);
         let want = "Ready · m6 · context 5000 · text only · http://127.0.0.1:8081";
-        assert_eq!(line("5000"), want);
+        assert_eq!(line("5000", false), want);
     }
 }

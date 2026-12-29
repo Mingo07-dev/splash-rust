@@ -11,14 +11,14 @@ use common::{Failure, fail, model_without_tensors};
 
 /// Nobody may see it again.
 const KEY: &str = "the-key-of-this-test";
+const NO_FILE: &str = "/no/such/projector";
 
 /// Serves the file `model` as LLMBar would, with `more` options.
 fn fail_to_serve(model: &str, more: &[&str]) -> Failure {
     let mut command = Command::new(env!("CARGO_BIN_EXE_splash"));
     command
         .args(["serve", "--model", "local/m6", "--model-dir", model])
-        .args(["--mmproj", "/no/such/projector", "--offline"])
-        .args(["--max-cache-disk", "0", "--verify-rows", "all"])
+        .args(["--offline", "--max-cache-disk", "0", "--verify-rows", "all"])
         .args(["--kv-format", "bf16", "--host", "127.0.0.1", "--port", "0"])
         .args(["--api-key", KEY, "--served-model-name", "m6"])
         .args(more);
@@ -37,7 +37,7 @@ fn a_file_that_is_no_model_is_an_error() {
 #[test]
 fn a_model_that_does_not_load_ends_the_process() {
     let path = model_without_tensors("qwen4exp", "no-tensors");
-    let Failure { stdout, .. } = fail_to_serve(&path, &[]);
+    let Failure { stdout, .. } = fail_to_serve(&path, &["--mmproj", NO_FILE]);
     let lines: Vec<&str> = stdout
         .lines()
         .map(|line| line.split_once(' ').expect("a time").1)
@@ -64,6 +64,27 @@ fn both_families_are_served_with_or_without_a_draft() {
             assert!(!stderr.contains("not supported"), "{stderr}");
         }
     }
+}
+
+/// Before anything is loaded, or a client told to wait.
+#[test]
+fn a_projector_that_cannot_serve_is_an_error() {
+    let model = model_without_tensors("muse-glimmer", "blind");
+    for (projector, error) in [
+        (NO_FILE, "error: --mmproj: "),
+        // It opens, but the pictures of the model have no tokens.
+        (
+            &model,
+            "error: the model's vocabulary has no tokens for pictures\n",
+        ),
+    ] {
+        let failure = fail_to_serve(&model, &["--mmproj", projector]);
+        assert_eq!(failure.stdout, "");
+        assert!(failure.stderr.starts_with(error), "{}", failure.stderr);
+    }
+    let blind = ["--mmproj", NO_FILE, "--language-only"];
+    let Failure { stdout, stderr } = fail_to_serve(&model, &blind);
+    assert!(stdout.contains("Loading · model m6"), "{stdout}{stderr}");
 }
 
 #[test]

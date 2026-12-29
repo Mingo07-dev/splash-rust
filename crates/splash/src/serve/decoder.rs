@@ -14,6 +14,8 @@ use crate::load::random_seed;
 
 /// Tokens read, and then written, before the server is ready.
 const WARM_UP: u32 = 64;
+/// Patches of the picture then seen, each way.
+const WARM_UP_PATCHES: u32 = 4;
 
 impl<M: TargetModel> Decoder for Sequence<'_, M> {
     type Error = ModelError;
@@ -46,15 +48,31 @@ impl<M: TargetModel> Decoder for Sequence<'_, M> {
 }
 
 /// Has the GPU take in the weights and build its programs, which would else
-/// keep the first client waiting for seconds.
-pub fn warm_up<M: TargetModel>(sequence: &mut Sequence<'_, M>) -> Result<(), ModelError> {
+/// keep the first client waiting for seconds: those of its pictures too, if it
+/// `sees` any.
+pub fn warm_up<M: TargetModel>(
+    sequence: &mut Sequence<'_, M>,
+    sees: bool,
+) -> Result<(), ModelError> {
     let prompt: Vec<u32> = (0..WARM_UP).collect();
-    sequence.resume(&prompt, sampling::Sampling::GREEDY, 0)?;
+    let pictures = sees.then(black).transpose()?.into_iter().collect();
+    sequence.resume_with_pictures(&prompt, pictures, sampling::Sampling::GREEDY, 0)?;
     let feed = |tokens: &[u32]| sequence.feed(tokens);
     generate(&prompt, WARM_UP as usize, &[], feed, |_| {
         ControlFlow::Continue(())
     })?;
     Ok(())
+}
+
+/// A small picture for the first tokens of a prompt.
+fn black() -> Result<Picture, ModelError> {
+    let grid = PatchGrid::new(WARM_UP_PATCHES, WARM_UP_PATCHES)?;
+    Ok(Picture {
+        offset: 0,
+        grid,
+        digest: [0; 16],
+        pixels: vec![0; grid.pixel_bytes()],
+    })
 }
 
 fn of_the_engine(picture: splash_server::Picture) -> Result<Picture, ModelError> {

@@ -48,9 +48,13 @@ fn usage() -> &'static str {
      --host <address>        Where to listen (default 127.0.0.1)\n  \
      --port <n>              On which port\n  \
      --api-key <key>         What clients must send (default: nothing)\n  \
-     --mmproj <path>         Taken but ignored: no images\n  \
-     --language-only, --offline, --max-cache-disk 0, --verify-rows all,\n  \
-     --kv-format bf16        Taken as they are: it does nothing else"
+     --mmproj <path>         GGUF file of Muse Glimmer's vision projector: pictures\n                          \
+     are seen (ignored for Qwen4)\n  \
+     --max-image-pixels <n>  Most pixels of a picture, 65536 to 4194304 (default): a\n                          \
+     larger one is made smaller\n  \
+     --language-only         No pictures, whatever --mmproj says\n  \
+     --offline, --max-cache-disk 0, --verify-rows all, --kv-format bf16\n                          \
+     Taken as they are: it does nothing else"
 }
 
 /// Prints the `gguf-info` report of the GGUF file at `path`.
