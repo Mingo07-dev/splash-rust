@@ -10,6 +10,8 @@
   script copies `abi/Vision.h` and `shared/{muse_glimmer_vision,vision_mma}.metal`
   from there, and `shared/gguf_linear.metal` is 1.8.2-m1's with the dense kernels
   of Q4_1 added. The text models use nothing that differs in them.
+- `shared/gguf_dense_mma.metal` (new file) runs the quantized dense layers of the
+  vision tower on the MMA tile of prompts, faster on an M1 Max than upstream's.
 - `crates/splash-metal/build.rs` compiles every `.metal` file of the three phase
   directories with splash-m1's production flags (`-std=metal4.0 -O3 -Wall -Wextra
   -Werror -mmacosx-version-min=26.4`, include root `src/`) and links

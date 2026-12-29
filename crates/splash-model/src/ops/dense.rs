@@ -3,8 +3,8 @@
 //!
 //! Translated in part from paperniuk/splash 1.9.1-m1.1 (353ce8f3),
 //! runtime/ops/DenseLinear.cpp (Apache-2.0; see NOTICE). Changes: only the
-//! Apple7/8 tiles, three epilogues; the grid of the quantized tile as in
-//! 1.8.2-m1 (9fbac1ee), whose kernel this is.
+//! Apple7/8 tiles, three epilogues; the quantized weights on a tile of SIMD
+//! group matrices (`gguf_dense_mma.metal`), faster here than upstream's.
 
 use splash_metal::{Buffer, CommandGraph, Device, PipelineKey, Size3};
 
@@ -23,12 +23,9 @@ const WIDE_INPUTS: u32 = 4096;
 const SMALL_GROUPS: u32 = 24;
 const MEDIUM_GROUPS: u32 = 128;
 
-/// Of the quantized tile.
-const QUANTIZED_ROWS: u32 = 128;
+/// Of the quantized tile, of [`TILE_ROWS`] rows.
 const QUANTIZED_OUTPUTS: u32 = 64;
 const QUANTIZED_THREADS: u32 = 128;
-/// Rows that each of its SIMD groups stores, whether or not there are as many.
-const STORED_ROWS: u32 = 32;
 
 /// `DenseLinearParams`.
 #[repr(C)]
@@ -143,8 +140,6 @@ impl DenseOps {
     }
 
     /// Projects `rows` bf16 rows of `input`, a buffer of [`dense_rows`] rows.
-    /// The output's rows after them up to a multiple of 32 are written too if
-    /// it has them.
     pub fn project(
         self,
         graph: &mut CommandGraph,
@@ -214,54 +209,27 @@ impl Call<'_> {
     }
 
     fn planes(&self, graph: &mut CommandGraph, planes: &Planes) {
-        let row_bytes = self.weights.rows as usize * self.epilogue.bytes();
-        let stored = self.rows.next_multiple_of(STORED_ROWS) as usize;
-        let whole = if self.output.len() >= stored * row_bytes {
-            self.rows
-        } else {
-            self.rows / STORED_ROWS * STORED_ROWS
-        };
-        if whole > 0 {
-            self.plane_rows(graph, planes, "", [0, whole]);
-        }
-        if whole < self.rows {
-            self.plane_rows(graph, planes, "_bounded", [whole, self.rows]);
-        }
-    }
-
-    /// The rows from `first` to `end` by an instance of the quantized tile:
-    /// the `_bounded` one stores no row past the end.
-    fn plane_rows(
-        &self,
-        graph: &mut CommandGraph,
-        planes: &Planes,
-        instance: &str,
-        [first, end]: [u32; 2],
-    ) {
         let name = planes.format.name;
         let suffix = self.epilogue.suffix();
-        let bias = &self.weights.bias;
         let buffers = [
             self.input,
             &planes.plane0,
             &planes.plane1_slot(),
             &planes.meta,
             self.output,
-            bias,
-            // The scale of an epilogue not used here.
-            bias,
+            &self.weights.bias,
         ];
         graph.push(dispatch(
-            PipelineKey::new(format!("gguf_prefill_{name}_dense{suffix}{instance}")),
+            PipelineKey::new(format!("gguf_dense_mma_{name}{suffix}")),
             buffers.map(Buffer::clone).to_vec(),
             &QuantizedParams {
                 input_size: self.weights.columns,
-                end,
-                first_row: first,
+                end: self.rows,
+                first_row: 0,
                 output_size: self.weights.rows,
             },
             Size3::new(
-                (end - first).div_ceil(QUANTIZED_ROWS),
+                self.rows.div_ceil(TILE_ROWS),
                 self.weights.rows / QUANTIZED_OUTPUTS,
                 1,
             ),
@@ -356,11 +324,11 @@ mod tests {
             }
         }
 
-        /// Projects `rows` rows and checks some of them, with room after the
-        /// output's for those of a whole tile or without.
-        fn check(&self, device: &Device, cores: u32, rows: usize, epilogue: Epilogue, room: bool) {
+        /// Projects `rows` rows and checks some of them, and that none is
+        /// written past the end.
+        fn check(&self, device: &Device, cores: u32, rows: usize, epilogue: Epilogue) {
             let (outputs, columns) = (self.weights.rows as usize, self.weights.columns as usize);
-            let label = format!("{outputs} x {columns}, {rows} rows, {epilogue:?}, {room}");
+            let label = format!("{outputs} x {columns}, {rows} rows, {epilogue:?}");
             let mut input = noise(rows * columns, 11, 1.0);
             let checked: Vec<usize> = [0, 7, 8, 31, 32, 63, 64, rows - 1].into();
             let checked = checked.into_iter().filter(|&row| row < rows);
@@ -380,8 +348,7 @@ mod tests {
             } else {
                 device.buffer_with(&bits(&before)).unwrap()
             };
-            let given = if room { rows + GUARD } else { rows };
-            let output = whole.view(0, given * outputs * epilogue.bytes()).unwrap();
+            let output = whole.view(0, rows * outputs * epilogue.bytes()).unwrap();
             let mut graph = CommandGraph::new();
             DenseOps { cores }
                 .project(
@@ -401,10 +368,8 @@ mod tests {
                 let stored = whole.read::<u16>().unwrap();
                 stored.into_iter().map(bf16_to_f32).collect()
             };
-            if !room {
-                let end = rows * outputs;
-                assert!(after[end..] == before[end..], "{label}: past the end");
-            }
+            let end = rows * outputs;
+            assert!(after[end..] == before[end..], "{label}: past the end");
             for (at, &(sum, magnitude)) in sums.iter().enumerate() {
                 let (row, column) = (taken[at / outputs], at % outputs);
                 let value = sum + self.bias[column];
@@ -440,12 +405,12 @@ mod tests {
         for (rows, tile) in [(1, SMALL), (31, SMALL), (100, MEDIUM), (520, LARGE)] {
             assert_eq!(Tile::of(rows as u32, 256, 256, 1), tile);
             for epilogue in EPILOGUES {
-                narrow.check(&device, 1, rows, epilogue, false);
+                narrow.check(&device, 1, rows, epilogue);
             }
         }
         let wide = Sample::floats(&device, 256, WIDE_INPUTS);
         assert_eq!(Tile::of(520, 256, WIDE_INPUTS, 1), WIDE);
-        wide.check(&device, 1, 520, Epilogue::Gelu, false);
+        wide.check(&device, 1, 520, Epilogue::Gelu);
     }
 
     #[test]
@@ -455,10 +420,9 @@ mod tests {
             let sample = Sample::planes(&device, dtype, 256, 1024);
             for rows in [1, 32, 100, 257] {
                 for epilogue in EPILOGUES {
-                    sample.check(&device, 32, rows, epilogue, false);
+                    sample.check(&device, 32, rows, epilogue);
                 }
             }
-            sample.check(&device, 32, 100, Epilogue::Residual, true);
         }
     }
 
