@@ -101,8 +101,8 @@ impl Pictures<'_> {
     }
 
     /// The rows for the tokens `step` of the prompt, which follow those of the
-    /// call before: `None` if it is `cancelled` before a picture is encoded,
-    /// which may take the GPU half a minute.
+    /// call before: `None` if it is `cancelled` before a picture is encoded or
+    /// while it is, which may take the GPU half a minute.
     pub(crate) fn rows(
         &mut self,
         device: &Device,
@@ -118,7 +118,13 @@ impl Pictures<'_> {
             let rows = match self.encoded.take() {
                 Some(rows) => rows,
                 None if cancelled() => return Ok(None),
-                None => encoder.encode(device, picture)?,
+                None => {
+                    let rows = encoder.encode(device, picture)?;
+                    if cancelled() {
+                        return Ok(None);
+                    }
+                    rows
+                }
             };
             let part = span.start.max(step.start)..span.end.min(step.end);
             let bytes = rows.len() / span.len();
@@ -232,10 +238,13 @@ mod tests {
         let gone = || !encoder.encoded.borrow().is_empty();
         assert!(pictures.rows(&device, 0..20, &gone).unwrap().is_none());
         assert_eq!(*encoder.encoded.borrow(), [1]);
-        // A step without a new picture is not given up here.
+        // Nor is the step begun that a last picture was encoded for.
         pictures.begin(vec![picture(2, 1)], 0);
         encoder.encoded.borrow_mut().clear();
-        assert!(pictures.rows(&device, 0..4, &gone).unwrap().is_some());
+        assert!(pictures.rows(&device, 0..4, &gone).unwrap().is_none());
+        // A step without a new picture is not given up here.
+        pictures.begin(vec![picture(2, 1)], 0);
+        assert_eq!(parts(&mut pictures, 0..4), [(2, vec![100, 101])]);
         assert!(pictures.rows(&device, 4..20, &gone).unwrap().is_some());
         // Another prompt has nothing of the one before.
         pictures.begin(Vec::new(), 0);
