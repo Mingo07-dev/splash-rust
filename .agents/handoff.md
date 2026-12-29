@@ -7,7 +7,7 @@
 
 P9 (Muse Glimmer) is finished: the autopilot run `p9-glimmer` ended on 2026-12-29 with all six checks of its plan met (`.agents/autopilot/2026-12-27-p9-glimmer/report.md`: evidence, decisions, parked questions, cleanup that waits for the user's yes).
 
-1. The user's part: the parked questions and the cleanup in the report; pushing (`dev` and `main` are ahead of GitHub; `main` waits to be fast-forwarded to `dev`); LLMBar started with our server.
+1. The user's part: the parked questions in the report; pushing (`dev` and `main` are ahead of GitHub; `main` waits to be fast-forwarded to `dev`); LLMBar started with our server.
 2. M6 on real use: 89.1 tok/s against 91.8 of splash-m1 1.9.1-m1.1; the lead is in `.agents/TODO.md` (its MoE kernels).
 3. Then P8 (NemoChonk; notes in `.agents/autopilot/2026-12-27-nemochonk-choice/`) or P10 (faster kernels, sparsity).
 
@@ -43,6 +43,5 @@ Not investigated:
 .:
 - Branch: `dev` holds all of P9; `main` waits to be fast-forwarded; both are ahead of GitHub, pushing is left to the user.
 - Uncommitted: the run folder `2026-12-27-nemochonk-choice` (finished, another run's).
-- Left over: the run's worktrees and `p9-*` branches, all their work on `dev`; removing them waits for the user's yes (list in the report).
 
 reference/ clones: untouched, clean.

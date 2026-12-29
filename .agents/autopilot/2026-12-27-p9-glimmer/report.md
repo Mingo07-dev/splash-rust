@@ -49,7 +49,7 @@ None for this run. For the user, when convenient:
 
 ## Parked or left
 
-- Cleanup that needs the user's yes, 26 GB in the run's scratchpad: nine worktrees (`wt-*`; in each `testdata/oracle` is a link to the real data: unlink it first), `serve-index*`, `sec-image.*` (its `testdata` too is a link), logs; and the branches `p9-*`, all their work on `dev`.
+- Cleanup done on 2026-12-29 with the user's yes: the run's worktrees, `p9-*` branches and scratchpad (26 GB); the logs behind the numbers are kept beside the plan.
 - LLMBar was never started with this server: its settings are the user's.
 - Optional work is in `.agents/TODO.md`.
 
