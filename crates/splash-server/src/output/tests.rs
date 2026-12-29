@@ -12,6 +12,7 @@ use super::syntax::QWEN4;
 use super::tags::{self, SENTINEL};
 use super::{Delta, Mode, Tool};
 
+mod bracketed;
 mod calls;
 mod conversions;
 mod front;

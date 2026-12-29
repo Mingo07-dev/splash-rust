@@ -78,6 +78,31 @@ const GLIMMER_TEMPLATE: &str = r#"
 {%- endfor %}
 {%- if add_generation_prompt %}<|start|>assistant{% endif %}"#;
 
+/// As `ADDED`, of NemoChonk.
+const NEMOCHONK_ADDED: [(&str, bool); 8] = [
+    ("<s>", true),
+    ("</s>", true),
+    ("[INST]", true),
+    ("[/INST]", true),
+    ("[THINK]", true),
+    ("[/THINK]", true),
+    ("[TOOL_CALLS]", true),
+    ("[ARGS]", true),
+];
+
+/// Says the effort first and leaves the reasoning to the server, as
+/// NemoChonk's own does.
+const NEMOCHONK_TEMPLATE: &str = r#"
+{%- set effort = reasoning_effort | default('high', true) %}
+{%- if effort not in ['low', 'high', 'max'] %}{{ raise_exception('unknown effort ' ~ effort) }}{% endif -%}
+<s>[effort {{ effort }}]
+{%- for tool in tools or [] %}[{{ tool.function.name }}]{% endfor %}
+{%- for message in messages %}
+{%- if message.role == 'assistant' %}{{ message.content }}
+{%- for call in message.tool_calls or [] %}[TOOL_CALLS]{{ call.function.name }}[ARGS]{{ call.function.arguments | tojson }}{% endfor %}</s>
+{%- else %}[INST]{{ message.content }}[/INST]{% endif %}
+{%- endfor %}"#;
+
 /// A picture of 28 by 28 pixels.
 pub const ONE_TOKEN: &str = "data:image/png;base64,\
     iVBORw0KGgoAAAANSUhEUgAAABwAAAAcAQAAAABaduI5AAAADElEQVR42mNgGDwAAACMAAG8DKgnAAAAAElFTkSuQm\
@@ -116,6 +141,16 @@ pub fn glimmer_tokenizer() -> Tokenizer {
     of_bytes(PreTokenizer::Inkling2, &GLIMMER_ADDED, special)
 }
 
+pub fn nemochonk_tokenizer() -> Tokenizer {
+    let special = SpecialTokens {
+        eos: 257,
+        pad: None,
+        bos: Some(256),
+        adds_bos: true,
+    };
+    of_bytes(PreTokenizer::TekkenNum3, &NEMOCHONK_ADDED, special)
+}
+
 fn of_bytes(split: PreTokenizer, added: &[(&str, bool)], special: SpecialTokens) -> Tokenizer {
     // GPT-2's printable stand-in for each byte.
     let mut moved = 0;
@@ -149,4 +184,8 @@ pub fn template() -> ChatTemplate {
 
 pub fn glimmer_template() -> ChatTemplate {
     ChatTemplate::new(GLIMMER_TEMPLATE).expect("a valid template")
+}
+
+pub fn nemochonk_template() -> ChatTemplate {
+    ChatTemplate::new(NEMOCHONK_TEMPLATE).expect("a valid template")
 }

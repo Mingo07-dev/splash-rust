@@ -13,6 +13,7 @@ mod tiny;
 mod complete;
 mod endings;
 mod glimmer;
+mod nemochonk;
 mod pictures;
 mod streamed;
 

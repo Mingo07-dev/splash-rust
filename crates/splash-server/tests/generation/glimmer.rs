@@ -22,14 +22,14 @@ fn saying_tokens(text: &str) -> Vec<Step> {
 }
 
 /// A question with `fields` besides.
-fn question(fields: Value) -> Value {
+pub(super) fn question(fields: Value) -> Value {
     let mut body = json!({"messages": [{"role": "user", "content": "Hi"}]});
     merge(&mut body, fields);
     body
 }
 
 /// The fields of every delta put together, as one message would hold them.
-fn streamed(served: &Served, mut body: Value) -> Value {
+pub(super) fn streamed(served: &Served, mut body: Value) -> Value {
     body["stream"] = json!(true);
     body["stream_options"] = json!({"include_usage": true});
     let answer = served.post(CHAT, &body);

@@ -74,7 +74,7 @@ impl<'a> Reader<'a> {
 /// Counts the tokens of the reasoning, without those that open and end it.
 #[derive(Debug, Default)]
 struct ReasoningCount {
-    /// It is messages, which may come at any place, not one opening part.
+    /// It may come at any place, not only as one opening part.
     returns: bool,
     open: bool,
     tokens: u32,
@@ -87,7 +87,10 @@ impl ReasoningCount {
     fn new(opening: Opening) -> Self {
         Self {
             returns: !matches!(opening, Opening::Reasoning | Opening::Answer),
-            open: opening == Opening::Reasoning,
+            open: matches!(
+                opening,
+                Opening::Reasoning | Opening::Bracketed { thinking: true }
+            ),
             ..Self::default()
         }
     }
@@ -212,6 +215,30 @@ mod tests {
                 let shows = read.deltas.iter().any(shown);
                 assert_eq!(shows, expected > 0 && opening == Opening::Header, "{text}");
             }
+        }
+    }
+
+    #[test]
+    fn nemochonks_reasoning_is_between_its_tags() {
+        let chat = Chat::new(
+            ChatFormat::NemoChonk,
+            tiny::nemochonk_tokenizer(),
+            tiny::nemochonk_template(),
+        );
+        for (text, thinking, expected) in [
+            ("ab[/THINK]c", true, 2),
+            ("ab", true, 2),
+            ("ab[/THINK]c[THINK]d", true, 3),
+            ("ab", false, 0),
+            ("", true, 0),
+        ] {
+            let format = Format::Chat {
+                opening: Opening::Bracketed { thinking },
+                tools: Vec::new(),
+            };
+            let mut reader = Reader::new(&chat, format, Mode::Complete, Vec::new());
+            reader.read(&chat.tokenize(text));
+            assert_eq!(reader.reasoning_tokens(), expected, "{text}");
         }
     }
 

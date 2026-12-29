@@ -8,6 +8,7 @@ use super::*;
 use crate::tiny;
 
 mod glimmer;
+mod nemochonk;
 mod pictures;
 
 fn chat() -> Chat {

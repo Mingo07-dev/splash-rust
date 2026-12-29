@@ -21,6 +21,13 @@ const GLIMMER_SAMPLING: Sampling = Sampling {
     top_k: 64,
     ..QWEN4_SAMPLING
 };
+/// What Mistral recommends for its model.
+const NEMOCHONK_SAMPLING: Sampling = Sampling {
+    top_p: 1.0,
+    top_k: 0,
+    min_p: 0.005,
+    ..QWEN4_SAMPLING
+};
 
 /// What Muse Glimmer's template breaks up in a client's text, besides tokens.
 const GLIMMER_LITERALS: [&str; 3] = ["<|", "<image>", "<video>"];
@@ -34,6 +41,7 @@ pub enum ChatFormat {
     Qwen4,
     /// Muse Glimmer's.
     Glimmer,
+    NemoChonk,
 }
 
 impl ChatFormat {
@@ -42,6 +50,7 @@ impl ChatFormat {
         match self {
             Self::Qwen4 => QWEN4_SAMPLING,
             Self::Glimmer => GLIMMER_SAMPLING,
+            Self::NemoChonk => NEMOCHONK_SAMPLING,
         }
     }
 
@@ -50,13 +59,14 @@ impl ChatFormat {
         match self {
             Self::Qwen4 => &Tag::QWEN4,
             Self::Glimmer => &Tag::GLIMMER,
+            Self::NemoChonk => &Tag::NEMOCHONK,
         }
     }
 
     /// Texts that stay a client's own words, besides the added tokens.
     pub(super) fn literals(self) -> &'static [&'static str] {
         match self {
-            Self::Qwen4 => &[],
+            Self::Qwen4 | Self::NemoChonk => &[],
             Self::Glimmer => &GLIMMER_LITERALS,
         }
     }
@@ -64,7 +74,7 @@ impl ChatFormat {
     /// The token before the pads of a picture, the pad, and the one after them.
     pub(super) fn picture_tokens(self) -> Option<[&'static str; 3]> {
         match self {
-            Self::Qwen4 => None,
+            Self::Qwen4 | Self::NemoChonk => None,
             Self::Glimmer => Some(["<|image_start|>", "<|patch|>", "<|image_end|>"]),
         }
     }
@@ -72,7 +82,7 @@ impl ChatFormat {
     /// Names no tool can have.
     pub(super) fn recipients(self) -> &'static [&'static str] {
         match self {
-            Self::Qwen4 => &[],
+            Self::Qwen4 | Self::NemoChonk => &[],
             Self::Glimmer => &GLIMMER_RECIPIENTS,
         }
     }
@@ -80,19 +90,20 @@ impl ChatFormat {
     /// Whether the template names a tool's result by the call it answers.
     pub(super) fn results_name_their_call(self) -> bool {
         match self {
-            Self::Qwen4 => false,
+            Self::Qwen4 | Self::NemoChonk => false,
             Self::Glimmer => true,
         }
     }
 
     /// The template's name for an effort a client may ask for. Muse Glimmer's
-    /// has none for `none`.
+    /// and NemoChonk's have none for `none`.
     pub(super) fn effort_name(self, effort: &str) -> Option<&'static str> {
         match (self, effort) {
             (_, "none" | "off") => Some("none"),
             (_, "minimal" | "low") => Some("low"),
             (Self::Glimmer, "medium") => Some("medium"),
             (_, "medium" | "high") => Some("high"),
+            (Self::NemoChonk, "xhigh" | "max") => Some("max"),
             (_, "xhigh" | "max") => Some("xhigh"),
             _ => None,
         }

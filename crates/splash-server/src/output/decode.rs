@@ -13,10 +13,16 @@ pub enum Tag {
     Message,
     /// The end of a message that another follows.
     Eom,
+    /// NemoChonk's, around its reasoning.
+    BracketThink,
+    BracketThinkEnd,
+    /// What opens a call of NemoChonk's, and what ends the function's name.
+    Calls,
+    Args,
 }
 
 impl Tag {
-    pub const ALL: [Tag; 7] = [
+    pub const ALL: [Tag; 11] = [
         Tag::ToolCall,
         Tag::ToolCallClose,
         Tag::Think,
@@ -24,9 +30,19 @@ impl Tag {
         Tag::Start,
         Tag::Message,
         Tag::Eom,
+        Tag::BracketThink,
+        Tag::BracketThinkEnd,
+        Tag::Calls,
+        Tag::Args,
     ];
     pub const QWEN4: [Tag; 4] = [Tag::ToolCall, Tag::ToolCallClose, Tag::Think, Tag::ThinkEnd];
     pub const GLIMMER: [Tag; 3] = [Tag::Start, Tag::Message, Tag::Eom];
+    pub const NEMOCHONK: [Tag; 4] = [
+        Tag::BracketThink,
+        Tag::BracketThinkEnd,
+        Tag::Calls,
+        Tag::Args,
+    ];
 
     /// The text of its token, by which a tokenizer names it.
     pub fn text(self) -> &'static str {
@@ -38,12 +54,16 @@ impl Tag {
             Tag::Start => "<|start|>",
             Tag::Message => "<|message|>",
             Tag::Eom => "<|eom|>",
+            Tag::BracketThink => "[THINK]",
+            Tag::BracketThinkEnd => "[/THINK]",
+            Tag::Calls => "[TOOL_CALLS]",
+            Tag::Args => "[ARGS]",
         }
     }
 
     /// Whether it is no part of a text completion.
     pub fn is_control(self) -> bool {
-        Tag::GLIMMER.contains(&self)
+        !Tag::QWEN4.contains(&self)
     }
 
     pub fn from_text(text: &str) -> Option<Tag> {

@@ -48,6 +48,13 @@ fn a_family_draws_from_its_own_most_likely_tokens() {
         ..DEFAULTS
     };
     assert_eq!(ChatFormat::Glimmer.default_sampling(), glimmer);
+    let nemochonk = Sampling {
+        top_p: 1.0,
+        top_k: 0,
+        min_p: 0.005,
+        ..DEFAULTS
+    };
+    assert_eq!(ChatFormat::NemoChonk.default_sampling(), nemochonk);
 }
 
 #[test]

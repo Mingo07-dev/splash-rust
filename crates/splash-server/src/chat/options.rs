@@ -149,7 +149,10 @@ fn kwargs(
     let effort = asked_effort(format, body)?;
     let (thinking, reasoning_off) = match format {
         ChatFormat::Qwen4 => (apply_effort(effort, &mut kwargs, thinking), false),
-        ChatFormat::Glimmer => (thinking, apply_strength(effort, &mut kwargs, thinking)),
+        ChatFormat::Glimmer | ChatFormat::NemoChonk => (
+            thinking,
+            apply_strength(format, effort, &mut kwargs, thinking),
+        ),
     };
     if let Some(thinking) = thinking {
         kwargs.insert("enable_thinking".to_owned(), thinking.into());
@@ -220,17 +223,18 @@ fn apply_effort(
     thinking
 }
 
-/// Puts Muse Glimmer's effort in `kwargs` and gives whether its reasoning is
+/// Puts Muse Glimmer's or NemoChonk's effort in `kwargs` and gives whether its reasoning is
 /// off: then the least effort stands for none. `enable_thinking` outranks the
 /// request's effort, and the template's own variable is rendered before it.
 fn apply_strength(
+    format: ChatFormat,
     asked: Option<&'static str>,
     kwargs: &mut Map<String, Value>,
     thinking: Option<bool>,
 ) -> bool {
     let off = thinking.map_or(asked == Some("none"), |thinking| !thinking);
     let own = given(kwargs, EFFORT);
-    let named = own.and_then(|own| named_effort(ChatFormat::Glimmer, own));
+    let named = own.and_then(|own| named_effort(format, own));
     if own.is_some() && named.is_none() {
         // The template refuses it by its name.
         return off;

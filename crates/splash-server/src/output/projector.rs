@@ -230,8 +230,9 @@ impl Projector {
             self.not_a_call(written, deltas);
             return State::Content;
         }
-        match self.offered(name) {
-            Some(offered) => self.open_call(offered, deltas),
+        let names = self.tools.iter().map(|(declared, _)| declared.as_str());
+        match offered(names, name) {
+            Some(offered) => self.open_call(offered.to_owned(), deltas),
             None if self.syntax.block_open.is_empty() => self.open_call(name.to_owned(), deltas),
             None => State::Unopened(written.to_owned()),
         }
@@ -261,18 +262,6 @@ impl Projector {
         } else {
             self.not_a_call(&written, deltas);
             Step::Go(State::Content)
-        }
-    }
-
-    /// The offered function that `name` means: the one of that name, or the
-    /// only one that differs from it in case.
-    fn offered(&self, name: &str) -> Option<String> {
-        let names = || self.tools.iter().map(|(declared, _)| declared);
-        let folded = name.to_lowercase();
-        let mut close = names().filter(|declared| declared.to_lowercase() == folded);
-        match (close.next(), close.next()) {
-            (Some(only), None) => Some(only.clone()),
-            _ => names().find(|declared| *declared == name).cloned(),
         }
     }
 
@@ -379,6 +368,19 @@ impl Projector {
     }
 }
 
+/// The one of the offered functions' `names` that `name` means: the same, or
+/// the only one that differs from it in case.
+pub fn offered<'a>(names: impl Iterator<Item = &'a str> + Clone, name: &str) -> Option<&'a str> {
+    let folded = name.to_lowercase();
+    let mut close = names
+        .clone()
+        .filter(|declared| declared.to_lowercase() == folded);
+    match (close.next(), close.next()) {
+        (Some(only), None) => Some(only),
+        _ => names.into_iter().find(|declared| *declared == name),
+    }
+}
+
 /// `name` without the escapes of XML.
 fn unescape(name: &str) -> String {
     let escapes = [
@@ -397,7 +399,7 @@ fn unescape(name: &str) -> String {
 }
 
 /// Moves `arguments` into deltas of bounded length.
-fn give(index: usize, arguments: &mut String, deltas: &mut Vec<Delta>) {
+pub fn give(index: usize, arguments: &mut String, deltas: &mut Vec<Delta>) {
     while !arguments.is_empty() {
         let mut end = arguments.len().min(MAX_ARGUMENTS_PIECE);
         while !arguments.is_char_boundary(end) {

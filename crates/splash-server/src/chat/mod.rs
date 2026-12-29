@@ -24,6 +24,9 @@ use quote::Quoter;
 
 /// What makes the message Muse Glimmer's prompt begins one to the user.
 const TO_USER: &str = " to=user<|message|>";
+/// What open and end NemoChonk's reasoning.
+const THINK: &str = "[THINK]";
+const THINK_END: &str = "[/THINK]";
 
 /// The model's tokenizer and chat template.
 pub struct Chat {
@@ -180,6 +183,19 @@ impl Chat {
             .map_err(render_error)?;
         let opening = match self.format {
             ChatFormat::Qwen4 => opened(&marked, options.add_generation_prompt),
+            // The template leaves the reasoning to the server.
+            ChatFormat::NemoChonk if !options.add_generation_prompt => {
+                Opening::Bracketed { thinking: false }
+            }
+            ChatFormat::NemoChonk => {
+                marked.push_str(THINK);
+                if reasoning_off {
+                    marked.push_str(THINK_END);
+                }
+                Opening::Bracketed {
+                    thinking: !reasoning_off,
+                }
+            }
             ChatFormat::Glimmer if !reasoning_off => Opening::Header,
             // Upstream holds the answer to `tool_choice` none by a grammar,
             // where this opens it as if there were no tools.

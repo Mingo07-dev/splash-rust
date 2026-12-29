@@ -66,6 +66,7 @@ impl Request {
         let on = match rendered.opening {
             Opening::Reasoning => Some(true),
             Opening::Answer => Some(false),
+            Opening::Bracketed { thinking } => Some(thinking),
             Opening::Header | Opening::HeaderUnseen | Opening::Message => None,
         };
         // The renderer refuses any effort but the few it knows.

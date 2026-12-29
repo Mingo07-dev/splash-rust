@@ -3,10 +3,11 @@
 //!
 //! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee) and 1.9.1-m1.1
 //! (353ce8f3), server/output.py, chat_format.py and backend.py (Apache-2.0; see
-//! NOTICE). Changes: Qwen4 and Muse Glimmer only, without HTTP; a tag written
+//! NOTICE). Changes: Qwen4, Muse Glimmer and NemoChonk only, without HTTP; a tag written
 //! as a token carries a mark through the parsers, so that text spelling one
 //! stays text.
 
+mod bracketed;
 mod call;
 mod content;
 mod decode;
@@ -25,6 +26,7 @@ mod tests;
 
 use serde_json::Value;
 
+use bracketed::Bracketed;
 use decode::Decoder;
 pub use decode::{Piece, Tag};
 use messages::Messages;
@@ -53,6 +55,8 @@ pub enum Opening {
     HeaderUnseen,
     /// The text of Muse Glimmer's message to the user.
     Message,
+    /// NemoChonk's reasoning, or its answer.
+    Bracketed { thinking: bool },
 }
 
 /// How the model's output is to be read.
@@ -122,6 +126,8 @@ enum Markup {
     Tags(Reasoning, Projector),
     /// Muse Glimmer's.
     Messages(Messages),
+    /// NemoChonk's.
+    Bracketed(Bracketed),
 }
 
 /// Reads one answer.
@@ -146,6 +152,9 @@ impl Output {
                     let projector = Projector::new(&syntax::GLIMMER, tools, mode);
                     Markup::Messages(Messages::new(opening, projector))
                 }
+                Opening::Bracketed { thinking } => {
+                    Markup::Bracketed(Bracketed::new(thinking, tools, mode))
+                }
             },
         };
         Output {
@@ -165,6 +174,9 @@ impl Output {
         match (&self.markup, piece) {
             (Markup::None, Piece::Tag(tag)) if tag.is_control() => {}
             (Markup::Messages(messages), Piece::Tag(tag)) if messages.frames(tag) => {
+                self.frame(tag, &mut deltas);
+            }
+            (Markup::Bracketed(answer), Piece::Tag(tag)) if answer.frames(tag) => {
                 self.frame(tag, &mut deltas);
             }
             _ => {
@@ -187,6 +199,7 @@ impl Output {
             Markup::None => false,
             Markup::Tags(splitter, _) => splitter.is_open(),
             Markup::Messages(messages) => messages.in_reasoning(),
+            Markup::Bracketed(answer) => answer.in_reasoning(),
         }
     }
 
@@ -209,6 +222,10 @@ impl Output {
                 let incomplete = length || (stopped && messages.in_call());
                 messages.finish(incomplete, &mut deltas)
             }
+            Markup::Bracketed(answer) => {
+                let incomplete = length || (stopped && answer.in_call());
+                answer.finish(incomplete, &mut deltas)
+            }
         };
         Finished {
             deltas,
@@ -218,7 +235,7 @@ impl Output {
         }
     }
 
-    /// A tag that parts messages: no stop goes on past it.
+    /// A tag that parts the answer: no stop goes on past it.
     fn frame(&mut self, tag: Tag, deltas: &mut Vec<Delta>) {
         let mut text = String::new();
         self.decoder.end_run(&mut text);
@@ -228,8 +245,10 @@ impl Output {
         }
         let held = self.stops.finish();
         self.read(&held, deltas);
-        if let Markup::Messages(messages) = &mut self.markup {
-            messages.frame(tag, deltas);
+        match &mut self.markup {
+            Markup::Messages(messages) => messages.frame(tag, deltas),
+            Markup::Bracketed(answer) => answer.frame(tag, deltas),
+            Markup::None | Markup::Tags(..) => {}
         }
     }
 
@@ -254,6 +273,7 @@ impl Output {
                 project(projector, parts, deltas);
             }
             Markup::Messages(messages) => messages.put(text, deltas),
+            Markup::Bracketed(answer) => answer.put(text, deltas),
             Markup::None if !text.is_empty() => deltas.push(Delta::Content(tags::unmark(text))),
             Markup::None => {}
         }
