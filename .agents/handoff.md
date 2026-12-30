@@ -10,7 +10,7 @@ P9 (Muse Glimmer) is finished: the autopilot run `p9-glimmer` ended on 2026-12-2
 Order set by the user on 2026-12-29:
 
 1. P8, NemoChonk: done on 2026-12-30, every check of `.agents/plans/2026-12-19-rust-port/p8-nemochonk.md` met ("Results"); 52.2 tok/s with the draft, 50 asked, 80-90 the aim. Its quality against the engine's, one seed: no loss found ("Results", 6). `~/models/nemochonk/r3-libershift/` (41 GB, the only copy of the MTP weights) is no longer needed for P8: deleting it is the user's decision.
-2. The public release 0.1.0: prepared locally on 2026-12-30 (README, `CONTRIBUTING.md`, `CHANGELOG.md`, issue forms, CI, `--help`, `scripts/convert-nemochonk.py`); checked from a clean clone, with Muse Glimmer through `generate` and `serve`. Left, each with the user's yes: push `dev`, fast-forward `main`, tag `v0.1.0` and its GitHub release (text: `CHANGELOG.md`), the repository's description. Then look at the first CI run: it has never run, and the hosted Mac may lack the Metal toolchain or a GPU that takes the kernels. To know: every commit carries the user's e-mail, as those on GitHub already do; Qwen4's GGUF is a local mix nobody else has.
+2. The public release 0.1.0: published on 2026-12-30 with the user's yes: `dev` and `main` at `a845ec6`, tag `v0.1.0` and a GitHub pre-release (text: `CHANGELOG.md`), the repository's description. Commits after it carry the user's GitHub noreply address (set in this clone's git config). The first CI run failed only where tests open the GPU: `.agents/TODO.md`.
 3. Postponed: M6 on real use (branch `m6-moe-191`, notes in `.agents/plans/2026-12-29-m6-moe-191/`), Glimmer's optional work, P10 (faster kernels, sparsity). LLMBar has not started our server yet: its settings are the user's.
 
 Done on 2026-12-29 after P9: `completion_tokens` counts the token that ends an answer, as splash-m1's; a prompt or picture given up frees the GPU within a few command buffers (`Device::start_unless`).
@@ -46,7 +46,7 @@ Not investigated:
 `blk.40` (the MTP block) is not loaded; it holds Qwen's current weights within Q5_K rounding.
 
 .:
-- Branch: `dev` holds all of P9; `main` waits to be fast-forwarded; both are ahead of GitHub, pushing is left to the user.
+- Branch: work on `dev`; `main` and GitHub had all of it at `a845ec6` (2026-12-30); pushing is left to the user.
 - Uncommitted: the run folder `2026-12-27-nemochonk-choice` (finished, another run's).
 
 reference/ clones: untouched, clean.

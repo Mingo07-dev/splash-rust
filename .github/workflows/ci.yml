@@ -26,11 +26,14 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Tests of the crates that use no GPU
         run: >
-          cargo test --locked -p splash-gguf -p splash-tokenizer -p splash-image
-          -p splash-server -p splash
+          cargo test --locked --no-fail-fast -p splash-gguf -p splash-tokenizer
+          -p splash-image -p splash-server
+      - name: Unit tests of the binary, whose other tests open the GPU
+        run: cargo test --locked -p splash --bins
 
-  # A hosted Mac's GPU is a virtual one, which may not take the kernels: a failure here is
-  # shown but does not fail the run. Such tests count when run on a real Mac.
+  # A hosted Mac's GPU is a virtual one without residency sets, which every device of ours
+  # asks for: the tests that open it fail here, which is shown but does not fail the run.
+  # They count when run on a real Mac.
   gpu:
     runs-on: xcode-27
     timeout-minutes: 45
@@ -41,4 +44,4 @@ jobs:
           persist-credentials: false
       - name: Metal toolchain
         run: xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
-      - run: cargo test --locked -p splash-metal -p splash-model -p splash-engine
+      - run: cargo test --locked --no-fail-fast -p splash-metal -p splash-model -p splash-engine -p splash
