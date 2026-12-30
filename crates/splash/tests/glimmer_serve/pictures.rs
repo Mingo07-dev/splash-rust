@@ -33,7 +33,7 @@ pub fn answers_as_splash_m1(model: &str, draft: &str, projector: &str) {
     let file = GgufFile::open(model).expect("the model opens");
     let tokenizer = Tokenizer::from_metadata(&file.header().metadata).expect("its tokenizer");
 
-    let mut served = Served::start("glimmer", 131_072, model, draft, Some(projector));
+    let mut served = Served::start("glimmer", 131_072, model, Some(draft), Some(projector));
     becomes_ready(&served);
     let (prompts, answers) = (vision::json("prompts.json"), vision::json("answers.json"));
     for (case, expected) in list(&prompts).iter().zip(list(&answers)) {

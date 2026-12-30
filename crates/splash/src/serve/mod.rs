@@ -43,7 +43,7 @@ struct Files<'a> {
 /// begun are over, 10 s more: so only an answer being written has the time.
 fn stop_patience(format: ChatFormat) -> Duration {
     Duration::from_secs(match format {
-        ChatFormat::Qwen4 => 10,
+        ChatFormat::Qwen4 | ChatFormat::NemoChonk => 10,
         ChatFormat::Glimmer => 1,
     })
 }
@@ -56,7 +56,7 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     let model = GgufFile::open(&options.model)?;
     let family = Family::of(&model)?;
     let projector = match family {
-        Family::Qwen4 => None,
+        Family::Qwen4 | Family::NemoChonk => None,
         Family::Glimmer => options.projector.as_ref(),
     };
     let projector = projector.map(GgufFile::open).transpose();
@@ -68,6 +68,13 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     match family {
         Family::Qwen4 => serve(options, signals, files, ChatFormat::Qwen4, load::qwen4),
         Family::Glimmer => serve(options, signals, files, ChatFormat::Glimmer, load::glimmer),
+        Family::NemoChonk => serve(
+            options,
+            signals,
+            files,
+            ChatFormat::NemoChonk,
+            load::nemo_chonk,
+        ),
     }
 }
 

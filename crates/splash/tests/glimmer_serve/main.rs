@@ -82,7 +82,7 @@ fn a_server_does_what_llmbar_and_its_clients_need() {
     let streams = serde_json::from_slice(&oracle("decode/streams.json")).expect("JSON");
     let long = long_prompt();
 
-    let mut served = Served::start("glimmer", 131_072, &model, &draft, None);
+    let mut served = Served::start("glimmer", 131_072, &model, Some(&draft), None);
     becomes_ready(&served);
     // Ours are the same to the end: none meets a near tie before it.
     for name in ["text_html", "chat_sql_joins", "chat_multiturn"] {

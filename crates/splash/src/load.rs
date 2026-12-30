@@ -8,6 +8,8 @@ use splash_metal::Device;
 use splash_model::draft::Draft;
 use splash_model::glimmer::dimensions::ARCHITECTURE as GLIMMER;
 use splash_model::glimmer::graph::Model as Glimmer;
+use splash_model::nemochonk::dimensions::ARCHITECTURE as NEMO_CHONK;
+use splash_model::nemochonk::graph::Model as NemoChonk;
 use splash_model::qwen4::dimensions::ARCHITECTURE as QWEN4;
 use splash_model::qwen4::graph::Model;
 use splash_model::selection::RowMode;
@@ -19,6 +21,7 @@ use splash_model::{ModelError, Result};
 pub enum Family {
     Qwen4,
     Glimmer,
+    NemoChonk,
 }
 
 impl Family {
@@ -27,9 +30,10 @@ impl Family {
         let refused = match file.header().metadata.get_str("general.architecture")? {
             Some(QWEN4) => return Ok(Self::Qwen4),
             Some(GLIMMER) => return Ok(Self::Glimmer),
-            Some(other) => {
-                format!("the architecture {other} is not supported, only {QWEN4} and {GLIMMER}")
-            }
+            Some(NEMO_CHONK) => return Ok(Self::NemoChonk),
+            Some(other) => format!(
+                "the architecture {other} is not supported, only {QWEN4}, {GLIMMER} and {NEMO_CHONK}"
+            ),
             None => "the file names no architecture".to_owned(),
         };
         Err(ModelError::Unsupported(refused))
@@ -56,6 +60,18 @@ pub fn glimmer<'a>(
     draft: Option<&str>,
 ) -> Result<(Glimmer<'a>, Option<Draft>)> {
     let mut model = Glimmer::load(device, file)?;
+    model.mode = RowMode::Independent;
+    let draft = draft_of(device, file, &model, draft)?;
+    Ok((model, draft))
+}
+
+/// The same of the NemoChonk model in `file`.
+pub fn nemo_chonk<'a>(
+    device: &Device,
+    file: &'a GgufFile,
+    draft: Option<&str>,
+) -> Result<(NemoChonk<'a>, Option<Draft>)> {
+    let mut model = NemoChonk::load(device, file)?;
     model.mode = RowMode::Independent;
     let draft = draft_of(device, file, &model, draft)?;
     Ok((model, draft))

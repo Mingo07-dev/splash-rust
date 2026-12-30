@@ -49,7 +49,8 @@ fn a_model_that_does_not_load_ends_the_process() {
 #[test]
 fn a_family_it_does_not_run_is_named() {
     let failure = fail_to_serve(&model_without_tensors("llama", "llama"), &[]);
-    let error = "the architecture llama is not supported, only qwen4exp and muse-glimmer";
+    let error =
+        "the architecture llama is not supported, only qwen4exp, muse-glimmer and nemochonk";
     assert!(failure.stderr.contains(error), "{}", failure.stderr);
 }
 

@@ -38,7 +38,7 @@ impl Served {
         name: &str,
         context: u32,
         model: &str,
-        draft: &str,
+        draft: Option<&str>,
         projector: Option<&str>,
     ) -> Self {
         let free = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("a free port");
@@ -48,10 +48,12 @@ impl Served {
         let log = File::create(&path).expect("a log");
         let sees = projector.map(|projector| ["--mmproj", projector]);
         let sees = sees.as_ref().map_or(&["--language-only"][..], |sees| sees);
+        let guesses = draft.map(|draft| ["--draft-model", draft]);
         let process = Command::new(env!("CARGO_BIN_EXE_splash"))
             .args(["serve", "--model", &format!("local/{name}")])
             .args(["--model-dir", model])
-            .args(["--draft-model", draft, "--offline"])
+            .args(guesses.iter().flatten())
+            .arg("--offline")
             .args(sees)
             .args(["--max-context", &context.to_string()])
             .args(["--max-cache-disk", "0"])

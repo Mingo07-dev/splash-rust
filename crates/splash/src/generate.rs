@@ -170,6 +170,7 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     match Family::of(&file)? {
         Family::Qwen4 => go_on(options, &file, load::qwen4),
         Family::Glimmer => go_on(options, &file, load::glimmer),
+        Family::NemoChonk => go_on(options, &file, load::nemo_chonk),
     }
 }
 
