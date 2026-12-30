@@ -9,6 +9,8 @@ pub enum MetalError {
     NoDevice,
     #[error("cannot create a Metal command queue")]
     NoCommandQueue,
+    #[error("cannot keep the buffers resident: {0}")]
+    Residency(String),
     #[error("cannot load metallib {path}: {message}")]
     LibraryLoad { path: String, message: String },
     #[error("kernel function {name:?} not found or not specialisable: {message}")]

@@ -18,6 +18,7 @@ use crate::buffer::{Buffer, Plain, Storage};
 use crate::error::{MetalError, Result};
 use crate::gpu_cores::gpu_cores;
 use crate::graph::PipelineKey;
+use crate::residency::Residency;
 
 /// The metallib `build.rs` compiled from `kernels/src`.
 pub const BUILT_METALLIB: &str = env!("SPLASH_METALLIB");
@@ -50,6 +51,7 @@ pub struct Device {
     library_path: PathBuf,
     pipelines: Mutex<HashMap<PipelineKey, Pipeline>>,
     capabilities: Capabilities,
+    residency: Residency,
 }
 
 impl Device {
@@ -63,6 +65,7 @@ impl Device {
         let raw = MTLCreateSystemDefaultDevice().ok_or(MetalError::NoDevice)?;
         let queue = raw.newCommandQueue().ok_or(MetalError::NoCommandQueue)?;
         let library = load_library(&raw, path)?;
+        let residency = Residency::new(&raw, &library)?;
         let capabilities = capabilities_of(&raw);
         Ok(Self {
             raw,
@@ -71,11 +74,21 @@ impl Device {
             library_path: path.to_path_buf(),
             pipelines: Mutex::new(HashMap::new()),
             capabilities,
+            residency,
         })
     }
 
-    pub(crate) fn raw(&self) -> &ProtocolObject<dyn MTLDevice> {
+    pub(crate) fn raw(&self) -> &Retained<ProtocolObject<dyn MTLDevice>> {
         &self.raw
+    }
+
+    #[cfg(test)]
+    pub(crate) fn library(&self) -> &ProtocolObject<dyn MTLLibrary> {
+        &self.library
+    }
+
+    pub(crate) fn residency(&self) -> &Residency {
+        &self.residency
     }
 
     pub fn capabilities(&self) -> &Capabilities {
@@ -102,7 +115,7 @@ impl Device {
 
     /// A new buffer of `bytes` bytes, zeroed for shared storage.
     pub fn buffer(&self, bytes: usize, storage: Storage) -> Result<Buffer> {
-        Buffer::allocate(&self.raw, bytes, storage)
+        Buffer::allocate(&self.raw, bytes, storage, &self.residency)
     }
 
     /// A new shared buffer holding `values`.

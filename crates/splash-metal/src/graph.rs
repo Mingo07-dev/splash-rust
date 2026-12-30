@@ -81,12 +81,15 @@ impl Dispatch {
     }
 }
 
-/// The dispatches of one command, run in order: each sees the writes of those before it.
+/// The dispatches of one command, run in order: each sees the writes of those
+/// before it, but for the ones that run beside it.
 #[derive(Clone, Debug, Default)]
 pub struct CommandGraph {
     dispatches: Vec<Dispatch>,
     /// Dispatches before each cut, in order.
     cuts: Vec<usize>,
+    /// The dispatches that run beside the one before them, in order.
+    beside: Vec<usize>,
     reached: Vec<Buffer>,
 }
 
@@ -98,6 +101,40 @@ impl CommandGraph {
     pub fn push(&mut self, dispatch: Dispatch) -> &mut Self {
         self.dispatches.push(dispatch);
         self
+    }
+
+    /// Runs two chains of dispatches side by side: the first of each at the same
+    /// time, then the second of each, and so on. Neither may write what the other
+    /// reads or writes, and neither is cut.
+    ///
+    /// # Panics
+    ///
+    /// If one is cut or has dispatches side by side itself.
+    pub fn side_by_side(&mut self, chains: [Self; 2]) -> &mut Self {
+        for chain in &chains {
+            let plain = chain.cuts.is_empty() && chain.beside.is_empty();
+            assert!(plain, "a chain is cut or not one");
+            for buffer in &chain.reached {
+                self.reach(buffer);
+            }
+        }
+        let [first, second] = chains.map(|chain| chain.dispatches);
+        let (mut first, mut second) = (first.into_iter(), second.into_iter());
+        loop {
+            let both = [first.next(), second.next()];
+            if both.iter().all(Option::is_none) {
+                return self;
+            }
+            if both.iter().all(Option::is_some) {
+                self.beside.push(self.len() + 1);
+            }
+            self.dispatches.extend(both.into_iter().flatten());
+        }
+    }
+
+    /// Whether the dispatch at `index` runs beside the one before it.
+    pub(crate) fn runs_beside(&self, index: usize) -> bool {
+        self.beside.binary_search(&index).is_ok()
     }
 
     pub fn dispatches(&self) -> &[Dispatch] {
@@ -199,6 +236,31 @@ mod tests {
         push(&mut graph, 4);
         assert_eq!(graph.parts(3), [0..2, 2..5, 5..6]);
         assert_eq!(graph.cut().parts(9), [0..2, 2..6]);
+    }
+
+    #[test]
+    fn chains_side_by_side_take_turns() {
+        let chain = |names: &[&str]| {
+            let mut graph = CommandGraph::new();
+            for name in names {
+                graph.push(Dispatch {
+                    pipeline: PipelineKey::new(*name),
+                    buffers: Vec::new(),
+                    params: None,
+                    addressed: Vec::new(),
+                    grid: Grid::Threadgroups(Size3::linear(1)),
+                    threads_per_group: Size3::linear(1),
+                });
+            }
+            graph
+        };
+        let mut graph = chain(&["before"]);
+        graph.side_by_side([chain(&["a", "b", "c"]), chain(&["x", "y"])]);
+        let names = graph.dispatches().iter().map(|d| d.pipeline.name.as_str());
+        let names: Vec<&str> = names.collect();
+        assert_eq!(names, ["before", "a", "x", "b", "y", "c"]);
+        let beside: Vec<usize> = (0..graph.len()).filter(|&i| graph.runs_beside(i)).collect();
+        assert_eq!(beside, [2, 4]);
     }
 
     #[test]

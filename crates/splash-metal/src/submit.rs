@@ -1,5 +1,6 @@
 //! Encoding a command graph into Metal command buffers, submitting it and waiting.
 
+use std::ops::Range;
 use std::ptr::NonNull;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -8,8 +9,8 @@ use block2::RcBlock;
 use objc2::rc::{Retained, autoreleasepool};
 use objc2::runtime::ProtocolObject;
 use objc2_metal::{
-    MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
-    MTLComputeCommandEncoder, MTLComputePipelineState, MTLResourceUsage, MTLSize,
+    MTLBarrierScope, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
+    MTLComputeCommandEncoder, MTLComputePipelineState, MTLDispatchType, MTLResourceUsage, MTLSize,
 };
 
 use crate::buffer::Buffer;
@@ -125,10 +126,8 @@ impl Device {
             if !goes_on(command)? {
                 return Ok(false);
             }
-            let dispatches = &graph.dispatches()[part.clone()];
-            let pipelines = &pipelines[part];
-            let committed =
-                autoreleasepool(|_| self.encode(dispatches, pipelines, graph.reached()))?;
+            self.residency().used();
+            let committed = autoreleasepool(|_| self.encode(graph, part, &pipelines))?;
             command.parts.push(committed);
         }
         Ok(true)
@@ -154,25 +153,35 @@ impl Device {
             .collect()
     }
 
-    /// Encodes `dispatches` into one command buffer, for which it makes `reached`
-    /// resident, and commits it.
+    /// Encodes the dispatches of `part`, of the graph's `pipelines`, into one
+    /// command buffer, for which it makes the reached buffers resident, and
+    /// commits it.
     fn encode(
         &self,
-        dispatches: &[Dispatch],
+        graph: &CommandGraph,
+        part: Range<usize>,
         pipelines: &[Pipeline],
-        reached: &[Buffer],
     ) -> Result<Part> {
         let command = self.queue.commandBuffer().ok_or(MetalError::Encoding)?;
-        let encoder = command
-            .computeCommandEncoder()
-            .ok_or(MetalError::Encoding)?;
+        let dispatches = &graph.dispatches()[part.clone()];
+        // Metal itself orders the dispatches of a serial encoder.
+        let concurrent = part.clone().any(|index| graph.runs_beside(index));
+        let encoder = if concurrent {
+            command.computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent)
+        } else {
+            command.computeCommandEncoder()
+        };
+        let encoder = encoder.ok_or(MetalError::Encoding)?;
         let usage = MTLResourceUsage::Read | MTLResourceUsage::Write;
         let addressed = dispatches.iter().flat_map(|d| &d.addressed);
-        for buffer in reached.iter().chain(addressed) {
+        for buffer in graph.reached().iter().chain(addressed) {
             encoder.useResource_usage(ProtocolObject::from_ref(buffer.raw()), usage);
         }
-        for (dispatch, pipeline) in dispatches.iter().zip(pipelines) {
-            encode_dispatch(&encoder, dispatch, pipeline);
+        for (index, dispatch) in part.zip(dispatches) {
+            if concurrent && !graph.runs_beside(index) {
+                encoder.memoryBarrierWithScope(MTLBarrierScope::Buffers);
+            }
+            encode_dispatch(&encoder, dispatch, &pipelines[index]);
         }
         encoder.endEncoding();
         let completion = Completion::new();

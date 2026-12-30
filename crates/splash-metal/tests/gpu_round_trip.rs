@@ -318,3 +318,33 @@ fn a_profile_times_every_dispatch() {
     assert!(times.iter().all(|time| !time.is_zero()), "{times:?}");
     assert_eq!(destination.read::<u16>().unwrap(), pattern(1 << 20));
 }
+
+/// Each chain copies rows on and on, so that a dispatch that did not wait for
+/// the one before it in its chain would copy what is not there yet.
+#[test]
+fn chains_side_by_side_keep_their_own_order() {
+    const ROWS: u32 = 64;
+    const WIDTH: u32 = 4096;
+    const COPIES: usize = 40;
+    let device = Device::new().unwrap();
+    let values = pattern((ROWS * WIDTH) as usize);
+    let chain = || {
+        let mut from = device.buffer_with(&values).unwrap();
+        let mut graph = CommandGraph::new();
+        for _ in 0..COPIES {
+            let to = device.buffer_with(&vec![0u16; values.len()]).unwrap();
+            graph.push(copy_rows(&from, &to, whole_rows(ROWS, WIDTH)));
+            from = to;
+        }
+        (graph, from)
+    };
+    let [(first, one), (mut second, other)] = [chain(), chain()];
+    let copied = device.buffer_with(&vec![0u16; values.len()]).unwrap();
+    second.push(copy_rows(&other, &copied, whole_rows(ROWS, WIDTH)));
+    let mut graph = CommandGraph::new();
+    graph.side_by_side([first, second]);
+    device.run(&graph).unwrap();
+    for last in [one, copied] {
+        assert_eq!(last.read::<u16>().unwrap(), values);
+    }
+}

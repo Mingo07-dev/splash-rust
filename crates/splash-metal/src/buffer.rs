@@ -8,6 +8,7 @@ use objc2::runtime::ProtocolObject;
 use objc2_metal::{MTLBuffer, MTLDevice, MTLResource, MTLResourceOptions};
 
 use crate::error::{MetalError, Result};
+use crate::residency::{Residency, Shared};
 
 /// Where a buffer's memory lives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -52,6 +53,16 @@ unsafe impl Plain for f32 {}
 struct Allocation {
     raw: Retained<ProtocolObject<dyn MTLBuffer>>,
     storage: Storage,
+    /// The residency set it is in.
+    resident: Option<Arc<Shared>>,
+}
+
+impl Drop for Allocation {
+    fn drop(&mut self) {
+        if let Some(set) = &self.resident {
+            set.remove(&self.raw);
+        }
+    }
 }
 
 // SAFETY: MTLBuffer objects are thread-safe to retain, release and query
@@ -76,13 +87,22 @@ impl Buffer {
         device: &ProtocolObject<dyn MTLDevice>,
         bytes: usize,
         storage: Storage,
+        residency: &Residency,
     ) -> Result<Self> {
         // Metal refuses zero-length buffers; a zero-length view of one byte is equivalent.
         let raw = device
             .newBufferWithLength_options(bytes.max(1), storage.options())
             .ok_or(MetalError::Allocation { bytes })?;
+        let resident = residency.set_for(bytes).cloned();
+        if let Some(set) = &resident {
+            set.add(&raw);
+        }
         Ok(Self {
-            allocation: Arc::new(Allocation { raw, storage }),
+            allocation: Arc::new(Allocation {
+                raw,
+                storage,
+                resident,
+            }),
             offset: 0,
             length: bytes,
         })
