@@ -66,6 +66,7 @@ pub fn free_run<M: TargetModel>(
 /// tool's best token there ours lies, and the one served, if the tool lists
 /// them.
 pub struct Parting {
+    pub row: usize,
     pub behind: Option<f64>,
     pub served_behind: Option<f64>,
 }
@@ -91,11 +92,12 @@ pub fn compare_free_run<M: TargetModel>(
     }
     let best = Best::read(file);
     println!(
-        "{name}: {same} of {count} tokens; behind the tool's best: ours {}, splash-m1's {}",
+        "{name}: {same} of {count} tokens; behind the tool's best: ours {}, the oracle's {}",
         best.describe(same, got[same]),
         best.describe(same, want[same]),
     );
     Some(Parting {
+        row: same,
         behind: best.behind(same, got[same]),
         served_behind: best.behind(same, want[same]),
     })

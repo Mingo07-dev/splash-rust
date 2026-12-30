@@ -34,21 +34,26 @@ kernel void nemo_moe_route(device const float *scores [[buffer(0)]], device cons
   if (simd_group != 0) return;
 
   constexpr uint slots = kExperts / 32;
+  // Only constant indices, so that they stay in registers: a slot found at run time would put them in memory.
   float mine[slots];
+#pragma unroll
   for (uint slot = 0; slot < slots; ++slot) mine[slot] = ranked[lane + 32 * slot];
   float weight[32];
   float total = 0.0f;
   for (uint rank = 0; rank < p.top_k; ++rank) {
     float best = -INFINITY;
     uint best_slot = 0;
-    for (uint slot = 0; slot < slots; ++slot)
-      if (mine[slot] > best) {
-        best = mine[slot];
-        best_slot = slot;
-      }
+#pragma unroll
+    for (uint slot = 0; slot < slots; ++slot) {
+      const bool better = mine[slot] > best;
+      best = select(best, mine[slot], better);
+      best_slot = select(best_slot, slot, better);
+    }
     const uint candidate = best == simd_max(best) ? lane + 32 * best_slot : ~0u;
     const uint winner = simd_min(candidate);
-    if (candidate == winner) mine[best_slot] = -INFINITY;
+#pragma unroll
+    for (uint slot = 0; slot < slots; ++slot)
+      mine[slot] = select(mine[slot], -INFINITY, candidate == winner && slot == best_slot);
     weight[rank] = nemo_sigmoid(own[winner]);
     total += weight[rank];
     if (lane == 0) selected[ulong(row) * p.top_k + rank] = winner;
@@ -125,8 +130,9 @@ inline bfloat nemo_clamped_square(float v) {
   return bfloat(r * r);
 }
 
-// Threadgroup (x, y): 64 columns of tile y, two simdgroups of 32. Up reads each row through its route and squares its
-// clamped positive part; down reads and writes the grouped rows.
+// Threadgroup (x, y): 64 columns of tile y, two simdgroups of 32 for each part of the inputs. Up reads each row through
+// its route and squares its clamped positive part. Down reads and writes the grouped rows; its few columns leave lanes
+// idle, so two parts of its inputs are summed side by side, whatever the tile's rows, and the second is added last.
 template <ushort Rows, bool Up>
 kernel void nemo_moe_expert(device const bfloat *input [[buffer(0)]], device const MoeTileDescriptor *tiles [[buffer(1)]],
                             device const uint *grouped_routes [[buffer(2)]], device uchar *w0 [[buffer(3)]],
@@ -134,7 +140,9 @@ kernel void nemo_moe_expert(device const bfloat *input [[buffer(0)]], device con
                             device bfloat *output [[buffer(6)]], constant NemoMoeExpertParams &p [[buffer(7)]],
                             uint2 group [[threadgroup_position_in_grid]], uint lane [[thread_index_in_simdgroup]],
                             uint simd_group [[simdgroup_index_in_threadgroup]]) {
-  threadgroup half stage[GGUF_TILE_COLUMNS * kStride];
+  constexpr uint Parts = Up ? 1 : 2;
+  threadgroup half stage[Parts * GGUF_TILE_COLUMNS * kStride];
+  threadgroup float second[Up ? 1 : Rows * GGUF_TILE_COLUMNS];
   threadgroup half2 table[kQuantPairTableEntries];
   const MoeTileDescriptor tile = tiles[group.y];
   const uint K = p.input_size, N = p.output_size, rows = tile.rows;
@@ -147,18 +155,36 @@ kernel void nemo_moe_expert(device const bfloat *input [[buffer(0)]], device con
     return input + ulong(Up ? grouped_routes[grouped] / p.routes_per_row : grouped) * K;
   };
   device bfloat *out = output + ulong(tile.first_row) * N;
-  const uint origin = group.x * GGUF_TILE_COLUMNS + simd_group * kColumns, thread_index = simd_group * 32 + lane;
-  const auto store = [&](uint row, uint column, float v) {
-    if (row < rows) out[ulong(row) * N + origin + column] = Up ? nemo_clamped_square(v) : bfloat(v);
+  const uint side = simd_group % 2 * kColumns, part = simd_group / 2;
+  const uint origin = group.x * GGUF_TILE_COLUMNS + side, thread_index = simd_group * 32 + lane;
+  const uint steps = K / kStep / Parts;
+  // Stores the sums that `each` gives a function of a row, a column and a sum.
+  const auto finish = [&](auto each) {
+    if constexpr (Parts > 1) {
+      if (part == 1)
+        each([&](uint row, uint column, float v) {
+          if (row < rows) second[row * GGUF_TILE_COLUMNS + side + column] = v;
+        });
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      if (part == 1) return;
+    }
+    each([&](uint row, uint column, float v) {
+      if (row >= rows) return;
+      if constexpr (Parts > 1) v = v + second[row * GGUF_TILE_COLUMNS + side + column];
+      out[ulong(row) * N + origin + column] = Up ? nemo_clamped_square(v) : bfloat(v);
+    });
   };
   quant_format_switch(kNemoExpertFormat, [&](auto format) {
     typedef decltype(format) F;
-    quant_pair_table<F>(table, thread_index, GGUF_STAGED_THREADS);
+    quant_pair_table<F>(table, thread_index, Parts * GGUF_STAGED_THREADS);
     if (rows <= kNemoChainRows) {
       float sums[kNemoChainRows];
       device const bfloat *at[kNemoChainRows] = {row_at(0), row_at(1)};
-      chain_rows<F, kNemoChainRows>([&](uint r) { return at[r]; }, rows, K, e0, e1, em, origin + lane, table, sums);
-      for (uint row = 0; row < rows; ++row) store(row, lane, sums[row]);
+      chain_rows<F, kNemoChainRows>([&](uint r) { return at[r]; }, rows, K, e0, e1, em, origin + lane, table, sums,
+                                    part * steps, (part + 1) * steps);
+      finish([&](auto store) {
+        for (uint row = 0; row < rows; ++row) store(row, lane, sums[row]);
+      });
       return;
     }
     const sgmatrix::Lane l = sgmatrix::lane_map(lane);
@@ -169,8 +195,9 @@ kernel void nemo_moe_expert(device const bfloat *input [[buffer(0)]], device con
         for (uint e = 0; e < 2; ++e) x.rows[r][e] = row_at(8 * r + l.fn + e);
       float2 acc[FN][FM];
       zero(acc);
-      accumulate<F, FM>(x, e0, e1, em, K, origin, stage + simd_group * kSimdgroupStage, table, lane, 0, K / kStep, acc);
-      elements(acc, l, store);
+      accumulate<F, FM>(x, e0, e1, em, K, origin, stage + simd_group * kSimdgroupStage, table, lane, part * steps,
+                        (part + 1) * steps, acc);
+      finish([&](auto store) { elements(acc, l, store); });
     };
     if constexpr (Rows > 8) {
       if (rows > 16) return product(integral_constant<uint, 4>{});

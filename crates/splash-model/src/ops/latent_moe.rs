@@ -16,7 +16,9 @@ use crate::quant::TILE_ROWS;
 use crate::selection::expert_tile_rows;
 use crate::{ModelError, Result};
 
-const EXPERT_THREADS: u32 = 64;
+/// Of the up pass, and of the down pass, which sums two parts of its inputs side
+/// by side.
+const EXPERT_THREADS: [u32; 2] = [64, 128];
 /// Bytes of a `MoeTileDescriptor`, and of the two grids of `NemoMoeGrids`.
 const TILE_BYTES: usize = 12;
 const GRID_BYTES: usize = 12;
@@ -227,7 +229,7 @@ impl LatentMoe<'_> {
                 buffer: s.grids.clone(),
                 offset: grid * GRID_BYTES,
             },
-            threads_per_group: Size3::linear(EXPERT_THREADS),
+            threads_per_group: Size3::linear(EXPERT_THREADS[grid]),
         }
     }
 }

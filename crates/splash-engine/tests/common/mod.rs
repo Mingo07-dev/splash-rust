@@ -18,6 +18,7 @@ use splash_gguf::GgufFile;
 use splash_metal::Device;
 use splash_model::draft::Draft;
 use splash_model::glimmer::graph::Model as Glimmer;
+use splash_model::nemochonk::graph::Model as NemoChonk;
 use splash_model::qwen4::graph::Model;
 use splash_model::selection::RowMode;
 use splash_model::target::TargetModel;
@@ -91,6 +92,13 @@ pub fn streams(set: &str) -> Vec<Text> {
     streams.iter().map(text).collect()
 }
 
+/// The ids of the long text of `set`.
+pub fn long_ids(set: &str) -> Vec<u32> {
+    let bytes = std::fs::read(format!("{FOLDER}/{set}/ids.u32")).expect("the oracle's ids");
+    let ids = bytes.as_chunks().0.iter().map(|&id| u32::from_le_bytes(id));
+    ids.collect()
+}
+
 fn ids(list: &Value) -> Vec<u32> {
     serde_json::from_value(list.clone()).unwrap()
 }
@@ -160,6 +168,24 @@ pub fn load_glimmer<'a>(device: &Device, file: &'a GgufFile) -> Glimmer<'a> {
     let mut model = Glimmer::load(device, file).unwrap();
     model.mode = RowMode::Independent;
     model
+}
+
+pub fn nemo() -> GgufFile {
+    let path = std::env::var("SPLASH_RUST_NEMO_GGUF").expect("set SPLASH_RUST_NEMO_GGUF");
+    GgufFile::open(&path).expect("NemoChonk's GGUF opens")
+}
+
+/// NemoChonk, as it decodes one sequence.
+pub fn load_nemo<'a>(device: &Device, file: &'a GgufFile) -> NemoChonk<'a> {
+    let mut model = NemoChonk::load(device, file).unwrap();
+    model.mode = RowMode::Independent;
+    model
+}
+
+/// NemoChonk's draft, made for `model`, the one in `file`.
+pub fn nemo_draft(device: &Device, file: &GgufFile, model: &NemoChonk<'_>) -> Draft {
+    let folder = std::env::var("SPLASH_RUST_NEMO_DRAFT").expect("set SPLASH_RUST_NEMO_DRAFT");
+    Draft::load(device, Path::new(&folder), file, model).unwrap()
 }
 
 /// Glimmer's draft, made for `model`, the one in `file`.

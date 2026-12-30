@@ -19,6 +19,8 @@ const SPLIT_UNIT: u32 = 32;
 /// The fewest outputs and inputs of the wide tile, and the bytes of weights an
 /// input is read by where it is fastest (measured on an M1 Max).
 const WIDE_LEAST: u32 = 2048;
+/// What the inputs of its even splits are a multiple of.
+const WIDE_UNIT: u32 = 1024;
 const WIDE_SPREAD: u32 = 16_384;
 
 /// Whether the rows of a step may sum in an order that depends on how many they
@@ -122,7 +124,10 @@ pub fn linear_tile(
             })
         }
         _ if mode == RowMode::Independent && takes_wide(formats, outputs, inputs) => {
-            let splits = if formats.iter().all(|f| f.is_uniform()) {
+            // NemoChonk's 3072 inputs too are split as on the register tile,
+            // whose bits they keep.
+            let odd = !inputs.is_multiple_of(WIDE_LEAST);
+            let splits = if odd || formats.iter().all(|f| f.is_uniform()) {
                 splits(&REGISTER_TIERS)
             } else {
                 wide_splits(formats, outputs)
@@ -152,7 +157,7 @@ fn takes_wide(formats: &[&QuantFormat], outputs: u32, inputs: u32) -> bool {
     let whole = if formats.iter().all(|f| f.is_uniform()) {
         formats.iter().all(|f| f.register_takes(inputs))
     } else {
-        inputs.is_multiple_of(WIDE_LEAST) && !formats.iter().any(|f| f.is_uniform())
+        inputs.is_multiple_of(WIDE_UNIT) && !formats.iter().any(|f| f.is_uniform())
     };
     whole && formats.iter().all(|f| f.wide) && outputs >= WIDE_LEAST && inputs >= WIDE_LEAST
 }
@@ -408,6 +413,23 @@ mod tests {
                 matches!(tile, Some(LinearTile::Register { .. })),
                 "{n} x {k}"
             );
+        }
+    }
+
+    #[test]
+    fn nemochonk_shapes_take_the_wide_tile_in_the_register_tiles_splits() {
+        for (n, k, splits) in [
+            (18_432, 3072, 2),
+            (12_288, 3072, 2),
+            (4608, 3072, 2),
+            (4096, 3072, 2),
+            (262_144, 3072, 1),
+        ] {
+            assert_eq!(register_splits(TensorType::Q8_0, n, k), splits, "{n} x {k}");
+            let format = QuantFormat::of(TensorType::Q8_0).unwrap();
+            let tile = linear_tile(RowMode::Independent, &[format], 1, n, k, 32);
+            let wide = LinearTile::Wide { lanes: 1, splits };
+            assert_eq!(tile, Some(wide), "{n} x {k}");
         }
     }
 

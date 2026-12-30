@@ -14,7 +14,7 @@ mod common;
 
 use common::glimmer::{Glimmer, HIDDEN};
 use common::rows::run;
-use common::teacher::{Forced, Run, TEXTS};
+use common::teacher::{Forced, ROWS, Run, TEXTS};
 use common::{ORACLE, ids_of};
 use splash_model::glimmer::graph::Model;
 use splash_model::selection::RowMode;
@@ -47,6 +47,7 @@ fn forced<'a>(glimmer: &'a Glimmer, model: &'a Model<'a>) -> Forced<'a, Model<'a
         device: &glimmer.device,
         model,
         folder: "glimmer/",
+        rows: ROWS,
     }
 }
 
@@ -86,7 +87,8 @@ fn independent_rows_leave_the_oracles_best_tokens() {
 fn long_texts_leave_the_oracles_logits() {
     let glimmer = Glimmer::open();
     let model = load(&glimmer, RowMode::Shared);
-    forced(&glimmer, &model).check_long(&LONG_TEXTS, LOGIT_ERROR);
+    let run = forced(&glimmer, &model).check_long(&LONG_TEXTS, LOGIT_ERROR);
+    assert_eq!(run.misses, 0, "another best token");
 }
 
 /// Layers whose streams the draft reads, and the tokens of the prompts after

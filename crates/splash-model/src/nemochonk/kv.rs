@@ -12,6 +12,9 @@ use super::Dimensions;
 use super::dimensions::Mixer;
 use crate::{ModelError, Result};
 
+/// The most tokens a sequence may hold: as many as were checked.
+pub const MOST_TOKENS: u32 = 131_072;
+
 /// Dimensions that share a scale.
 const SCALED: u32 = 128;
 /// Alignment of each part of a layer's memory.

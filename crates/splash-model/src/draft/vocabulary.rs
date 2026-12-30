@@ -97,3 +97,28 @@ pub(crate) fn narrowest<'a>(
 ) -> Option<&'a DraftHead> {
     heads.iter().find(|head| head.part.covers(recent, anchor))
 }
+
+/// Whether `text` has Latin letters, signs and symbols alone.
+pub(crate) fn latin(text: &[u8]) -> bool {
+    let of_latin = |c: char| {
+        matches!(c, '\0'..='\u{24f}' | '\u{300}'..='\u{36f}' | '\u{1e00}'..='\u{1eff}')
+            || matches!(c, '\u{2000}'..='\u{2bff}' | '\u{fe00}'..='\u{fe0f}' | '\u{1f000}'..='\u{1faff}')
+    };
+    std::str::from_utf8(text).is_ok_and(|text| text.chars().all(of_latin))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latin_text_has_no_letter_of_another_script() {
+        for text in [" perché", "straße", "Việt", " → €", "🙂", "x1"] {
+            assert!(latin(text.as_bytes()), "{text}");
+        }
+        for text in ["это", "日本", "ไทย", "aλ"] {
+            assert!(!latin(text.as_bytes()), "{text}");
+        }
+        assert!(!latin(b"\xe6\x97"), "part of a character");
+    }
+}

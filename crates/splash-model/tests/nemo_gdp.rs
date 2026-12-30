@@ -10,6 +10,7 @@ mod common;
 
 use common::nemo::{HIDDEN, Nemo, rows_of};
 use common::relative_error;
+use splash_metal::CommandGraph;
 use splash_model::nemochonk::dimensions::NEMO_95B;
 use splash_model::nemochonk::state::GdpState;
 use splash_model::nemochonk::weights::MixerWeights;
@@ -42,7 +43,7 @@ fn check(nemo: &Nemo, layer: u32, index: usize, steps: &[u32]) {
     let inputs = nemo.hidden_rows(total as usize);
     let most = *steps.iter().max().unwrap();
     let scratch = GdpScratch::new(&nemo.device, &NEMO_95B, most).unwrap();
-    let mut state = GdpState::new(&nemo.device, &NEMO_95B).unwrap();
+    let mut state = GdpState::new(&nemo.device, &NEMO_95B, Vec::new()).unwrap();
     let mut want = reference::GdpState::new(&NEMO_95B);
     let (mut worst_output, mut worst_memory) = (0f32, 0f32);
     let mut first = 0;
@@ -61,7 +62,7 @@ fn check(nemo: &Nemo, layer: u32, index: usize, steps: &[u32]) {
             )
             .unwrap();
         });
-        state.accept(rows).unwrap();
+        state.accept(&mut CommandGraph::new(), rows).unwrap();
 
         let (qkvg, beta_alpha) = (
             rows_of(&qkvg, count, QKVG),
@@ -90,5 +91,5 @@ fn single_rows_and_prompts_follow_the_recurrence() {
     let nemo = Nemo::open();
     check(&nemo, 0, 0, &[1, 1, 1, 1, 1, 2, 1]);
     // The last GDP layer: its part of the cells is the last too.
-    check(&nemo, 39, 31, &[37, 1, 6, 1, 1]);
+    check(&nemo, 39, 31, &[37, 1, 6, 8, 1, 9, 1]);
 }

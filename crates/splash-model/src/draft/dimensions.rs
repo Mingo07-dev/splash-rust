@@ -10,7 +10,7 @@ use crate::ops::{
     CANDIDATES, CONV_GROUP, CONV_TAPS, DRAFT_HEAD, DRAFT_ROWS, DRAFT_WINDOW, DraftHeads,
     NormEpsilon, SELECTOR_RANK,
 };
-use crate::target::TargetSizes;
+use crate::target::{Taps, TargetSizes};
 use crate::{ModelError, Result};
 
 const ARCHITECTURE: &str = "DFlash2DraftModel";
@@ -112,6 +112,10 @@ impl DraftDimensions {
         for rotation in [config, &config["rope_parameters"]] {
             stated(rotation, "partial_rotary_factor", &|v| *v == 1.0)?;
         }
+        expect(draft, "tap_mode", |v| match target.taps {
+            Taps::Outputs => v.is_null(),
+            Taps::Inputs => v == "readout",
+        })?;
         stated(draft, "attention_mode", &|v| v == "gqa")?;
         stated(draft, "input_embedding_scale", &|v| *v == 1.0)?;
         stated(draft, "output_multiplier", &|v| *v == 1.0)?;
@@ -131,7 +135,12 @@ impl DraftDimensions {
             ("convolution taps", self.conv_taps, CONV_TAPS),
             ("convolution group", self.conv_group, CONV_GROUP),
             ("selector rank", self.selector_rank, SELECTOR_RANK),
-            ("selector tokens", self.selector_tokens, CANDIDATES),
+            // It may choose among fewer than it was trained on.
+            (
+                "selector tokens",
+                self.selector_tokens.min(CANDIDATES),
+                CANDIDATES,
+            ),
         ] {
             if value != wanted {
                 let shape = format!("a draft of {what} {value}: the kernels take {wanted}");
@@ -142,10 +151,14 @@ impl DraftDimensions {
     }
 
     fn fits(&self, target: TargetSizes) -> Result<()> {
+        let taps = match target.taps {
+            Taps::Outputs => target.layers,
+            Taps::Inputs => target.layers + 1,
+        };
         let fits = self.hidden == target.hidden
             && self.vocabulary == target.vocabulary
             && self.mask_token < target.vocabulary
-            && self.captured_layers.iter().all(|&l| l < target.layers)
+            && self.captured_layers.iter().all(|&l| l < taps)
             && self.captured_layers.is_sorted_by(|a, b| a < b);
         fits.then_some(()).ok_or_else(|| {
             ModelError::Unsupported("the draft was made for another model".to_owned())
@@ -239,6 +252,7 @@ mod tests {
 
     use super::*;
     use crate::glimmer::dimensions::GLIMMER_30B;
+    use crate::nemochonk::dimensions::NEMO_95B;
     use crate::qwen4::dimensions::QWEN4_35B;
 
     fn config() -> Value {
@@ -253,6 +267,7 @@ mod tests {
                 "block_size": 8, "target_layer_ids": [19, 23, 27, 31, 35],
                 "mask_token_id": 248_077, "conv_kernel_size": 2, "conv_group_size": 16,
                 "selector_rank": 256, "selector_top_k": 16, "output_multiplier": 1.0,
+                "tap_mode": null,
                 "final_logit_softcapping": null, "attention_mode": "gqa",
                 "input_embedding_scale": 1.0, "valid_vocab_size": 248_320,
             },
@@ -283,6 +298,24 @@ mod tests {
         })
     }
 
+    fn nemochonk_config() -> Value {
+        json!({
+            "architectures": ["DFlash2DraftModel"],
+            "hidden_size": 3072, "vocab_size": 262_144, "num_hidden_layers": 5,
+            "num_attention_heads": 16, "num_key_value_heads": 2, "head_dim": 128,
+            "intermediate_size": 6144, "rms_norm_eps": 1e-6, "rope_theta": 10000.0,
+            "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"},
+            "sliding_window": 2048, "use_sliding_window": true, "hidden_act": "silu",
+            "attention_bias": false, "is_causal": true, "tie_word_embeddings": false,
+            "num_target_layers": 72,
+            "dflash_config": {
+                "block_size": 16, "target_layer_ids": [5, 21, 39, 57, 72],
+                "tap_mode": "readout", "mask_token_id": 999, "conv_kernel_size": 2,
+                "conv_group_size": 16, "selector_rank": 256, "selector_top_k": 32,
+            },
+        })
+    }
+
     #[test]
     fn a_config_gives_the_dimensions() {
         let dims = DraftDimensions::from_config(&config(), QWEN4_35B.sizes()).unwrap();
@@ -299,6 +332,34 @@ mod tests {
         );
         assert_eq!((dims.rope_theta, dims.norm_epsilon), (5e5, NormEpsilon::E5));
         assert!(!dims.causal && dims.projections == StoredProjections::FractionalQ4);
+    }
+
+    #[test]
+    fn nemochonks_draft_reads_what_its_blocks_take() {
+        let sizes = NEMO_95B.sizes();
+        let dims = DraftDimensions::from_config(&nemochonk_config(), sizes).unwrap();
+        assert_eq!(dims.captured_layers, [5, 21, 39, 57, 72]);
+        assert_eq!((dims.block, dims.selector_tokens), (16, 32));
+        assert_eq!((dims.rope_theta, dims.mask_token), (1e4, 999));
+        for (at, value) in [
+            ("/dflash_config/tap_mode", Value::Null),
+            ("/dflash_config/tap_mode", json!("block_readout")),
+            ("/dflash_config/target_layer_ids", json!([5, 73])),
+            ("/dflash_config/selector_top_k", json!(8)),
+            ("/num_target_layers", json!(40)),
+        ] {
+            assert!(
+                changed(nemochonk_config(), at, value, sizes).is_err(),
+                "{at}"
+            );
+        }
+        let readouts = changed(
+            config(),
+            "/dflash_config/tap_mode",
+            json!("readout"),
+            QWEN4_35B.sizes(),
+        );
+        assert!(readouts.is_err());
     }
 
     #[test]

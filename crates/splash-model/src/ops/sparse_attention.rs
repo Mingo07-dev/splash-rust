@@ -404,3 +404,55 @@ pub fn attend_keys(
     ));
     Ok(())
 }
+
+#[cfg(all(test, target_os = "macos", target_arch = "aarch64"))]
+mod tests {
+    use super::*;
+    use crate::nemochonk::dimensions::NEMO_95B;
+
+    /// The keys above the lowest that is selected, then the first of those at it.
+    fn best(scores: &[f32], count: usize) -> Vec<u32> {
+        let mut sorted = scores.to_vec();
+        sorted.sort_by(|a, b| b.total_cmp(a));
+        let lowest = sorted[count - 1];
+        let at = |wanted: fn(&f32, &f32) -> bool| {
+            let found = scores.iter().zip(0u32..);
+            found.filter_map(move |(score, key)| wanted(score, &lowest).then_some(key))
+        };
+        at(f32::gt).chain(at(f32::eq)).take(count).collect()
+    }
+
+    /// The one best key is alone in the highest bin of every pass, and few of a
+    /// pass's keys are missing after it: a thread that saw another's result as
+    /// the state before it would choose that bin too.
+    #[test]
+    fn a_rows_keys_are_the_same_every_time() {
+        const AGAIN: usize = 16_000;
+        let device = Device::new().unwrap();
+        let count = NEMO_95B.selected_keys;
+        let position = count + 9;
+        let scratch = SparseScratch::new(&device, &NEMO_95B, 1, position + 1).unwrap();
+        let mut scores: Vec<f32> = (0..=position)
+            .map(|key| 1.0 + (key * 7919 % (position + 1)) as f32 / 4096.0)
+            .collect();
+        scores[77] = 1e6;
+        let written = device.buffer_with(&scores).unwrap();
+        let scratch = SparseScratch {
+            scores: written,
+            ..scratch
+        };
+        let selected: Vec<Buffer> = (0..AGAIN)
+            .map(|_| device.buffer(count as usize * 4, Storage::Shared).unwrap())
+            .collect();
+        let mut graph = CommandGraph::new();
+        for selected in &selected {
+            select_one(&mut graph, &NEMO_95B, position, selected, &scratch);
+        }
+        device.run(&graph).unwrap();
+        let want = best(&scores, count as usize);
+        let other = selected
+            .iter()
+            .filter(|got| got.read::<u32>().unwrap() != want);
+        assert_eq!(other.count(), 0, "of {AGAIN} selections");
+    }
+}

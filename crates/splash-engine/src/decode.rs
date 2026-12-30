@@ -237,12 +237,16 @@ impl<'a, M: TargetModel> Sequence<'a, M> {
         // not wait for the host in between.
         let mut running: Option<Running> = None;
         let mut left = tokens.len();
-        for tokens in tokens.chunks(PROMPT_ROWS as usize) {
+        let (asked, opening) = tokens.split_at(left.saturating_sub(M::OPENING));
+        let steps = asked.chunks(PROMPT_ROWS as usize);
+        for tokens in steps.chain((!opening.is_empty()).then_some(opening)) {
             if cancelled() {
                 // The step still running is waited for as it is dropped.
                 return Ok(Vec::new());
             }
-            if self.prefix.is_copy_due() {
+            // A prompt that is all opening goes on from a copy as good.
+            let opens = left == opening.len() && !asked.is_empty();
+            if opens || self.prefix.is_copy_due() {
                 if let Some(before) = running.take() {
                     before.wait()?;
                 }
@@ -264,7 +268,9 @@ impl<'a, M: TargetModel> Sequence<'a, M> {
         if let Some(step) = running {
             step.wait()?;
         }
-        self.keep_copy()?;
+        if opening.is_empty() {
+            self.keep_copy()?;
+        }
         // A prompt's step leaves the logits of its last row alone.
         Ok(vec![self.sampler.token(0)?])
     }

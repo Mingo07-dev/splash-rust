@@ -1,7 +1,7 @@
 // splash-rust: changed from iansltx/splash
 // (bb82b06f), runtime/metal/kernels/shared/gdp.metal. Apache-2.0; see NOTICE.
 // Changes: the state is read from one buffer and written to another, which
-// may be the same.
+// may be the same; the fused decode takes up to eight rows.
 #include "metal/abi/NemoChonk.h"
 
 #include <metal_stdlib>
@@ -194,11 +194,16 @@ kernel void nemo_gdp_scan(device const float *conv_out [[buffer(0)]],
   state_row[k_lane * 4u + 3u] = m3;
 }
 
-// Single-dispatch fully fused GDP decode (tokens == 1):
+// The most rows of a decode step: more would not fit in threadgroup memory.
+constant uint kGdpDecodeRows = 8;
+
+// Single-dispatch fully fused GDP decode of up to ROWS rows, each of which leaves
+// the same bits whatever the others are:
 // conv1d + silu + conv_state update + L2 norm q/k + beta/decay + 3-Householder ssm_state update
 // + output readout + silu(g) + per-head RMSNorm * ssm_norm -> dst_bf16.
 // Eliminates 3 dispatches per GDP layer (96 dispatches/token) and all intermediate DRAM buffers.
 // Grid: (heads=24, 1, 1), TG: (32, 8, 1) = 256 threads.
+template <uint ROWS>
 kernel void nemo_gdp_decode_fused(device const bfloat *qkvg [[buffer(0)]],
                                   device const bfloat *ba [[buffer(1)]],
                                   device const float *conv_w [[buffer(2)]],
@@ -214,33 +219,38 @@ kernel void nemo_gdp_decode_fused(device const bfloat *qkvg [[buffer(0)]],
                                   uint group [[threadgroup_position_in_grid]],
                                   uint lane [[thread_index_in_simdgroup]],
                                   uint sg [[simdgroup_index_in_threadgroup]]) {
-  threadgroup float4 tg_q[32];      // 512 B
-  threadgroup float4 tg_k[3][32];   // 1536 B
-  threadgroup float tg_v[3][64];    // 768 B
-  threadgroup float tg_beta[3];
-  threadgroup float tg_decay[1];
-  threadgroup float tg_gated[64];   // 256 B
-  threadgroup float red[2];
+  // Each row: 512 B, 1536 B, 768 B, and 256 B of gated outputs.
+  threadgroup float4 tg_q[ROWS][32];
+  threadgroup float4 tg_k[ROWS][3][32];
+  threadgroup float tg_v[ROWS][3][64];
+  threadgroup float tg_beta[ROWS][3];
+  threadgroup float tg_decay[ROWS];
+  threadgroup float tg_gated[ROWS][64];
+  threadgroup float red[ROWS][2];
 
   const uint h = group;
+  const uint rows = min(p.tokens, ROWS);
   if (h >= p.heads) return;
   const uint tid = sg * 32 + lane;
   const uint C = p.conv_channels;
   const uint q_dim = p.heads * p.key_dim;
   const uint v_base = q_dim + p.householder * q_dim;
 
-  // Helper: causal conv1d + silu + conv_state shift for one channel c.
-  const auto conv_ch = [&](uint c) -> float {
-    const float s0 = conv_from[c];
-    const float s1 = conv_from[C + c];
-    const float s2 = conv_from[2 * C + c];
-    const float x = float(qkvg[c]);
+  // Channel c of the row `at` rows after the oldest one the state holds.
+  const auto input = [&](uint at, uint c) -> float {
+    return at < 3 ? conv_from[at * C + c] : float(qkvg[ulong(at - 3) * p.qkvg_stride + c]);
+  };
+  // Helper: causal conv1d + silu for one channel c of row t.
+  const auto conv_ch = [&](uint t, uint c) -> float {
     const float4 w = *reinterpret_cast<device const float4 *>(conv_w + ulong(c) * 4);
-    const float sum = s0 * w.x + s1 * w.y + s2 * w.z + x * w.w;
-    conv_to[c] = s1;
-    conv_to[C + c] = s2;
-    conv_to[2 * C + c] = x;
+    const float sum = input(t, c) * w.x + input(t + 1, c) * w.y + input(t + 2, c) * w.z + input(t + 3, c) * w.w;
     return sum / (1.0f + exp(-sum));
+  };
+  const auto keep_history = [&](uint c) {
+    const float3 last = float3(input(rows, c), input(rows + 1, c), input(rows + 2, c));
+    conv_to[c] = last.x;
+    conv_to[C + c] = last.y;
+    conv_to[2 * C + c] = last.z;
   };
 
   // Step 1: Conv1d + SiLU for all 704 channels belonging to head h (q=128, k=3*128, v=3*64).
@@ -248,70 +258,87 @@ kernel void nemo_gdp_decode_fused(device const bfloat *qkvg [[buffer(0)]],
   if (sg < 4) {
     const uint base_c = (sg == 0) ? (h * p.key_dim) : (q_dim + ((sg - 1) * p.heads + h) * p.key_dim);
     const uint c0 = base_c + lane * 4;
-    const float4 cv = float4(conv_ch(c0 + 0), conv_ch(c0 + 1), conv_ch(c0 + 2), conv_ch(c0 + 3));
-    const float sq = simd_sum(dot(cv, cv));
-    const float extra = (sg == 0) ? rsqrt(float(p.key_dim)) : 1.0f;
-    const float4 norm_v = cv * (rsqrt(sq + 1e-6f) * extra);
-    if (sg == 0) tg_q[lane] = norm_v;
-    else tg_k[sg - 1][lane] = norm_v;
+    for (uint t = 0; t < rows; ++t) {
+      const float4 cv = float4(conv_ch(t, c0 + 0), conv_ch(t, c0 + 1), conv_ch(t, c0 + 2), conv_ch(t, c0 + 3));
+      const float sq = simd_sum(dot(cv, cv));
+      const float extra = (sg == 0) ? rsqrt(float(p.key_dim)) : 1.0f;
+      const float4 norm_v = cv * (rsqrt(sq + 1e-6f) * extra);
+      if (sg == 0) tg_q[t][lane] = norm_v;
+      else tg_k[t][sg - 1][lane] = norm_v;
+    }
+    for (uint i = 0; i < 4; ++i) keep_history(c0 + i);
   } else {
     const uint v_tid = (sg - 4) * 32 + lane; // 0..127
     for (uint idx = v_tid; idx < 192; idx += 128) {
       const uint r = idx / 64;
       const uint d = idx % 64;
-      tg_v[r][d] = conv_ch(v_base + (r * p.heads + h) * p.val_dim + d);
+      const uint c = v_base + (r * p.heads + h) * p.val_dim + d;
+      for (uint t = 0; t < rows; ++t) tg_v[t][r][d] = conv_ch(t, c);
+      keep_history(c);
     }
   }
-  if (tid == 0) {
+  if (tid < rows) {
+    device const bfloat *ba_row = ba + ulong(tid) * p.ba_stride;
     for (uint r = 0; r < 3; ++r) {
-      const float b_raw = float(ba[r * p.heads + h]);
-      tg_beta[r] = 1.0f / (1.0f + exp(-b_raw));
+      const float b_raw = float(ba_row[r * p.heads + h]);
+      tg_beta[tid][r] = 1.0f / (1.0f + exp(-b_raw));
     }
-    const float a_raw = float(ba[3 * p.heads + h]) + dt_bias[h];
+    const float a_raw = float(ba_row[3 * p.heads + h]) + dt_bias[h];
     const float sp = a_raw > 20.0f ? a_raw : log(1.0f + exp(a_raw));
-    tg_decay[0] = exp(ssm_a[h] * sp);
+    tg_decay[tid] = exp(ssm_a[h] * sp);
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   // Step 2: 3-Householder state update + readout + output gating.
   // 8 simdgroups cover all 64 dv rows (8 rows per simdgroup).
-  const float g_exp = tg_decay[0];
-  const float b0 = tg_beta[0], b1 = tg_beta[1], b2 = tg_beta[2];
-  const float4 k0 = tg_k[0][lane], k1 = tg_k[1][lane], k2 = tg_k[2][lane];
-  const float4 qv = tg_q[lane];
   const ulong head_state_off = ulong(h) * p.val_dim * p.key_dim;
-
   for (uint iter = 0; iter < 8; ++iter) {
     const uint dv = iter * 8 + sg;
     const ulong st_off = head_state_off + ulong(dv) * p.key_dim + lane * 4;
     float4 ls = *reinterpret_cast<device const float4 *>(ssm_from + st_off);
-    ls *= g_exp;
-    ls += ((tg_v[0][dv] - simd_sum(dot(ls, k0))) * b0) * k0;
-    ls += ((tg_v[1][dv] - simd_sum(dot(ls, k1))) * b1) * k1;
-    ls += ((tg_v[2][dv] - simd_sum(dot(ls, k2))) * b2) * k2;
-    *reinterpret_cast<device float4 *>(ssm_to + st_off) = ls;
+    for (uint t = 0; t < rows; ++t) {
+      const float4 k0 = tg_k[t][0][lane], k1 = tg_k[t][1][lane], k2 = tg_k[t][2][lane];
+      ls *= tg_decay[t];
+      ls += ((tg_v[t][0][dv] - simd_sum(dot(ls, k0))) * tg_beta[t][0]) * k0;
+      ls += ((tg_v[t][1][dv] - simd_sum(dot(ls, k1))) * tg_beta[t][1]) * k1;
+      ls += ((tg_v[t][2][dv] - simd_sum(dot(ls, k2))) * tg_beta[t][2]) * k2;
 
-    const float o = simd_sum(dot(ls, qv));
-    if (lane == 0) {
-      const float g = float(qkvg[C + h * p.val_dim + dv]);
-      tg_gated[dv] = o * (g / (1.0f + exp(-g)));
+      const float o = simd_sum(dot(ls, tg_q[t][lane]));
+      if (lane == 0) {
+        const float g = float(qkvg[ulong(t) * p.qkvg_stride + C + h * p.val_dim + dv]);
+        tg_gated[t][dv] = o * (g / (1.0f + exp(-g)));
+      }
     }
+    *reinterpret_cast<device float4 *>(ssm_to + st_off) = ls;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
   // Step 3: Per-head RMSNorm (head_dim=64, eps=1e-5) * ssm_norm -> dst_bf16.
   if (tid < 64) {
-    const float gv = tg_gated[tid];
-    const float sq = simd_sum(gv * gv);
-    if (lane == 0) red[sg] = sq;
+    for (uint t = 0; t < rows; ++t) {
+      const float gv = tg_gated[t][tid];
+      const float sq = simd_sum(gv * gv);
+      if (lane == 0) red[t][sg] = sq;
+    }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   if (tid < 64) {
-    const float inv = rsqrt((red[0] + red[1]) / float(p.val_dim) + p.rms_eps);
     const uint ch = h * p.val_dim + tid;
-    dst_bf16[ch] = bfloat(tg_gated[tid] * inv * ssm_norm[ch]);
+    for (uint t = 0; t < rows; ++t) {
+      const float inv = rsqrt((red[t][0] + red[t][1]) / float(p.val_dim) + p.rms_eps);
+      dst_bf16[ulong(t) * (p.heads * p.val_dim) + ch] = bfloat(tg_gated[t][tid] * inv * ssm_norm[ch]);
+    }
   }
 }
+
+template [[host_name("nemo_gdp_decode_fused")]] kernel void nemo_gdp_decode_fused<1>(
+    device const bfloat *, device const bfloat *, device const float *, device const float *,
+    device const float *, device const float *, device const float *, device float *,
+    device const float *, device float *, device bfloat *, constant NemoGdpParams &, uint, uint, uint);
+template [[host_name("nemo_gdp_decode_fused_rows")]] kernel void nemo_gdp_decode_fused<kGdpDecodeRows>(
+    device const bfloat *, device const bfloat *, device const float *, device const float *,
+    device const float *, device const float *, device const float *, device float *,
+    device const float *, device float *, device bfloat *, constant NemoGdpParams &, uint, uint, uint);
 
 // Mamba2 output gating BEFORE per-head RMSNorm (head_dim=64, eps=1e-5) * ssm_norm -> BF16.
 // Grid: (heads=24, tokens=T, 1), TG: (64, 1, 1).

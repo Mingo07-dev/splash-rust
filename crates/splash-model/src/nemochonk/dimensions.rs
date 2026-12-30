@@ -8,10 +8,22 @@ use splash_gguf::{Metadata, Value};
 
 use crate::Result;
 use crate::metadata::{mismatch, require_architecture, require_counts, require_float};
-use crate::target::TargetSizes;
+use crate::sampling::Sampling;
+use crate::target::{Taps, TargetSizes};
 
 /// What a GGUF of this family names as its `general.architecture`.
 pub const ARCHITECTURE: &str = "nemochonk";
+
+/// The token that ends an answer, `</s>`.
+pub const STOP_TOKENS: [u32; 1] = [2];
+
+/// How tokens are chosen when a request does not say: as Mistral recommends for
+/// its model. Neither the file nor iansltx's engine names any.
+pub const DEFAULT_SAMPLING: Sampling = Sampling {
+    temperature: 1.0,
+    min_p: 0.005,
+    ..Sampling::GREEDY
+};
 
 /// A layer's blocks: `M` mixes by gated delta products and `*` by sparse
 /// attention; a dense network (`-`) or experts (`E`) may follow in the layer.
@@ -171,9 +183,11 @@ impl Dimensions {
         Ok(())
     }
 
+    /// Its drafts count mixers and networks as layers.
     pub fn sizes(&self) -> TargetSizes {
         TargetSizes {
-            layers: self.layers,
+            layers: PATTERN.len() as u32,
+            taps: Taps::Inputs,
             hidden: self.hidden,
             vocabulary: self.vocabulary,
         }
@@ -197,6 +211,16 @@ impl Dimensions {
             }
         }
         kinds
+    }
+
+    /// The mixers and networks before each layer, and before the head.
+    pub fn block_places(&self) -> Vec<u32> {
+        let mut places = vec![0];
+        for kind in self.layer_kinds() {
+            let blocks = 1 + u32::from(kind.feed_forward.is_some());
+            places.push(places[places.len() - 1] + blocks);
+        }
+        places
     }
 
     /// Columns of the queries of a GDP row, and of each of its keys.
@@ -326,6 +350,17 @@ mod tests {
         // The mixers right before an attention have nothing after them.
         let none = at(|k| k.feed_forward.is_none());
         assert_eq!(none, [2, 6, 11, 16, 21, 26, 31, 35]);
+    }
+
+    #[test]
+    fn the_blocks_before_a_layer_are_the_patterns() {
+        let places = NEMO_95B.block_places();
+        assert_eq!(places.len(), 41);
+        assert_eq!(places[40] as usize, PATTERN.len());
+        for (place, layer) in places.iter().zip(NEMO_95B.layer_kinds()) {
+            let mixer = PATTERN.as_bytes()[*place as usize];
+            assert_eq!(mixer == b'M', layer.mixer == Mixer::Gdp, "{place}");
+        }
     }
 
     #[test]

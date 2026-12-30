@@ -58,6 +58,9 @@ pub trait TargetModel: DraftTarget {
     /// Copies of a lane's states kept at most on the way through a prompt, for
     /// others that begin as it does.
     const COPIES: usize;
+    /// Tokens at the end of a chat's prompt that only open the answer, and that
+    /// the next turn may lack: the prompt's own copy is kept before them.
+    const OPENING: usize = 0;
     /// Milliseconds of a cycle that tries 0, 1, ... guesses, as measured.
     const CYCLE_COSTS: &'static [f32];
 
@@ -156,10 +159,21 @@ pub struct PictureRows {
     pub rows: Buffer,
 }
 
+/// The rows of a target's layer that a draft reads.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Taps {
+    /// Those the layer leaves.
+    Outputs,
+    /// The normalized ones it takes, or, by the number of layers, the head.
+    Inputs,
+}
+
 /// The sizes of a model that a draft must have been made for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TargetSizes {
     pub layers: u32,
+    /// What a draft reads of a layer.
+    pub taps: Taps,
     pub hidden: u32,
     pub vocabulary: u32,
 }

@@ -71,11 +71,17 @@ pub struct Prompts {
 impl Prompts {
     /// Those in the oracle's sets of a family, whose names begin with `folder`.
     pub fn read(folder: &str, rest: usize, leaves: [u32; 2]) -> Self {
-        let mut short = teacher_of(&format!("{folder}decode")).into_iter();
         let mut long = streams(&format!("{folder}long")).into_iter();
+        let long = [(); 2].map(|()| long.next().unwrap().prompt);
+        Self::with_long(folder, long, rest, leaves)
+    }
+
+    /// As [`Self::read`], with `long` prompts from elsewhere.
+    pub fn with_long(folder: &str, long: [Vec<u32>; 2], rest: usize, leaves: [u32; 2]) -> Self {
+        let mut short = teacher_of(&format!("{folder}decode")).into_iter();
         Self {
             short: [(); 2].map(|()| short.next().unwrap().0.prompt),
-            long: [(); 2].map(|()| long.next().unwrap().prompt),
+            long,
             rest,
             leaves,
         }
@@ -132,8 +138,13 @@ pub fn prompts_that_begin_alike<'a, M: TargetModel + 'a>(
 
     let mut used = new(room, penalized);
     let want = decode(&mut used, &whole);
-    resume(&mut used, &whole, penalized, COPIED);
-    assert_eq!(decode(&mut used, &whole[COPIED..]), want, "the same prompt");
+    // A copy of a whole prompt leaves it nothing to read.
+    let held = match M::OPENING {
+        0 => COPIED,
+        opening => whole.len() - opening,
+    };
+    resume(&mut used, &whole, penalized, held);
+    assert_eq!(decode(&mut used, &whole[held..]), want, "the same prompt");
 
     let want = decode(&mut new(room, penalized), &edited);
     resume(&mut used, &edited, penalized, COPIED);
@@ -149,9 +160,10 @@ pub fn prompts_that_begin_alike<'a, M: TargetModel + 'a>(
 
     let (answer, _) = want;
     let next = [&edited[..], &answer[..], &whole[..COUNT]].concat();
-    resume(&mut used, &next, Sampling::GREEDY, edited.len());
+    let held = edited.len() - M::OPENING;
+    resume(&mut used, &next, Sampling::GREEDY, held);
     let start = Instant::now();
-    let (got, _) = decode(&mut used, &next[edited.len()..]);
+    let (got, _) = decode(&mut used, &next[held..]);
     println!("a turn took {:.2} s", start.elapsed().as_secs_f64());
     let (want, _) = decode(&mut new(room, Sampling::GREEDY), &next);
     let same = shared(&got, &want);

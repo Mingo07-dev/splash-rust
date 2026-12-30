@@ -12,7 +12,7 @@
 mod common;
 
 use common::M6;
-use common::teacher::{Forced, TEXTS};
+use common::teacher::{Forced, ROWS, TEXTS};
 use splash_model::qwen4::graph::Model;
 
 /// Mean error of a text's best logits in the oracle's own steps (6.2e-6 at
@@ -43,6 +43,7 @@ fn forced_texts_leave_the_oracles_logits() {
         device: &m6.device,
         model: &model,
         folder: "",
+        rows: ROWS,
     };
     let runs = TEXTS.map(|name| forced.check(&[name], LOGIT_ERROR));
     let misses: usize = runs.iter().map(|run| run.misses).sum();
@@ -54,5 +55,6 @@ fn forced_texts_leave_the_oracles_logits() {
     assert!(run.misses * ROWS_A_MISS <= run.rows, "{} rows", run.misses);
     // Prompts past the dense attention's tokens, then rows that select their
     // blocks too.
-    forced.check_long(&LONG_TEXTS, LOGIT_ERROR);
+    let run = forced.check_long(&LONG_TEXTS, LOGIT_ERROR);
+    assert_eq!(run.misses, 0, "another best token");
 }

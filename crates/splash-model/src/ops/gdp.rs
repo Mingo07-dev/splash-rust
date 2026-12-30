@@ -3,7 +3,8 @@
 //! Translated in part from iansltx/splash (bb82b06f),
 //! runtime/ops/ResidentOps.cpp (`addGdpDecodeFused`, `addGdpPrefill`) and with
 //! the parameters of runtime/metal/abi/NemoChonk.h (Apache-2.0; see NOTICE).
-//! Changes: the state goes from one cell to another.
+//! Changes: the state goes from one cell to another, and a decode step has up
+//! to eight rows.
 
 use splash_metal::{Buffer, CommandGraph, Device, PipelineKey, Size3, Storage};
 
@@ -16,6 +17,10 @@ use crate::{ModelError, Result};
 /// Value rows of a head one threadgroup of the scan carries.
 const SCAN_ROWS: u32 = 16;
 const SCAN_THREADS: u32 = 128;
+
+/// Rows up to which a step is a decode step: each leaves the bits it would have
+/// left alone. `kGdpDecodeRows` of the kernels.
+pub const GDP_DECODE_ROWS: u32 = 8;
 
 /// `NemoGdpParams`.
 #[repr(C)]
@@ -33,7 +38,24 @@ struct Params {
     epsilon: f32,
 }
 
-/// What lies between the dispatches of more than one row.
+impl Params {
+    fn new(dims: &Dimensions, weights: &GdpWeights, rows: u32) -> Self {
+        Self {
+            rows,
+            heads: dims.gdp_heads,
+            key: dims.gdp_key,
+            value: dims.gdp_value,
+            writes: dims.gdp_writes,
+            taps: dims.conv_taps,
+            mixed: dims.gdp_mixed(),
+            qkvg_stride: weights.qkvg.rows,
+            beta_alpha_stride: weights.beta_alpha.rows,
+            epsilon: dims.norm_epsilon,
+        }
+    }
+}
+
+/// What lies between the dispatches of a prompt's rows.
 #[derive(Clone, Debug)]
 pub struct GdpScratch {
     rows: u32,
@@ -46,8 +68,8 @@ pub struct GdpScratch {
 impl GdpScratch {
     /// Scratch for steps of up to `rows` rows.
     pub fn new(device: &Device, dims: &Dimensions, rows: u32) -> Result<Self> {
-        // One row needs none.
-        let held = if rows > 1 { rows } else { 0 };
+        // A decode step needs none.
+        let held = if rows > GDP_DECODE_ROWS { rows } else { 0 };
         let floats = |columns: u32| {
             let bytes = held as usize * columns as usize * size_of::<f32>();
             device.buffer(bytes.max(16), Storage::Private)
@@ -81,53 +103,26 @@ pub fn gdp(
             "a GDP step of {rows} rows"
         )));
     }
-    let params = Params {
-        rows,
-        heads: dims.gdp_heads,
-        key: dims.gdp_key,
-        value: dims.gdp_value,
-        writes: dims.gdp_writes,
-        taps: dims.conv_taps,
-        mixed: dims.gdp_mixed(),
-        qkvg_stride: weights.qkvg.rows,
-        beta_alpha_stride: weights.beta_alpha.rows,
-        epsilon: dims.norm_epsilon,
-    };
+    if rows <= GDP_DECODE_ROWS {
+        return gdp_decode(
+            graph,
+            dims,
+            weights,
+            index,
+            step,
+            [qkvg, beta_alpha],
+            output,
+        );
+    }
+    let params = Params::new(dims, weights, rows);
     let [history, memory] = step.layout.parts(&step.current, index)?;
     let [next_history, next_memory] = step.layout.parts(&step.next, index)?;
-    let [convolution, a, dt_bias, norm] = [
-        &weights.convolution,
-        &weights.a,
-        &weights.dt_bias,
-        &weights.norm,
-    ]
-    .map(|floats| &floats.buffer);
+    let [convolution, a, dt_bias, norm] = weights.floats();
     let mut push = |kernel: &str, buffers: &[&Buffer], groups, threads| {
         let buffers = buffers.iter().map(|&buffer| buffer.clone()).collect();
         let pipeline = PipelineKey::new(format!("nemo_gdp_{kernel}"));
         graph.push(dispatch(pipeline, buffers, &params, groups, threads));
     };
-    if rows == 1 {
-        push(
-            "decode_fused",
-            &[
-                qkvg,
-                beta_alpha,
-                convolution,
-                a,
-                dt_bias,
-                norm,
-                &history,
-                &next_history,
-                &memory,
-                &next_memory,
-                output,
-            ],
-            Size3::linear(dims.gdp_heads),
-            GROUP_THREADS,
-        );
-        return Ok(());
-    }
     let GdpScratch {
         mixed,
         beta,
@@ -160,5 +155,47 @@ pub fn gdp(
         each_head,
         dims.gdp_value,
     );
+    Ok(())
+}
+
+/// [`gdp`] over a decode step's rows.
+pub fn gdp_decode(
+    graph: &mut CommandGraph,
+    dims: &Dimensions,
+    weights: &GdpWeights,
+    index: usize,
+    step: &GdpStep,
+    [qkvg, beta_alpha]: [&Buffer; 2],
+    output: &Buffer,
+) -> Result<()> {
+    let [history, memory] = step.layout.parts(&step.current, index)?;
+    let [next_history, next_memory] = step.layout.parts(&step.next, index)?;
+    let [convolution, a, dt_bias, norm] = weights.floats();
+    let buffers = [
+        qkvg,
+        beta_alpha,
+        convolution,
+        a,
+        dt_bias,
+        norm,
+        &history,
+        &next_history,
+        &memory,
+        &next_memory,
+        output,
+    ];
+    // The kernel for more rows takes threadgroup memory for all of them.
+    let kernel = if step.rows == 1 {
+        "nemo_gdp_decode_fused"
+    } else {
+        "nemo_gdp_decode_fused_rows"
+    };
+    graph.push(dispatch(
+        PipelineKey::new(kernel),
+        buffers.map(Buffer::clone).to_vec(),
+        &Params::new(dims, weights, step.rows),
+        Size3::linear(dims.gdp_heads),
+        GROUP_THREADS,
+    ));
     Ok(())
 }

@@ -2,7 +2,8 @@
 // (bb82b06f), runtime/metal/kernels/shared/dsa_attention.metal. Apache-2.0; see NOTICE.
 // Changes: a token's slot is its position, without a page table; a decode
 // row's keys are chosen in the order of a prompt row's, whichever group comes
-// first; its attention has the parts it has in a step of its own.
+// first; a decode row reads its selection's state before another thread writes it;
+// its attention has the parts it has in a step of its own.
 #include "metal/abi/NemoChonk.h"
 #include "metal/kernels/common/sgmatrix.h"
 
@@ -636,17 +637,18 @@ kernel void nemo_dsa_topk_decode_step(device uint *scratch [[buffer(0)]],
     my_sum += c;
   }
 
+  // Before the barrier: after it, one thread writes the next pass's state.
+  const uint prefix = (p.pass == 0u) ? 0u : scratch[kTopkStateBase + 0u];
+  const uint pmask = (p.pass == 0u) ? 0u : scratch[kTopkStateBase + 1u];
+  const uint rem = (p.pass == 0u) ? p.top_k : scratch[kTopkStateBase + 2u];
+
   const uint sg_ex = simd_prefix_exclusive_sum(my_sum);
   if (lane == 31u) sg_totals[sg] = sg_ex + my_sum;
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
 
   uint sg_before = 0u;
   for (uint s = 0; s < sg; ++s) sg_before += sg_totals[s];
   const uint before = sg_before + sg_ex;
-
-  const uint prefix = (p.pass == 0u) ? 0u : scratch[kTopkStateBase + 0u];
-  const uint pmask = (p.pass == 0u) ? 0u : scratch[kTopkStateBase + 1u];
-  const uint rem = (p.pass == 0u) ? p.top_k : scratch[kTopkStateBase + 2u];
 
   if (before < rem && rem <= before + my_sum) {
     uint cum = before;

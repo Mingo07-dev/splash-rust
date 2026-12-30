@@ -14,8 +14,8 @@ use super::rows::run;
 
 /// The most rows of a prompt, which takes one step.
 const PROMPT_ROWS: usize = 512;
-/// Rows of a step after the prompt's, as the tool forces them.
-const ROWS: usize = 8;
+/// Rows of a step after the prompt's, as upstream's tool forces them.
+pub const ROWS: usize = 8;
 /// What macOS may give a command buffer, with room to spare.
 const LONGEST_BUFFER: Duration = Duration::from_secs(2);
 
@@ -101,6 +101,8 @@ pub struct Forced<'a, M> {
     pub model: &'a M,
     /// Ahead of the names of the sets.
     pub folder: &'a str,
+    /// Rows of a step after the prompt's.
+    pub rows: usize,
 }
 
 impl<M: TargetModel> Forced<'_, M> {
@@ -128,7 +130,7 @@ impl<M: TargetModel> Forced<'_, M> {
             run(device, |g| model.decode(g, &step, &scratch).unwrap());
             states.keep_prompt(&step);
             logits[lane].extend(self.logits(&scratch, 1));
-            steps.push(forced.chunks(ROWS).collect());
+            steps.push(forced.chunks(self.rows).collect());
         }
         // Texts forced together need equally many steps.
         for number in 0..steps[0].len() {
@@ -146,10 +148,10 @@ impl<M: TargetModel> Forced<'_, M> {
     }
 
     /// The long texts of these names, whose prompts take several steps: no
-    /// command buffer may hold the GPU for long, and no row have another best
-    /// token.
-    pub fn check_long(&self, names: &[&str], bound: f64) {
+    /// command buffer may hold the GPU for long.
+    pub fn check_long(&self, names: &[&str], bound: f64) -> Run {
         let (device, model) = (self.device, self.model);
+        let mut all = Run::default();
         for name in names {
             let text = Teacher::read(&format!("{}long", self.folder), name);
             let ids = &text.ids[..text.prompt - 1 + text.top.len()];
@@ -175,13 +177,13 @@ impl<M: TargetModel> Forced<'_, M> {
             );
             assert!(longest < LONGEST_BUFFER, "{name}: {longest:?}");
             let mut logits = self.logits(&scratch, 1);
-            for tokens in forced.chunks(ROWS) {
+            for tokens in forced.chunks(self.rows) {
                 self.force(&mut states, &scratch, &[0], &[tokens]);
                 logits.extend(self.logits(&scratch, tokens.len()));
             }
-            let run = check_logits(name, &text, &logits, bound);
-            assert_eq!(run.misses, 0, "{name}: another best token");
+            all = all.and(check_logits(name, &text, &logits, bound));
         }
+        all
     }
 
     /// Runs the next step of `lanes` and keeps all its rows.

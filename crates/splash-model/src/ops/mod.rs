@@ -45,7 +45,7 @@ pub use draft::{
 };
 pub use embedding::{embed_iq4_nl, embed_q4_k, embed_q4_k_f32};
 pub use gdn::{GdnPrefillScratch, PACKED_STRIDE, gdn_decode, gdn_prefill};
-pub use gdp::{GdpScratch, gdp};
+pub use gdp::{GDP_DECODE_ROWS, GdpScratch, gdp, gdp_decode};
 pub use hyper::{FusedScratch, HyperMix, HyperOps, HyperScratch};
 pub use indexer::{
     SelectionScratch, indexer_commit, indexer_pool, indexer_project, indexer_project_pool,

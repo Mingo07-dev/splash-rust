@@ -11,7 +11,7 @@ use splash_model::draft::Draft;
 use splash_model::target::TargetModel;
 use splash_tokenizer::{ChatTemplate, RenderOptions, Tokenizer};
 
-use super::FOLDER;
+use super::{FOLDER, long_ids};
 
 const ANSWER: usize = 32;
 const CODE: &str = "748215";
@@ -62,9 +62,7 @@ impl Chat<'_> {
     fn prompts(&self, tokenizer: &Tokenizer, cases: &[Case]) -> Vec<Vec<u32>> {
         let template = ChatTemplate::from_metadata(&self.file.header().metadata).unwrap();
         let folder = format!("{FOLDER}/{}", self.set);
-        let bytes = std::fs::read(format!("{folder}/ids.u32")).expect("the ids of dump_long.py");
-        let ids = bytes.as_chunks().0.iter().map(|&id| u32::from_le_bytes(id));
-        let ids: Vec<u32> = ids.collect();
+        let ids = long_ids(self.set);
         let prompt = |&(context, depth): &Case| {
             let room = context - ANSWER;
             let haystack = tokenizer.decode(&ids[..room - self.frame], true);

@@ -14,10 +14,12 @@ using namespace metal;
 // A step of the MMA order is a group of 32 inputs in four parts: part j takes element j of the group's eight vectors
 // of four, those of its low 16 inputs and of its high 16 in turn.
 
-// The sums of rows [0, rows) of up to Rows, whose K inputs lie at row_at(r), over output column `column`.
+// The sums of rows [0, rows) of up to Rows, whose K inputs lie at row_at(r), over output column `column` and the inputs
+// of groups [first, end), all by default. A part begins with a meta unit.
 template <class F, ushort Rows, class RowAt>
 inline void chain_rows(RowAt row_at, uint rows, uint input_size, device uchar *w0, device uchar *w1,
-                       device uchar *meta, uint column, threadgroup half2 *tl, thread float (&sums)[Rows]) {
+                       device uchar *meta, uint column, threadgroup half2 *tl, thread float (&sums)[Rows],
+                       uint first = 0, uint end = ~0u) {
   const uint groups = input_size / 32, units = groups / F::MetaGroups;
   const uint plane_tile = column / QUANT_TILE_ROWS, plane_row = column % QUANT_TILE_ROWS;
   device uchar *tw0 = w0 + (ulong(plane_tile) * groups * QUANT_TILE_ROWS + plane_row) * F::P0;
@@ -25,9 +27,11 @@ inline void chain_rows(RowAt row_at, uint rows, uint input_size, device uchar *w
   device uchar *tmeta = meta + (ulong(plane_tile) * units * QUANT_TILE_ROWS + plane_row) * F::MetaBytes;
 #pragma unroll
   for (ushort r = 0; r < Rows; ++r) sums[r] = 0.0f;
-  typename F::Payload w = F::load(tw0, tw1);
-  typename F::Meta m = F::loadMeta(tmeta);
-  for (uint g = 0; g < groups; ++g) {
+  end = min(end, groups);
+  typename F::Payload w =
+      F::load(tw0 + ulong(first) * QUANT_TILE_ROWS * F::P0, tw1 + ulong(first) * QUANT_TILE_ROWS * F::P1);
+  typename F::Meta m = F::loadMeta(tmeta + ulong(first / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes);
+  for (uint g = first; g < end; ++g) {
     half4 low[4], high[4];
     dequant32_chunks<F>(w, m, ushort(g % F::MetaGroups), tl,
                         [&](ushort c, half4 lo, half4 hi) __attribute__((always_inline)) {
@@ -35,7 +39,7 @@ inline void chain_rows(RowAt row_at, uint rows, uint input_size, device uchar *w
                           high[c] = hi;
                         });
     // The next group's weights load while this one's products add up.
-    if (g + 1 < groups) {
+    if (g + 1 < end) {
       w = F::load(tw0 + ulong(g + 1) * QUANT_TILE_ROWS * F::P0, tw1 + ulong(g + 1) * QUANT_TILE_ROWS * F::P1);
       if ((g + 1) / F::MetaGroups != g / F::MetaGroups)
         m = F::loadMeta(tmeta + ulong((g + 1) / F::MetaGroups) * QUANT_TILE_ROWS * F::MetaBytes);

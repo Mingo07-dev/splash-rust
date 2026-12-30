@@ -49,6 +49,14 @@ pub struct GdpWeights {
     pub output: Planes,
 }
 
+impl GdpWeights {
+    /// What the recurrence reads besides its rows: the taps, `a`, the bias of
+    /// the time step and the norm.
+    pub(crate) fn floats(&self) -> [&Buffer; 4] {
+        [&self.convolution, &self.a, &self.dt_bias, &self.norm].map(|floats| &floats.buffer)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct LayerNorm {
     pub weight: Floats,

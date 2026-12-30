@@ -8,7 +8,7 @@ use splash_gguf::header::Metadata;
 use crate::Result;
 use crate::metadata::{mismatch, require_architecture, require_counts, require_float};
 use crate::sampling::Sampling;
-use crate::target::TargetSizes;
+use crate::target::{Taps, TargetSizes};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Dimensions {
@@ -170,6 +170,7 @@ impl Dimensions {
     pub fn sizes(&self) -> TargetSizes {
         TargetSizes {
             layers: self.layers,
+            taps: Taps::Outputs,
             hidden: self.hidden,
             vocabulary: self.vocabulary,
         }
