@@ -1,6 +1,6 @@
 # Handoff
 
-- **Date:** 2026-12-29 (Next, speeds, repositories); the rest 2026-12-25
+- **Date:** 2026-12-30 (Next, NemoChonk); 2026-12-29 (speeds, repositories); the rest 2026-12-25
 - **Plan:** `.agents/plans/2026-12-19-rust-port/plan.md` (phases; local only), with one file a phase beside it.
 
 ## Next
@@ -9,7 +9,7 @@ P9 (Muse Glimmer) is finished: the autopilot run `p9-glimmer` ended on 2026-12-2
 
 Order set by the user on 2026-12-29:
 
-1. P8, NemoChonk, started: final plan `.agents/plans/2026-12-19-rust-port/p8-nemochonk.md` (decisions settled there, but for the drafts' download, asked at slice 5). Slices 0 (oracle) and 1 (tokenizer, template, IQ3_XXS on the CPU) are done; next is slice 2, from `runtime/model/NemoChonk.cpp` and `runtime/metal/kernels/shared/{gdp,dsa_attention,wide_residual}.metal` of iansltx's engine. Its paths: engine `~/models/engines/splash-iansltx-nemo`, model `~/models/nemochonk/r3-engine/`; `~/models/nemochonk/r3-libershift/` stays until slice 5 has decided on the draft. GPU jobs go through `.agents/plans/2026-12-19-rust-port/scripts/gpu.py`.
+1. P8, NemoChonk: done on 2026-12-30, every check of `.agents/plans/2026-12-19-rust-port/p8-nemochonk.md` met ("Results"); 52.2 tok/s with the draft, 50 asked, 80-90 the aim. Not run: its quality against the engine's (about 10 h of GPU a side). `~/models/nemochonk/r3-libershift/` (41 GB, the only copy of the MTP weights) is no longer needed for P8: deleting it is the user's decision.
 2. The public release, so that others may help (`.agents/TODO.md`); pushing and `main` wait for the user's word (both branches are ahead of GitHub).
 3. Postponed: M6 on real use (branch `m6-moe-191`, notes in `.agents/plans/2026-12-29-m6-moe-191/`), Glimmer's optional work, P10 (faster kernels, sparsity). LLMBar has not started our server yet: its settings are the user's.
 
@@ -31,6 +31,7 @@ The MTP head as the draft in long contexts was measured offline and dropped at i
 - `CYCLE_COSTS` are medians of whole cycles (27.4 ms for 1 row, 41.3 for 8). They must follow when a step's cost changes, and with them the chances in the tests of `speculation.rs`.
 - Exact mode (`RowMode::Independent`) is the default of `generate` and `serve`: a row's bits do not depend on its step's other rows (`m6_rows`). The oracle tests keep `RowMode::Shared`, equal to upstream.
 - `splash serve` answers one request at a time and goes on from the last prompt's states. LLMBar has not started it yet: its settings are the user's.
+- NemoChonk: `~/models/nemochonk/r3-engine/` (model) and `draft-tlwu-dflash2/` (draft), engine `~/models/engines/splash-iansltx-nemo`. Its streams differ from the engine's at near ties, and any change of a kernel's sums moves them, the speed of a text with them (`text_quicksort` 51.6 and 77.2 tok/s in two versions): compare milliseconds a step, not one text's tok/s. GPU jobs go through `.agents/plans/2026-12-19-rust-port/scripts/gpu.py`.
 - The whole suite with the ignored tests takes about 95 min; the long ones are `m6_teacher` (31 min), `m6_needle` (29) and `m6_prefill` (10). `Model::load` takes about 27 GB: one model at a time, LLMBar's included.
 - Prompt logits move with the prefill's chunk size because a sum over a projection's inputs is split in a number of parts that depends on the step's rows: in the prefill projections (`selection.rs`, `linear_tile`) and, below 136 rows, in the attention (`ops/attention.rs`, `sequence_splits`). With both fixed, chunks of 1000, 100 and 80 rows give the logits of one whole chunk, bit for bit (2000 tokens). It is rounding: one bf16 ulp in one value a row of the embeddings moves the logits as much (1.03 against 0.9-1.8, 2048 tokens). Left as it is: fixing the projections' splits alone costs 17 % of the GPU time at 40 rows, 7 % at 128, 0.4 % at 1024, and at 2048 rows the logits already equal upstream's.
 
