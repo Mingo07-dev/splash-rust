@@ -159,7 +159,7 @@ class Scoring(unittest.TestCase):
     def test_broken_answers_are_told(self):
         self.assertEqual(scoring.broken(self.kept), "")
         self.assertIn("think", scoring.broken({**self.kept, "text": "</think> 391"}))
-        for tag in ("<|start|>", "<|message|>", "<|eom|>", "<|eot|>", '<atem:invoke name="f">'):
+        for tag in ("<|start|>", "<|message|>", "<|eom|>", "<|eot|>", '<atem:invoke name="f">', "[/THINK]", "[TOOL_CALLS]"):
             self.assertIn(tag[:6], scoring.broken({**self.kept, "text": f"391{tag}"}))
         self.assertIn("JSON", scoring.broken({**self.kept, "calls": [{"name": "f", "arguments": "[1]"}]}))
 

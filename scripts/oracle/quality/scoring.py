@@ -10,7 +10,10 @@ from concurrent.futures import ThreadPoolExecutor
 from items import AREAS, Answer, Item
 from stats import Comparison, Key, compare, halves
 
-LEAKED = re.compile(r"</?think>|</?tool_call>|<function=|<\|im_|<\|(?:start|message|eom|eot)\|>|<atem:|\ufffd")
+LEAKED = re.compile(
+    r"</?think>|</?tool_call>|<function=|<\|im_|<\|(?:start|message|eom|eot)\|>|<atem:"
+    r"|\[/?(?:THINK|TOOL_CALLS|ARGS|TOOL_RESULTS|INST|MODEL_SETTINGS)\]|\ufffd"
+)
 CHECKERS = 4
 
 
