@@ -116,7 +116,7 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
   otherwise, speaks plain HTTP, and slow clients can keep others out. `--api-key` asks
   clients for a key.
 - Answer quality was measured in full for Qwen4 only (coding, maths, tool calls: equal to
-  Splash's within noise), in part for Muse Glimmer, and not yet for NemoChonk.
+  Splash's within noise), and in part, on fewer answers, for Muse Glimmer and NemoChonk.
 
 ## Help wanted
 

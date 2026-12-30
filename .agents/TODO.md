@@ -14,7 +14,6 @@ Things the user asked to keep for later.
 
 Missing or left-over work noticed by agents, outside the task they were doing.
 
-- [ ] 2026-12-30 — NemoChonk's quality against iansltx's engine, not run: one seed is 180 answers a side, about 10 h of GPU each (`quality.py --family nemochonk`)
 - [ ] 2026-12-30 — NemoChonk towards 80-90 tok/s (52.2 now): 2.53 tokens a step of 46.7 ms; a step is mostly its weights read (Q8_0 projections 12.9 ms, experts 8.7 at 1 row, 17.2 at 3), so what is left is guesses kept: a draft trained on this build, or the MTP block
 - [ ] 2026-12-30 — iansltx's engine has the race we fixed in our port of `nemo_dsa_topk_decode_step` (a missing barrier): report it upstream (needs the user's yes)
 - [ ] 2026-12-30 — Device::profile overstates some short kernels (`nemo_moe_route` 3.8 ms a step against 0.3 alone): check a kernel alone before tuning it

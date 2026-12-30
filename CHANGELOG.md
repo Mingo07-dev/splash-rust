@@ -15,4 +15,5 @@ command line and the crates' interfaces may change at any time.
 - `scripts/convert-nemochonk.py` makes the NemoChonk file that runs from a published one.
 
 Known limits: one request at a time; not every quantisation loads, nor any split GGUF; no
-published Qwen4 file has been tried; NemoChonk's answer quality has not been measured.
+published Qwen4 file has been tried; NemoChonk's answer quality has been
+measured on a small sample only.
