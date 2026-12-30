@@ -1,0 +1,27 @@
+name: Model request
+description: A model file that does not load, or a new family
+labels: [enhancement]
+body:
+  - type: input
+    id: link
+    attributes:
+      label: Link to the model
+    validations:
+      required: true
+  - type: textarea
+    id: info
+    attributes:
+      label: What `splash gguf-info` and `splash generate` print for it
+      render: text
+  - type: textarea
+    id: why
+    attributes:
+      label: Why this model, and what else runs it
+      description: Another engine to compare with makes a port much easier
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Help
+      options:
+        - label: I can test it on my Mac
+        - label: I would like to work on it

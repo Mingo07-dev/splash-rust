@@ -1,38 +1,134 @@
 # splash-rust
 
-**Unofficial** Rust port of [Splash](https://github.com/incoai/splash), a local
-LLM engine. Not affiliated with Splash or incoai.
+Runs three large language models on an Apple silicon Mac, on the GPU, from the
+command line or behind an OpenAI-compatible API. Host code in Rust, kernels in Metal.
 
-## Status
+It is an **unofficial** port of [Splash](https://github.com/incoai/splash) by incoai and
+of its [M1 fork](https://github.com/paperniuk/splash) by paperniuk, and is not affiliated
+with either.
 
-Early: `splash generate` runs two models on the GPU, greedy or sampled: M6 Cyber
-(a Qwen4-35B-A3B GGUF), up to 524,288 tokens with the prompt, and Muse Glimmer
-1.5 30B, up to 131,072. A DFlash2 draft speeds each up: greedy output stays the
-same, sampled output as likely as without. `splash serve` answers an
-OpenAI-compatible API with them (chat and text completions, whole or streamed,
-tool calls; pictures with Muse Glimmer and its projector), one request at a time.
+**Experimental.** It is written for and tested on one machine, a MacBook Pro M1 Max with
+64 GB. Other Macs may work; nobody has tried. [Help is welcome](#help-wanted).
 
-## Target hardware
+## What works
 
-Apple M1 Max with 64 GB is the tested target. Other Apple Silicon Macs are
-expected to work but are untested.
+- Three model families: Qwen4-35B-A3B, Muse Glimmer 1.5 30B and NemoChonk Nano 95B-A7B.
+- Speculative decoding with a DFlash2 draft: about 1.6 to 3.6 times faster, with the same
+  greedy output.
+- `splash serve`: chat and text completions, whole or streamed, tool calls, reasoning, and
+  pictures with Muse Glimmer.
+- Long context: 524,288 tokens with Qwen4, 131,072 with the other two.
+- A prompt that goes on from the one before it is not read again from the start.
 
-## Build and test
+Each family is checked against the engine it was ported from (Splash's M1 fork;
+[iansltx's fork](https://github.com/iansltx/splash) for NemoChonk): logits, greedy output
+and long prompts.
+
+## Speed
+
+On an M1 Max with 64 GB and 24 GPU cores. Tokens per second, greedy, mean of 20 short
+prompts; "reference" is the engine each family is checked against, on the same prompts.
+
+| Model | With draft | Without | Reference | Memory |
+|---|---|---|---|---|
+| Qwen4-35B-A3B (Q8_0 mix) | 93 | 42 | 90 | 27 GB |
+| Muse Glimmer 1.5 30B (INT4 as Q4_K) | 32 | 8.8 | 24.5 | 19 GB, 22 with pictures |
+| NemoChonk Nano 95B-A7B (IQ3_XXS) | 52 | 32 | 31 (no draft) | 38 GiB at 128K tokens |
+
+Longer prompts are slower: with 8K tokens of prompt, 47, 28 and 35 tok/s. On 12 longer
+prompts like real use (4K to 16K tokens: code, agents, documents, chat) Splash's M1 fork
+1.9.1-m1.1 is still ahead with Qwen4, 92 tok/s against 89. Prompts of 8K tokens are read
+at about 750 tok/s with Qwen4 and 118 with Muse Glimmer.
+
+## Requirements
+
+- An Apple silicon Mac with macOS 26.4 or later, and memory for the model (table above).
+- Xcode 26 or later with its Metal toolchain. If `xcrun metal --version` fails:
+  `xcodebuild -downloadComponent MetalToolchain`. Tested with Xcode 27.3 only.
+- [Rust](https://rustup.rs); `rust-toolchain.toml` picks the version.
+
+## Build
 
 ```sh
+git clone https://github.com/Mingo07-dev/splash-rust.git
+cd splash-rust
 cargo build --release
-cargo test
-cargo clippy --all-targets -- -D warnings
-cargo fmt --check
 ```
 
-Reference sources (pinned upstream versions, read only) are fetched into the
-gitignored `reference/` directory with:
+The first build compiles the kernels too, in a few minutes. The program is
+`target/release/splash`; `splash --help` lists every option.
+
+## Models
+
+splash-rust downloads nothing: get the files yourself, and mind each model's own licence.
+A model is one GGUF file (split ones are not read), a draft a folder with its
+`config.json` and `model.safetensors`. Not every quantisation loads; these are the files
+we run:
+
+| Family | Model | Draft |
+|---|---|---|
+| Muse Glimmer | `Muse-Glimmer-1.5-30B-Unbound-INT4-Q4_K.gguf` of [nokeepai/Muse-Glimmer-1.5-30B-Unbound-GGUF](https://huggingface.co/nokeepai/Muse-Glimmer-1.5-30B-Unbound-GGUF), an uncensored build; for pictures also `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` | [meta-models/Muse-Glimmer-1.5-30B-INT4-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant) |
+| NemoChonk | `NemoChonk-Nano-95B-A7B-Preview-LiberShift-IQ3_XXS.gguf` of [akumaburn/NemoChonk-Nano-95B-A7B-Preview-LiberShift-MACaQ-GGUF](https://huggingface.co/akumaburn/NemoChonk-Nano-95B-A7B-Preview-LiberShift-MACaQ-GGUF), an uncensored build, **converted** as below | [tlwu/NemoChonk-Nano-95B-A7B-DFlash2](https://huggingface.co/tlwu/NemoChonk-Nano-95B-A7B-DFlash2) |
+| Qwen4 | Our own mix of Q8_0, Q5_K and Q4_K, not published | [incoai/Qwen4-35B-A3B-DFlash2](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) |
+
+**Muse Glimmer is the easiest to start with.** Meta's own
+[Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF)
+has a file of the same type and size, which we have not tried.
+
+For Qwen4 no published file has been tried yet. It must be a single GGUF, its n-gram table
+in IQ4_NL. Tell us which ones load.
+
+NemoChonk's published file has a few tensors in types the kernels do not take. This makes
+one that runs, next to the original (40 GB more on disk):
 
 ```sh
-scripts/fetch-reference.sh
+scripts/fetch-oracle-tools.sh   # a Python environment with gguf and numpy, from PyPI
+.venv-oracle/bin/python -I scripts/convert-nemochonk.py <published>.gguf <converted>.gguf
 ```
+
+## Use
+
+Have one large model in memory at a time.
+
+```sh
+target/release/splash generate --model <GGUF> --draft <folder> --prompt "The sea is"
+```
+
+`generate` continues a text as it is. To chat, start the server and point any OpenAI
+client at `http://127.0.0.1:8080/v1`:
+
+```sh
+target/release/splash serve --model-dir <GGUF> --draft-model <folder> \
+  --served-model-name local --port 8080
+```
+
+```sh
+curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model": "local", "messages": [{"role": "user", "content": "Hello!"}]}'
+```
+
+`--mmproj <GGUF>` adds Muse Glimmer's pictures, sent as data URLs.
+
+## Limits
+
+- One request at a time; the others wait.
+- The server is meant for your own machine. It listens on loopback unless `--host` says
+  otherwise, speaks plain HTTP, and slow clients can keep others out. `--api-key` asks
+  clients for a key.
+- Answer quality was measured in full for Qwen4 only (coding, maths, tool calls: equal to
+  Splash's within noise), in part for Muse Glimmer, and not yet for NemoChonk.
+
+## Help wanted
+
+- **Other Macs.** Does it build, run and give sensible text on an M2, M3, M4 or M5, and
+  how fast? The kernels are the ones chosen for M1 and M2.
+- **Speed**, above all Muse Glimmer without a draft, NemoChonk, and long prompts.
+- **Models**: which published files load, and new families.
+
+[CONTRIBUTING.md](CONTRIBUTING.md) says how to start.
 
 ## Licence
 
-Apache-2.0, see `LICENSE`, `NOTICE` and `THIRD_PARTY_NOTICES.md`.
+Apache-2.0: see [LICENSE](LICENSE), [NOTICE](NOTICE) and
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md). The models have their own licences;
+NemoChonk's limits commercial use.

@@ -1,0 +1,44 @@
+name: CI
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: xcode-27
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Metal toolchain
+        run: xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+      - run: cargo fmt --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Tests of the crates that use no GPU
+        run: >
+          cargo test --locked -p splash-gguf -p splash-tokenizer -p splash-image
+          -p splash-server -p splash
+
+  # A hosted Mac's GPU is a virtual one, which may not take the kernels: a failure here is
+  # shown but does not fail the run. Such tests count when run on a real Mac.
+  gpu:
+    runs-on: xcode-27
+    timeout-minutes: 45
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Metal toolchain
+        run: xcrun metal --version || xcodebuild -downloadComponent MetalToolchain
+      - run: cargo test --locked -p splash-metal -p splash-model -p splash-engine

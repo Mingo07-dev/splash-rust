@@ -35,7 +35,7 @@ objc2-metal = { version = "0.3.2", default-features = false, features = [
 ] }
 
 [dev-dependencies]
-splash-gguf = { version = "0.0.1", path = "../splash-gguf" }
+splash-gguf = { version = "0.1.0", path = "../splash-gguf" }
 
 [lints]
 workspace = true

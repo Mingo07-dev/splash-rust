@@ -1,0 +1,37 @@
+name: Bug
+description: Something fails, crashes or answers wrongly
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens, and what you expected
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Command and output
+      description: The whole command and all it prints. Take out keys and private text.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: mac
+    attributes:
+      label: Mac, memory and macOS version
+      placeholder: MacBook Pro M3 Max, 40 GPU cores, 64 GB, macOS 27.3
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Version
+      description: What `splash --version` prints, and the commit if you built from `dev`
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model and draft
+      description: File names and where they come from, if a model is involved

@@ -1,0 +1,35 @@
+name: Speed or compatibility report
+description: How it runs on your Mac, well or badly
+body:
+  - type: input
+    id: mac
+    attributes:
+      label: Mac, GPU cores, memory
+      placeholder: Mac Studio M2 Ultra, 60 GPU cores, 128 GB
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: macOS and Xcode versions, and commit of splash-rust
+    validations:
+      required: true
+  - type: input
+    id: tests
+    attributes:
+      label: Last lines of `cargo test --workspace`
+  - type: input
+    id: model
+    attributes:
+      label: Model and draft
+      description: File names and where they come from
+  - type: textarea
+    id: result
+    attributes:
+      label: Commands, what they print, and tokens per second
+      description: >
+        Try the same prompt with `--temperature 0`, with and without `--draft`, and nothing
+        else using the GPU. Is the text sensible, and the same both times?
+      render: text
+    validations:
+      required: true

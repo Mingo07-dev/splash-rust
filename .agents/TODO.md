@@ -6,7 +6,8 @@ Kept by people and agents together. One line per item; delete an item when it is
 
 Things the user asked to keep for later.
 
-- [ ] 2026-12-29 — Public release, next now that P8 is done (user), so that others may help: README (what works, speeds, how to get models and start), CONTRIBUTING, issue templates, CI without a model, a first version and tag, `main` fast-forwarded and pushed
+- [ ] 2026-12-30 — Public release 0.1.0, prepared locally: left are, each with the user's yes, the push of `dev`, `main` fast-forwarded, the tag `v0.1.0` with its GitHub release and the repository's description; then see that CI passes (never run yet)
+- [ ] 2026-12-30 — M6's GGUF is a local mix, not published, so nobody else can run Qwen4 as we do: publish it or try a published file (a single GGUF, n-gram table in IQ4_NL)
 - [ ] 2026-12-20 — P10: evaluate faster M1 kernels and training-free activation sparsity (TEAL-like: calibrated per-tensor thresholds, sparse matvec skipping near-zero activations), one or both; they stack. Glimmer first (dense, bandwidth-bound: PR #186 got ~22 tok/s vs ~23 bound without draft)
 
 ## Open items
