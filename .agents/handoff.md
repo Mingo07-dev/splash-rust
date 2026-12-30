@@ -9,7 +9,7 @@ P9 (Muse Glimmer) is finished: the autopilot run `p9-glimmer` ended on 2026-12-2
 
 Order set by the user on 2026-12-29:
 
-1. P8, NemoChonk: done on 2026-12-30, every check of `.agents/plans/2026-12-19-rust-port/p8-nemochonk.md` met ("Results"); 52.2 tok/s with the draft, 50 asked, 80-90 the aim. Its quality against the engine's, one seed: no loss found ("Results", 6). `~/models/nemochonk/r3-libershift/` (41 GB, the only copy of the MTP weights) is no longer needed for P8: deleting it is the user's decision.
+1. P8, NemoChonk: done on 2026-12-30, every check of `.agents/plans/2026-12-19-rust-port/p8-nemochonk.md` met ("Results"); 52.2 tok/s with the draft, 50 asked, 80-90 the aim. Its quality against the engine's, two seeds: no loss found ("Results", 6). `~/models/nemochonk/r3-libershift/` (41 GB, the only copy of the MTP weights) is no longer needed for P8: deleting it is the user's decision.
 2. The public release 0.1.0: published on 2026-12-30 with the user's yes: `dev` and `main` at `a845ec6`, tag `v0.1.0` and a GitHub pre-release (text: `CHANGELOG.md`), the repository's description. Commits after it carry the user's GitHub noreply address (set in this clone's git config). CI passes since `e75581c`; its `gpu` job, which may fail, does: `.agents/TODO.md`.
 3. Postponed: M6 on real use (branch `m6-moe-191`, notes in `.agents/plans/2026-12-29-m6-moe-191/`), Glimmer's optional work, P10 (faster kernels, sparsity). LLMBar has not started our server yet: its settings are the user's.
 
