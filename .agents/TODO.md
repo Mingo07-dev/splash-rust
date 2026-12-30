@@ -6,7 +6,7 @@ Kept by people and agents together. One line per item; delete an item when it is
 
 Things the user asked to keep for later.
 
-- [ ] 2026-12-30 — CI: its first run failed on a test of `crates/splash/tests` that opens the GPU, and a hosted Mac's virtual GPU has no residency sets (`newResidencySet` fails); those tests moved to the job that may fail: push that and see that the run passes. Going on without residency where it is missing would let such GPUs run more of the tests
+- [ ] 2026-12-31 — CI passes since `e75581c`, but its `gpu` job stays red: a hosted Mac's virtual GPU has no residency sets (`newResidencySet` fails). Going on without residency where it is missing might let more of the tests run there
 - [ ] 2026-12-30 — M6's GGUF is a local mix, not published, so nobody else can run Qwen4 as we do: publish it or try a published file (a single GGUF, n-gram table in IQ4_NL)
 - [ ] 2026-12-20 — P10: evaluate faster M1 kernels and training-free activation sparsity (TEAL-like: calibrated per-tensor thresholds, sparse matvec skipping near-zero activations), one or both; they stack. Glimmer first (dense, bandwidth-bound: PR #186 got ~22 tok/s vs ~23 bound without draft)
 
