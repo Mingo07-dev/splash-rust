@@ -9,7 +9,7 @@ use splash_metal::{Buffer, Device};
 use splash_model::Result;
 use splash_model::vision::{PatchGrid, VisionTower};
 
-use super::{FOLDER, ids};
+use super::{folder, ids};
 
 /// A prompt with pictures, and splash-m1's greedy answer.
 pub struct Case {
@@ -45,7 +45,7 @@ pub struct Oracle {
 impl Oracle {
     pub fn read() -> Self {
         let read = |name: &str| {
-            let text = std::fs::read_to_string(format!("{FOLDER}/glimmer/vision/{name}.json"));
+            let text = std::fs::read_to_string(format!("{}/glimmer/vision/{name}.json", folder()));
             serde_json::from_str(&text.expect("a file of dump_vision.py")).unwrap()
         };
         Self {
@@ -96,7 +96,7 @@ impl Oracle {
             offset,
             grid: PatchGrid::new(height, width).unwrap(),
             digest: digest.to_be_bytes(),
-            pixels: std::fs::read(format!("{FOLDER}/glimmer/vision/{pixels}")).unwrap(),
+            pixels: std::fs::read(format!("{}/glimmer/vision/{pixels}", folder())).unwrap(),
         }
     }
 }

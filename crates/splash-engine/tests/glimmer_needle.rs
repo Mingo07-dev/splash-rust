@@ -24,13 +24,13 @@ fn a_fact_is_found_in_a_long_haystack() {
     let file = common::glimmer();
     let device = Device::new().unwrap();
     let chat = Chat {
-        file: &file,
+        metadata: file.metadata(),
         set: "glimmer/long",
         variables: json!({"reasoning_effort": "low", "current_date": "2026-12-27"}),
         answer: " to=user<|message|>",
         frame: 320,
     };
     let load = || common::load_glimmer(&device, &file);
-    let draft = |model: &_| Some(common::glimmer_draft(&device, &file, model));
+    let draft = |model: &_| Some(common::glimmer_draft(&device, model));
     chat.check_drafted(&device, load, draft, &CASES);
 }

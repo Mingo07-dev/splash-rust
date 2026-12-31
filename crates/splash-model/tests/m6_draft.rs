@@ -20,7 +20,7 @@ use splash_model::float::bf16_to_f32;
 use splash_model::ops::{DRAFT_ROWS, Lattice, MAX_PROMPT_ROWS};
 use splash_model::qwen4::graph::{Model, States};
 use splash_model::reference::{self, AttentionHistory};
-use splash_model::safetensors::SafetensorsFile;
+use splash_model::safetensors::Safetensors;
 use splash_model::target::TargetModel;
 
 /// The one the reference, slow, follows too.
@@ -28,7 +28,7 @@ const REFERENCE_START: usize = 100;
 
 /// The draft's weights as its tiles hold them, for the reference.
 fn reference_draft(folder: &Path, dims: &DraftDimensions) -> reference::Draft {
-    let file = SafetensorsFile::open(folder.join("model.safetensors")).unwrap();
+    let file = Safetensors::open(folder).unwrap();
     let hidden = dims.hidden as usize;
     let floats = |name: &str, shape: &[usize]| -> Vec<f32> {
         let bytes = file.tensor(name, shape).unwrap().bytes;

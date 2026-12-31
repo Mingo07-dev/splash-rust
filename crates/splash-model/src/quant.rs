@@ -18,7 +18,7 @@ pub const GROUP: u32 = 32;
 pub struct QuantFormat {
     /// `GGUF_FMT_*`.
     pub id: u32,
-    /// The GGUF type stored so; affine groups have none.
+    /// The GGUF type stored so; affine groups and NVFP4 have none.
     pub dtype: Option<TensorType>,
     /// The name in `gguf_*_<name>` kernels.
     pub name: &'static str,
@@ -36,13 +36,18 @@ pub struct QuantFormat {
 }
 
 #[rustfmt::skip]
-const FORMATS: [QuantFormat; 9] = [
+const FORMATS: [QuantFormat; 14] = [
     QuantFormat { id: 0,  dtype: Some(TensorType::Q4_K),   name: "q4k",   plane0: 16, plane1: 0, meta: 16, meta_groups: 8, register: true, sums: true, wide: false },
+    QuantFormat { id: 1,  dtype: Some(TensorType::IQ4_XS), name: "iq4xs", plane0: 16, plane1: 0, meta: 8,  meta_groups: 8, register: true, sums: false, wide: false },
     QuantFormat { id: 2,  dtype: Some(TensorType::IQ4_NL), name: "iq4nl", plane0: 16, plane1: 0, meta: 2,  meta_groups: 1, register: true, sums: false, wide: false },
     QuantFormat { id: 3,  dtype: Some(TensorType::Q5_K),   name: "q5k",   plane0: 16, plane1: 4, meta: 16, meta_groups: 8, register: true, sums: true, wide: false },
     QuantFormat { id: 4,  dtype: Some(TensorType::Q6_K),   name: "q6k",   plane0: 16, plane1: 8, meta: 20, meta_groups: 8, register: true, sums: true, wide: false },
     QuantFormat { id: 6,  dtype: Some(TensorType::Q8_0),   name: "q80",   plane0: 32, plane1: 0, meta: 2,  meta_groups: 1, register: true, sums: false, wide: true },
+    QuantFormat { id: 7,  dtype: Some(TensorType::IQ3_S),  name: "iq3s",  plane0: 16, plane1: 0, meta: 2,  meta_groups: 8, register: true, sums: false, wide: false },
     QuantFormat { id: 9,  dtype: Some(TensorType::IQ3_XXS), name: "iq3xxs", plane0: 8, plane1: 4, meta: 2, meta_groups: 8, register: true, sums: false, wide: false },
+    QuantFormat { id: 10, dtype: Some(TensorType::IQ2_XXS), name: "iq2xxs", plane0: 8, plane1: 0, meta: 2, meta_groups: 8, register: true, sums: false, wide: false },
+    QuantFormat { id: 11, dtype: Some(TensorType::IQ2_XS), name: "iq2xs", plane0: 8,  plane1: 1, meta: 2,  meta_groups: 8, register: true, sums: false, wide: false },
+    QuantFormat { id: 12, dtype: Some(TensorType::IQ2_S),  name: "iq2s",  plane0: 8,  plane1: 2, meta: 2,  meta_groups: 8, register: true, sums: false, wide: false },
     QuantFormat { id: 16, dtype: Some(TensorType::Q4_1),   name: "q41",   plane0: 16, plane1: 0, meta: 4,  meta_groups: 1, register: true, sums: true, wide: false },
     QuantFormat { id: 41, dtype: Some(TensorType::BF16),   name: "bf16",  plane0: 64, plane1: 0, meta: 4,  meta_groups: 8, register: true, sums: false, wide: false },
     QuantFormat { id: 42, dtype: Some(TensorType::F16),    name: "f16",   plane0: 64, plane1: 0, meta: 4,  meta_groups: 8, register: false, sums: false, wide: true },
@@ -60,6 +65,21 @@ pub static AFFINE4: QuantFormat = QuantFormat {
     meta_groups: 2,
     register: true,
     sums: true,
+    wide: false,
+};
+
+/// E2M1 codes with an E4M3 scale for each 16 weights and one in fp32
+/// ([`crate::nvfp4`]).
+pub static NVFP4: QuantFormat = QuantFormat {
+    id: 37,
+    dtype: None,
+    name: "nvfp4",
+    plane0: 16,
+    plane1: 0,
+    meta: 20,
+    meta_groups: 8,
+    register: true,
+    sums: false,
     wide: false,
 };
 
@@ -134,7 +154,7 @@ impl QuantFormat {
     /// Whether the weights are affine groups, whose tiles split K by a law of
     /// their own.
     pub fn is_affine(&self) -> bool {
-        self.dtype.is_none()
+        *self == AFFINE4
     }
 
     /// Bits a stored weight takes, in sixteenths.
@@ -280,6 +300,17 @@ mod tests {
     #[test]
     fn affine_groups_fill_register_units_of_256_inputs() {
         assert!(AFFINE4.register_takes(2048) && !AFFINE4.register_takes(128));
+    }
+
+    #[test]
+    fn planes_hold_the_bytes_of_the_grid_types() {
+        use TensorType::{IQ2_S, IQ2_XS, IQ2_XXS, IQ3_XXS, IQ4_XS};
+        // Not of IQ3_S, whose groups of 13.5 bytes are padded to 16.
+        for dtype in [IQ2_XXS, IQ2_XS, IQ2_S, IQ3_XXS, IQ4_XS] {
+            let layout = QuantFormat::of(dtype).unwrap().layout(64, 256);
+            let bytes = layout.plane0 + layout.plane1 + layout.meta;
+            assert_eq!(bytes, 64 * dtype.type_size() as usize, "{dtype:?}");
+        }
     }
 
     #[test]

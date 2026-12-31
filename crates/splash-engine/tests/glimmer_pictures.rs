@@ -111,7 +111,7 @@ fn pictures_are_answered_as_splash_m1_does() {
     let file = common::glimmer();
     let device = Device::new().unwrap();
     let model = common::load_glimmer(&device, &file);
-    let draft = common::glimmer_draft(&device, &file, &model);
+    let draft = common::glimmer_draft(&device, &model);
     let tower = Tower::load(&device);
     let allocated = || device.allocated_size() as f64 / 1e9;
     println!("{:.2} GB allocated before the prompts", allocated());
@@ -173,7 +173,7 @@ fn a_prompt_goes_on_from_the_same_pictures_alone() {
     let file = common::glimmer();
     let device = Device::new().unwrap();
     let model = common::load_glimmer(&device, &file);
-    let draft = common::glimmer_draft(&device, &file, &model);
+    let draft = common::glimmer_draft(&device, &model);
     let tower = Tower::load(&device);
     let oracle = Oracle::read();
     let [exact, photo, two] = ["exact", "photo420", "two"].map(|name| oracle.case(name));

@@ -21,6 +21,10 @@ const SECTION: usize = 16 * 1024;
 const REPACK_THREADS: u32 = 64;
 /// Bytes of rows that wait at a time for the GPU to repack them.
 const STAGED: usize = 64 << 20;
+/// Rows of a projection made at a time where they are not stored as the kernels
+/// repack them: the system's allocator keeps the memory of a whole one for the
+/// process after it is freed.
+const RUN: u32 = 8 * TILE_ROWS;
 
 /// A projection of `columns` inputs to `rows` outputs in the planes of its
 /// format.
@@ -65,6 +69,28 @@ impl Planes {
                 .transpose()?,
             meta: image.view(meta_at, layout.meta)?,
         })
+    }
+
+    /// The rows of `parts` one after another, each part of whole tiles, in the
+    /// blocks that `native` makes of a run of a tensor's rows.
+    pub(crate) fn of_runs(
+        device: &Device,
+        format: &'static QuantFormat,
+        parts: &[RowRange<'_>],
+        columns: u32,
+        native: impl Fn(&RowRange<'_>) -> Result<Vec<u8>>,
+    ) -> Result<Self> {
+        let rows = parts.iter().map(|part| part.rows).sum();
+        let planes = Self::empty(device, format, rows, columns)?;
+        let mut filled = 0;
+        for part in parts {
+            for run in part.runs() {
+                let place = planes.rows_in(filled..filled + run.rows)?;
+                place.fill(device, &native(&run)?)?;
+                filled += run.rows;
+            }
+        }
+        Ok(planes)
     }
 
     /// Fills the planes, all of one allocation, with the `native` bytes of
@@ -217,8 +243,8 @@ pub(crate) enum Order {
 
 /// Rows `[first, first + rows)` of a tensor of `tensor_rows`.
 pub(crate) struct RowRange<'a> {
-    tensor: &'a str,
-    tensor_rows: u32,
+    pub tensor: &'a str,
+    pub tensor_rows: u32,
     first: u32,
     rows: u32,
     order: Order,
@@ -248,6 +274,22 @@ impl<'a> RowRange<'a> {
     pub fn ordered(mut self, order: Order) -> Self {
         self.order = order;
         self
+    }
+
+    /// Up to [`RUN`] of its rows after another, as they are stored.
+    fn runs(&self) -> impl Iterator<Item = Self> {
+        let end = self.first + self.rows;
+        let firsts = (self.first..end).step_by(RUN as usize);
+        firsts.map(move |first| {
+            Self::part(self.tensor, self.tensor_rows, first, RUN.min(end - first))
+        })
+    }
+
+    /// Its rows in the `bytes` of its whole tensor, or of what goes with it row
+    /// by row.
+    pub fn of<'b>(&self, bytes: &'b [u8]) -> &'b [u8] {
+        let row_bytes = bytes.len() / self.tensor_rows as usize;
+        &bytes[self.first as usize * row_bytes..][..self.rows as usize * row_bytes]
     }
 }
 
@@ -285,6 +327,23 @@ impl<'a> TensorLoader<'a> {
     /// The rows of `parts` one after another, repacked into one projection.
     pub fn plane_parts(&self, parts: &[RowRange<'_>], columns: u32) -> Result<Planes> {
         self.plane_parts_and_zeros(parts, columns, 0)
+    }
+
+    /// The rows of `parts` one after another, as a projection for each run of
+    /// parts of one type.
+    pub fn plane_runs(&self, parts: &[RowRange<'_>], columns: u32) -> Result<Vec<Planes>> {
+        let dtype = |part: &RowRange<'_>| {
+            let tensor = self.tensor(part.tensor, part.tensor_rows, columns)?;
+            Ok(tensor.dtype)
+        };
+        let dtypes = parts.iter().map(dtype).collect::<Result<Vec<_>>>()?;
+        let mut at = 0;
+        let runs = dtypes.chunk_by(|a, b| a == b).map(|run| {
+            let first = at;
+            at += run.len();
+            self.plane_parts(&parts[first..at], columns)
+        });
+        runs.collect()
     }
 
     /// [`Self::plane_parts`], then as many outputs that are zero as fill the

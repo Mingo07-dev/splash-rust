@@ -18,12 +18,19 @@ use splash_gguf::GgufFile;
 use splash_metal::Device;
 use splash_model::draft::Draft;
 use splash_model::glimmer::graph::Model as Glimmer;
+use splash_model::model_file::ModelFile;
 use splash_model::nemochonk::graph::Model as NemoChonk;
 use splash_model::qwen4::graph::Model;
 use splash_model::selection::RowMode;
 use splash_model::target::TargetModel;
 
-const FOLDER: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/oracle");
+/// Where the scripts of `scripts/oracle` leave what they are asked for: a
+/// folder of its own (`SPLASH_RUST_ORACLE`) for another file of a family than
+/// the usual one.
+fn folder() -> String {
+    let usual = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/oracle");
+    std::env::var("SPLASH_RUST_ORACLE").unwrap_or_else(|_| usual.to_owned())
+}
 
 /// Tokens after each prompt whose decoding is timed.
 pub const COUNT: usize = 257;
@@ -43,7 +50,7 @@ pub fn teacher() -> Vec<(Text, Value)> {
 /// The texts of `scripts/oracle/dump_teacher_logits.py` in `set` by name, each
 /// with its whole file.
 pub fn teacher_of(set: &str) -> Vec<(Text, Value)> {
-    let folder = format!("{FOLDER}/{set}/teacher");
+    let folder = format!("{}/{set}/teacher", folder());
     let entries = std::fs::read_dir(folder).expect("the oracle's texts");
     let mut paths: Vec<_> = entries.map(|entry| entry.unwrap().path()).collect();
     paths.retain(|path| !path.ends_with("summary.json"));
@@ -79,7 +86,7 @@ pub fn in_use() -> Vec<Text> {
 
 /// The streams in `set` by name.
 pub fn streams(set: &str) -> Vec<Text> {
-    let path = format!("{FOLDER}/{set}/streams.json");
+    let path = format!("{}/{set}/streams.json", folder());
     let text = std::fs::read_to_string(path).expect("the oracle's streams");
     let value: Value = serde_json::from_str(&text).unwrap();
     let streams = value["streams"].as_array().unwrap();
@@ -94,7 +101,7 @@ pub fn streams(set: &str) -> Vec<Text> {
 
 /// The ids of the long text of `set`.
 pub fn long_ids(set: &str) -> Vec<u32> {
-    let bytes = std::fs::read(format!("{FOLDER}/{set}/ids.u32")).expect("the oracle's ids");
+    let bytes = std::fs::read(format!("{}/{set}/ids.u32", folder())).expect("the oracle's ids");
     let ids = bytes.as_chunks().0.iter().map(|&id| u32::from_le_bytes(id));
     ids.collect()
 }
@@ -158,13 +165,14 @@ pub fn m6() -> GgufFile {
     GgufFile::open(&path).expect("the M6 GGUF opens")
 }
 
-pub fn glimmer() -> GgufFile {
+/// Glimmer's GGUF or the folder of its checkpoint.
+pub fn glimmer() -> ModelFile {
     let path = std::env::var("SPLASH_RUST_GLIMMER_GGUF").expect("set SPLASH_RUST_GLIMMER_GGUF");
-    GgufFile::open(&path).expect("Glimmer's GGUF opens")
+    ModelFile::open(&path).expect("Glimmer's file opens")
 }
 
 /// Glimmer, as it decodes one sequence.
-pub fn load_glimmer<'a>(device: &Device, file: &'a GgufFile) -> Glimmer<'a> {
+pub fn load_glimmer<'a>(device: &Device, file: &'a ModelFile) -> Glimmer<'a> {
     let mut model = Glimmer::load(device, file).unwrap();
     model.mode = RowMode::Independent;
     model
@@ -188,10 +196,10 @@ pub fn nemo_draft(device: &Device, file: &GgufFile, model: &NemoChonk<'_>) -> Dr
     Draft::load(device, Path::new(&folder), file, model).unwrap()
 }
 
-/// Glimmer's draft, made for `model`, the one in `file`.
-pub fn glimmer_draft(device: &Device, file: &GgufFile, model: &Glimmer<'_>) -> Draft {
+/// Glimmer's draft, made for `model`.
+pub fn glimmer_draft(device: &Device, model: &Glimmer<'_>) -> Draft {
     let folder = std::env::var("SPLASH_RUST_GLIMMER_DRAFT").expect("set SPLASH_RUST_GLIMMER_DRAFT");
-    Draft::load(device, Path::new(&folder), file, model).unwrap()
+    Draft::with_heads(device, Path::new(&folder), model, Vec::new()).unwrap()
 }
 
 /// M6 and its draft, as they decode one sequence.

@@ -9,7 +9,7 @@ use splash_metal::{Buffer, CommandGraph, Device, Storage};
 
 use super::Dimensions;
 use super::dimensions::Mixer;
-use super::weights::GdpWeights;
+use super::weights::{GdpWeights, outputs};
 use crate::ops::{GDP_DECODE_ROWS, gdp_decode};
 use crate::selection::LANE_ROWS;
 use crate::{ModelError, Result};
@@ -88,7 +88,7 @@ impl KeptRows {
         let bytes =
             |columns: u32| (LANE_ROWS.max(GDP_DECODE_ROWS) * columns) as usize * size_of::<u16>();
         let widest = |of: fn(&GdpWeights) -> u32| layers.iter().map(of).max().unwrap_or(1);
-        let widths = [widest(|w| w.qkvg.rows), widest(|w| w.beta_alpha.rows)].map(bytes);
+        let widths = [widest(|w| outputs(&w.qkvg)), widest(|w| w.beta_alpha.rows)].map(bytes);
         let room = |bytes| device.buffer(bytes, Storage::Private);
         Ok(Self {
             rows: room(layers.len().max(1) * (widths[0] + widths[1]))?,

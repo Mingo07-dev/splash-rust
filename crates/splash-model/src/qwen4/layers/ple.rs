@@ -8,7 +8,7 @@ use splash_metal::{Buffer, CommandGraph, Device};
 
 use crate::Result;
 use crate::ops::{
-    Input, LinearOps, LinearScratch, Target, embed_iq4_nl, ngram_convolution, ngram_gate,
+    Input, LinearOps, LinearScratch, Target, embed_rows, ngram_convolution, ngram_gate,
 };
 use crate::qwen4::Dimensions;
 use crate::qwen4::ple::PleStep;
@@ -70,15 +70,7 @@ impl PleLayer<'_> {
         } = scratch;
         let head = self.dims.ple_head;
         let heads = rows * self.dims.ple_width() / head;
-        embed_iq4_nl(
-            graph,
-            &step.slots,
-            &step.table_rows,
-            gathered,
-            heads,
-            heads,
-            head,
-        );
+        embed_rows(graph, &step.slots, &step.table_rows, gathered, heads, head);
         for (planes, buffer) in [(&self.weights.key, key), (&self.weights.value, value)] {
             let target = Target::bf16(buffer, planes.rows);
             let input = Input::Rows(gathered);

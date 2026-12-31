@@ -17,6 +17,7 @@ use splash_gguf::GgufFile;
 use splash_metal::Device;
 use splash_model::ModelError;
 use splash_model::draft::Draft;
+use splash_model::model_file::ModelFile;
 use splash_model::target::TargetModel;
 use splash_model::vision::VisionTower;
 use splash_server::{Chat, ChatFormat, Config, Log, Server};
@@ -31,7 +32,7 @@ use crate::load::{self, Family};
 
 #[derive(Clone, Copy)]
 struct Files<'a> {
-    model: &'a GgufFile,
+    model: &'a ModelFile,
     /// Of the vision tower, if the model sees pictures.
     projector: Option<&'a GgufFile>,
 }
@@ -53,7 +54,7 @@ fn stop_patience(format: ChatFormat) -> Duration {
 pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     // First of all, as it holds only for threads started later.
     let signals = EndSignals::hold()?;
-    let model = GgufFile::open(&options.model)?;
+    let model = ModelFile::open(&options.model)?;
     let family = Family::of(&model)?;
     let projector = match family {
         Family::Qwen4 | Family::NemoChonk => None,
@@ -84,9 +85,9 @@ fn serve<'a, M: TargetModel>(
     signals: EndSignals,
     files: Files<'a>,
     format: ChatFormat,
-    load: impl FnOnce(&Device, &'a GgufFile, Option<&str>) -> Result<(M, Option<Draft>), ModelError>,
+    load: impl FnOnce(&Device, &'a ModelFile, Option<&str>) -> Result<(M, Option<Draft>), ModelError>,
 ) -> Result<(), Box<dyn Error>> {
-    let metadata = &files.model.header().metadata;
+    let metadata = files.model.metadata();
     let tokenizer = Tokenizer::from_metadata(metadata)?;
     let template = ChatTemplate::from_metadata(metadata)?;
     let mut chat = Chat::new(format, tokenizer, template);
@@ -121,7 +122,7 @@ fn serve<'a, M: TargetModel>(
 fn work<'a, M: TargetModel>(
     options: &Options,
     files: Files<'a>,
-    load: impl FnOnce(&Device, &'a GgufFile, Option<&str>) -> Result<(M, Option<Draft>), ModelError>,
+    load: impl FnOnce(&Device, &'a ModelFile, Option<&str>) -> Result<(M, Option<Draft>), ModelError>,
     inbox: Inbox,
     loaded: impl FnOnce(),
 ) -> Result<(), Box<dyn Error>> {

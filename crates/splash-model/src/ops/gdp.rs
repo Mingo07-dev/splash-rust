@@ -11,7 +11,7 @@ use splash_metal::{Buffer, CommandGraph, Device, PipelineKey, Size3, Storage};
 use super::{GROUP_THREADS, dispatch};
 use crate::nemochonk::Dimensions;
 use crate::nemochonk::state::GdpStep;
-use crate::nemochonk::weights::GdpWeights;
+use crate::nemochonk::weights::{GdpWeights, outputs};
 use crate::{ModelError, Result};
 
 /// Value rows of a head one threadgroup of the scan carries.
@@ -48,7 +48,7 @@ impl Params {
             writes: dims.gdp_writes,
             taps: dims.conv_taps,
             mixed: dims.gdp_mixed(),
-            qkvg_stride: weights.qkvg.rows,
+            qkvg_stride: outputs(&weights.qkvg),
             beta_alpha_stride: weights.beta_alpha.rows,
             epsilon: dims.norm_epsilon,
         }

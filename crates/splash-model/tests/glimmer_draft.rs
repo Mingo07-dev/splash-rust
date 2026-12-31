@@ -21,7 +21,7 @@ use splash_model::Result;
 use splash_model::draft::Draft;
 use splash_model::glimmer::dimensions::{GLIMMER_30B, inverse_frequencies};
 use splash_model::glimmer::weights::{EmbeddingWeights, HeadWeights, TokenRows};
-use splash_model::ops::{MAX_PROMPT_ROWS, embed_q4_k};
+use splash_model::ops::{MAX_PROMPT_ROWS, embed_rows};
 use splash_model::planes::Planes;
 use splash_model::selection::RowMode;
 use splash_model::target::{DraftTarget, TargetSizes};
@@ -49,13 +49,9 @@ impl DraftTarget for Ends<'_> {
         tokens: &[u32],
         output: &Buffer,
     ) -> Result<()> {
-        let TokenRows {
-            table,
-            places,
-            count,
-        } = &self.embedding.rows(device, tokens)?;
+        let TokenRows { table, places } = &self.embedding.rows(device, tokens)?;
         let hidden = GLIMMER_30B.hidden;
-        embed_q4_k(graph, places, table, output, *count, *count, hidden);
+        embed_rows(graph, places, table, output, table.count, hidden);
         Ok(())
     }
 
@@ -80,7 +76,7 @@ fn the_draft_proposes_upstreams_tokens() {
         head: loader.head().unwrap(),
     };
     let folder = PathBuf::from(folder);
-    let mut draft = Draft::load(device, &folder, &glimmer.file, &target).unwrap();
+    let mut draft = Draft::with_heads(device, &folder, &target, Vec::new()).unwrap();
     let scratch = draft.scratch(device, MAX_PROMPT_ROWS).unwrap();
     let ids = ids_of("glimmer/long", STARTS[2] + 1);
     let width = draft.dims.captured_layers.len() * HIDDEN;

@@ -28,7 +28,7 @@ fn a_used_sequence_chooses_a_new_ones_tokens() {
     let file = common::glimmer();
     let device = Device::new().unwrap();
     let model = common::load_glimmer(&device, &file);
-    let draft = common::glimmer_draft(&device, &file, &model);
+    let draft = common::glimmer_draft(&device, &model);
     let prompts = Prompts::read("glimmer/", REST, [8, 80]);
 
     for drafted in [false, true] {

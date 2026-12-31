@@ -53,7 +53,7 @@ fn a_draft_leaves_the_tokens_as_they_are() {
     let device = Device::new().unwrap();
     let file = common::glimmer();
     let model = common::load_glimmer(&device, &file);
-    let draft = common::glimmer_draft(&device, &file, &model);
+    let draft = common::glimmer_draft(&device, &model);
     let count = std::env::var("SPLASH_RUST_TOKENS");
     let count = count.map_or(COUNT, |count| count.parse().expect("a number of tokens"));
     let mut changed = Vec::new();
