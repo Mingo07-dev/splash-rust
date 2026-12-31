@@ -13,11 +13,16 @@ from http import HTTPStatus
 from family import FAMILIES, Family
 from items import asked
 
-TIMEOUT_S = 1800
+TIMEOUT_S = 3600
 LOADING_S = 300
 MAX_TOKENS = 8192
 SAMPLING = {"temperature": 1.0, "top_p": 0.95}
 MODES = {"think": True, "plain": False}
+# What the cards of the published models say, thinking as much as they do by default.
+RECOMMENDED = {
+    "glimmer": {"temperature": 1.0, "top_p": 0.95, "top_k": 64, "reasoning_effort": "xhigh"},
+    "nemochonk": {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005, "reasoning_effort": "high"},
+}
 
 
 @dataclass(frozen=True)
@@ -26,14 +31,17 @@ class Server:
     model: str
     key: str = ""
     family: Family = FAMILIES["m6"]
+    # In place of the sampling and effort of the comparisons with the oracles.
+    settings: dict | None = None
+    max_tokens: int = MAX_TOKENS
 
-    def post(self, body: dict) -> dict:
+    def post(self, body: dict, seconds: float = TIMEOUT_S) -> dict:
         headers = {"Content-Type": "application/json"}
         if self.key:
             headers["Authorization"] = f"Bearer {self.key}"
         url = f"http://127.0.0.1:{self.port}/v1/chat/completions"
         request = urllib.request.Request(url, json.dumps(body).encode(), headers)
-        with urllib.request.urlopen(request, timeout=TIMEOUT_S) as response:
+        with urllib.request.urlopen(request, timeout=seconds) as response:
             return json.load(response)
 
     def ready(self) -> None:
@@ -65,10 +73,9 @@ class Server:
         request = {
             "model": self.model,
             "messages": messages,
-            **SAMPLING,
-            "top_k": self.family.top_k,
+            **(self.settings or {**SAMPLING, "top_k": self.family.top_k}),
             "seed": seed,
-            "max_tokens": MAX_TOKENS,
+            "max_tokens": self.max_tokens,
             "chat_template_kwargs": {"enable_thinking": MODES[mode], **self.family.template_kwargs},
             "cache_salt": secrets.token_hex(16),
         }

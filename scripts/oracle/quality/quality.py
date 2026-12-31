@@ -30,11 +30,13 @@ sys.path[:0] = [str(HERE), str(HERE.parent)]
 
 import briefs
 import family
-from client import MODES, Server
+from client import MODES, RECOMMENDED, Server
 from items import DATA, Item, all_items
 from scoring import broken, report
 
 SEEDS = [1, 2, 3, 4]
+# An answer's most with the cards' settings, whose thinking is long.
+RECOMMENDED_TOKENS = 32768
 
 
 def answers_file(label: str, name: str) -> Path:
@@ -116,9 +118,13 @@ def ask_server(args: argparse.Namespace) -> None:
     if args.only:
         items = [item for item in items if item.id in args.only]
     path = answers_file(args.label, "briefs" if args.briefs else "items")
-    modes = ["think"] if args.briefs else list(MODES)
+    modes = ["think"] if args.briefs or args.recommended else list(MODES)
+    more = {}
+    if args.recommended:
+        items = [item for item in items if item.area != "refusals"]
+        more = {"settings": RECOMMENDED[chosen.name], "max_tokens": RECOMMENDED_TOKENS}
     with family.serve(chosen, args) if args.m1 else nullcontext("") as key:
-        ask(Server(args.port, args.model, key, chosen), items, path, modes, args.seeds)
+        ask(Server(args.port, args.model, key, chosen, **more), items, path, modes, args.seeds)
 
 
 def main() -> None:
@@ -129,6 +135,9 @@ def main() -> None:
     family.add_arguments(asking, dumps=False)
     asking.add_argument("--m1", "--llmbar", action="store_true", help="splash-m1: LLMBar's, or Glimmer's run here; NemoChonk's own engine")
     asking.add_argument("--briefs", action="store_true", help="the judged briefs, thinking, not the set")
+    asking.add_argument(
+        "--recommended", action="store_true", help="as the model's card says, thinking, without the refusals"
+    )
     asking.add_argument("--only", nargs="+", metavar="ITEM", help="the ids of the items to ask, not all")
     asking.add_argument("--seeds", type=int, nargs="+", default=SEEDS)
     comparing = commands.add_parser("compare")

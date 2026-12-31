@@ -1,0 +1,1 @@
+{"include": "base.json", "db": {"host": "${DB_HOST:-localhost}"}}

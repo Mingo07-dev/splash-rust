@@ -1,0 +1,7 @@
+email,name,city,total,orders,last_date
+ada@example.com,Ada Neri,Reggio; Emilia,8539.84,10,2026-10-07
+bo@example.org,Bo Li,Torino,7327.83,6,2026-09-01
+eva.sala@example.com,Eva Sala,Torino,5767.06,7,2026-10-03
+ivo@example.net,Ivo Re,Torino,13372.85,8,2026-12-12
+lea@example.org,Lea Poli,Roma,13030.29,11,2026-11-20
+max@example.com,Max Orsi,Roma,11311.85,12,2026-11-25
