@@ -3,7 +3,7 @@
 //! Translated in part from paperniuk/splash 1.9.1-m1.1 (353ce8f3),
 //! server/frontend.py (Apache-2.0; see NOTICE).
 
-use splash_image::Budget;
+use splash_image::{Budget, Grid, ImageError, Picture, Processor};
 use splash_tokenizer::Tokenizer;
 
 use super::ChatFormat;
@@ -16,11 +16,10 @@ pub struct NoPictures;
 
 /// How pictures stand in a prompt.
 pub(super) struct Pads {
-    /// Before a picture's pads.
-    open: u32,
     pad: u32,
-    /// After them.
-    close: u32,
+    /// Before and after a picture's pads, unless the template writes them.
+    around: Option<[u32; 2]>,
+    processor: Processor,
     budget: Budget,
 }
 
@@ -38,42 +37,52 @@ impl Pads {
         tokenizer: &Tokenizer,
         budget: Budget,
     ) -> Result<Self, NoPictures> {
-        let tokens = format.picture_tokens().ok_or(NoPictures)?;
-        let ids = tokens.map(|token| tokenizer.token_to_id(token));
-        let [Some(open), Some(pad), Some(close)] = ids else {
-            return Err(NoPictures);
+        let format = format.picture_format().ok_or(NoPictures)?;
+        let id = |token| tokenizer.token_to_id(token).ok_or(NoPictures);
+        let around = match format.around {
+            Some([open, close]) => Some([id(open)?, id(close)?]),
+            None => None,
         };
         Ok(Self {
-            open,
-            pad,
-            close,
+            pad: id(format.pad)?,
+            around,
+            processor: format.processor,
             budget,
         })
     }
 
-    pub fn budget(&self) -> Budget {
-        self.budget
+    /// Reads the headers of a picture's file.
+    pub fn open<'a>(&self, file: &'a [u8]) -> Result<Picture<'a>, ImageError> {
+        Picture::open(file, self.processor, self.budget)
     }
 
-    /// Puts as many pads as `tokens` says for each picture where the template
+    /// The bytes of the pixels of pictures of these grids.
+    pub fn pixel_bytes(&self, grids: &[Grid]) -> usize {
+        let tokens: u32 = grids.iter().map(|grid| grid.tokens()).sum();
+        let side = self.processor.token_side() as usize;
+        tokens as usize * side * side * 3
+    }
+
+    /// Puts as many pads as each picture's grid has tokens where the template
     /// wrote one.
-    pub fn widen(&self, ids: &[u32], tokens: &[u32]) -> Result<Widened, ApiError> {
-        if ids.iter().filter(|&&id| id == self.pad).count() != tokens.len() {
+    pub fn widen(&self, ids: &[u32], grids: &[Grid]) -> Result<Widened, ApiError> {
+        if ids.iter().filter(|&&id| id == self.pad).count() != grids.len() {
             return Err(ApiError::invalid(
                 "image count does not match the rendered template",
             ));
         }
-        let pads: usize = tokens.iter().map(|&tokens| tokens as usize).sum();
-        let mut widened = Vec::with_capacity(ids.len() + tokens.len() + pads);
-        let mut offsets = Vec::with_capacity(tokens.len());
-        let mut tokens = tokens.iter();
+        let pads: usize = grids.iter().map(|grid| grid.tokens() as usize).sum();
+        let mut widened = Vec::with_capacity(ids.len() + grids.len() + pads);
+        let mut offsets = Vec::with_capacity(grids.len());
+        let mut grids = grids.iter();
+        let [open, close] = self.around.map_or([None; 2], |ids| ids.map(Some));
         for &id in ids {
-            match (id == self.pad).then(|| tokens.next()).flatten() {
-                Some(&tokens) => {
-                    widened.push(self.open);
+            match (id == self.pad).then(|| grids.next()).flatten() {
+                Some(grid) => {
+                    widened.extend(open);
                     offsets.push(widened.len());
-                    widened.resize(widened.len() + tokens as usize, self.pad);
-                    widened.push(self.close);
+                    widened.resize(widened.len() + grid.tokens() as usize, self.pad);
+                    widened.extend(close);
                 }
                 None => widened.push(id),
             }
@@ -82,5 +91,26 @@ impl Pads {
             ids: widened,
             offsets,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_template_that_writes_the_tokens_around_a_picture_gets_its_pads_alone() {
+        let pads = Pads {
+            pad: 7,
+            around: None,
+            processor: Processor::Qwen4,
+            budget: Budget::default(),
+        };
+        let grids = [(2, 6), (2, 2)].map(|(height, width)| Grid { height, width });
+        let wide = pads.widen(&[1, 7, 2, 7, 2], &grids).unwrap();
+        assert_eq!(wide.ids, [1, 7, 7, 7, 2, 7, 2]);
+        assert_eq!(wide.offsets, [1, 5]);
+        // 32 pixels of a token each way.
+        assert_eq!(pads.pixel_bytes(&grids), 4 * 32 * 32 * 3);
     }
 }

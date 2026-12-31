@@ -1,13 +1,76 @@
-//! The vision oracle of Muse Glimmer: what splash-m1 was asked, and its files
+//! The vision oracle of a family: what splash-m1 was asked, and its files
 //! (`scripts/oracle/dump_vision.py`).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-/// The JSON of one of its files.
-pub fn json(file: &str) -> Value {
-    serde_json::from_slice(&bytes(file)).expect(file)
+/// The oracle of one family.
+pub struct Oracle {
+    folder: PathBuf,
+    /// What the family's template takes besides `enable_thinking`.
+    kwargs: Value,
+}
+
+impl Oracle {
+    pub fn new(family: &str, kwargs: Value) -> Self {
+        let oracle = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../testdata/oracle");
+        Self {
+            folder: oracle.join(family).join("vision"),
+            kwargs,
+        }
+    }
+
+    /// The JSON of one of its files.
+    pub fn json(&self, file: &str) -> Value {
+        serde_json::from_slice(&self.bytes(file)).expect(file)
+    }
+
+    /// The request of a case of `prompts.json`, as splash-m1 got it.
+    pub fn request(&self, case: &Value) -> Value {
+        let mut messages = case["messages"].clone();
+        for message in messages.as_array_mut().expect("messages") {
+            for part in message["content"].as_array_mut().into_iter().flatten() {
+                if let Some(name) = part["picture"].as_str() {
+                    *part = picture_part(&json!(self.picture_url(name)));
+                }
+            }
+        }
+        let mut kwargs = self.kwargs.clone();
+        kwargs["enable_thinking"] = json!(false);
+        let mut body = json!({
+            "messages": messages,
+            "max_tokens": 128,
+            "temperature": 0,
+            "chat_template_kwargs": kwargs,
+        });
+        if let Some(tools) = case.get("tools") {
+            body["tools"] = tools.clone();
+        }
+        body
+    }
+
+    /// The picture `name` of the cases, as a `data:` URL.
+    pub fn picture_url(&self, name: &str) -> String {
+        let cases = self.json("cases.json");
+        let mut pictures = list(&cases["pictures"]).iter();
+        let named = pictures.find(|picture| picture["name"] == name);
+        self.data_url(text(&named.expect(name)["file"]))
+    }
+
+    /// A file of the oracle as a `data:` URL.
+    pub fn data_url(&self, file: &str) -> String {
+        let kind = match file.rsplit_once('.').expect("a suffix").1 {
+            "jpg" => "jpeg",
+            kind => kind,
+        };
+        format!("data:image/{kind};base64,{}", base64(&self.bytes(file)))
+    }
+
+    fn bytes(&self, file: &str) -> Vec<u8> {
+        std::fs::read(self.folder.join(file))
+            .unwrap_or_else(|err| panic!("{file}: {err}; run scripts/oracle/dump_vision.py"))
+    }
 }
 
 pub fn list(value: &Value) -> &[Value] {
@@ -18,56 +81,8 @@ pub fn text(value: &Value) -> &str {
     value.as_str().expect("a text")
 }
 
-/// The request of a case of `prompts.json`, as splash-m1 got it.
-pub fn request(case: &Value) -> Value {
-    let mut messages = case["messages"].clone();
-    for message in messages.as_array_mut().expect("messages") {
-        for part in message["content"].as_array_mut().into_iter().flatten() {
-            if let Some(name) = part["picture"].as_str() {
-                *part = picture_part(&json!(picture_url(name)));
-            }
-        }
-    }
-    let mut body = json!({
-        "messages": messages,
-        "max_tokens": 128,
-        "temperature": 0,
-        "chat_template_kwargs": {"enable_thinking": false, "current_date": "2026-12-27"},
-    });
-    if let Some(tools) = case.get("tools") {
-        body["tools"] = tools.clone();
-    }
-    body
-}
-
 pub fn picture_part(url: &Value) -> Value {
     json!({"type": "image_url", "image_url": {"url": url}})
-}
-
-/// The picture `name` of the cases, as a `data:` URL.
-pub fn picture_url(name: &str) -> String {
-    let cases = json("cases.json");
-    let mut pictures = list(&cases["pictures"]).iter();
-    let named = pictures.find(|picture| picture["name"] == name);
-    data_url(text(&named.expect(name)["file"]))
-}
-
-/// A file of the oracle as a `data:` URL.
-pub fn data_url(file: &str) -> String {
-    let kind = match file.rsplit_once('.').expect("a suffix").1 {
-        "jpg" => "jpeg",
-        kind => kind,
-    };
-    format!("data:image/{kind};base64,{}", base64(&bytes(file)))
-}
-
-fn bytes(file: &str) -> Vec<u8> {
-    let folder = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let path = folder
-        .join("../../testdata/oracle/glimmer/vision")
-        .join(file);
-    std::fs::read(&path)
-        .unwrap_or_else(|err| panic!("{file}: {err}; run scripts/oracle/dump_vision.py"))
 }
 
 fn base64(bytes: &[u8]) -> String {

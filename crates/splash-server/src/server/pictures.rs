@@ -8,16 +8,13 @@
 use std::collections::VecDeque;
 use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 
-use splash_image::{ImageError, decode_data_url};
+use splash_image::{Grid, ImageError, decode_data_url};
 
 use super::State;
 use super::client::{Client, Interruption};
 use crate::engine::Picture;
 use crate::error::ApiError;
 use crate::memory::Reserved;
-
-/// The pixels behind an image token: 28 each way, of three bytes.
-const TOKEN_BYTES: usize = 28 * 28 * 3;
 
 /// The requests that want to read a picture, in the order they came. Only the
 /// first does: a file can make its decoder take 0.8 GB (a PNG of 16 bits a
@@ -70,20 +67,20 @@ impl Drop for Place<'_> {
     }
 }
 
-/// The tokens each of a prompt's pictures takes, read from their headers. No
+/// The grid of each of a prompt's pictures, read from their headers. No
 /// more headers are read once the pictures alone fill the context.
 pub(super) fn measure(
     state: &State,
     urls: &[&str],
     client: &mut Client,
-) -> Result<Vec<u32>, Interruption> {
+) -> Result<Vec<Grid>, Interruption> {
     let context = state.engine.context_length();
-    let mut sizes = Vec::with_capacity(urls.len());
+    let mut grids = Vec::with_capacity(urls.len());
     let mut total = 0;
     for url in urls {
-        let tokens = read(state, url, client, |picture| Ok(picture.grid().tokens()))?;
+        let grid = read(state, url, client, |picture| Ok(picture.grid()))?;
         // Less than a context and a picture's tokens: no overflow.
-        total += tokens;
+        total += grid.tokens();
         if total >= context {
             let most = context.saturating_sub(1);
             return Err(ApiError::new(
@@ -96,25 +93,24 @@ pub(super) fn measure(
             )
             .into());
         }
-        sizes.push(tokens);
+        grids.push(grid);
     }
-    Ok(sizes)
+    Ok(grids)
 }
 
-/// The pixels of a prompt's pictures, of as many tokens as `sizes` says, for
+/// The pixels of a prompt's pictures, of the grids `grids`, for
 /// the places that `offsets` gives, and the memory they take, if any.
 pub(super) fn prepare(
     state: &State,
     urls: &[&str],
-    sizes: &[u32],
+    grids: &[Grid],
     offsets: &[usize],
     client: &mut Client,
 ) -> Result<(Vec<Picture>, Option<Reserved>), Interruption> {
     if urls.is_empty() {
         return Ok((Vec::new(), None));
     }
-    let tokens: u32 = sizes.iter().sum();
-    let bytes = tokens as usize * TOKEN_BYTES;
+    let bytes = state.chat.pixel_bytes(grids);
     let held = state.memory.reserve(bytes, "retained input")?;
     let places = urls.iter().zip(offsets);
     let pictures = places.map(|(url, &offset)| {
@@ -134,11 +130,9 @@ fn read<T>(
     take: impl FnOnce(&splash_image::Picture) -> Result<T, ImageError>,
 ) -> Result<T, Interruption> {
     let refused = |error: ImageError| ApiError::invalid(error.to_string());
-    // Only a model that sees pictures is given any.
-    let budget = state.chat.picture_budget().unwrap_or_default();
     let _place = state.reading.turn(client)?;
     let file = decode_data_url(url).map_err(refused)?;
-    let picture = splash_image::Picture::open(&file, budget).map_err(refused)?;
+    let picture = state.chat.open_picture(&file).map_err(refused)?;
     Ok(take(&picture).map_err(refused)?)
 }
 
@@ -160,6 +154,19 @@ mod tests {
 
     /// How long anything here may take before the test is lost.
     const PATIENCE: Duration = Duration::from_secs(10);
+
+    /// The grids of `ONE_TOKEN` and `EIGHT_TOKENS`.
+    const ONE: Grid = Grid {
+        height: 2,
+        width: 2,
+    };
+    const EIGHT: Grid = Grid {
+        height: 4,
+        width: 8,
+    };
+
+    /// The pixels behind a token of Muse Glimmer: 28 each way, of three bytes.
+    const TOKEN_BYTES: usize = 28 * 28 * 3;
 
     /// An engine of 20 tokens that is asked nothing.
     struct Idle;
@@ -266,7 +273,7 @@ mod tests {
         assert!(panicked && state.reading.waiting.is_poisoned());
         let (_there, served) = connection();
         let tokens = measure(&state, &[ONE_TOKEN], &mut Client::new(&served));
-        assert_eq!(tokens.ok(), Some(vec![1]));
+        assert_eq!(tokens.ok(), Some(vec![ONE]));
     }
 
     #[test]
@@ -310,8 +317,8 @@ mod tests {
         let (_there, served) = connection();
         let mut client = Client::new(&served);
         let fits = [EIGHT_TOKENS, EIGHT_TOKENS, ONE_TOKEN, ONE_TOKEN, ONE_TOKEN];
-        let sizes = measure(&state, &fits, &mut client);
-        assert_eq!(sizes.ok(), Some(vec![8, 8, 1, 1, 1]));
+        let grids = measure(&state, &fits, &mut client);
+        assert_eq!(grids.ok(), Some(vec![EIGHT, EIGHT, ONE, ONE, ONE]));
         // What comes after the one that fills it is not looked at.
         let fills = [EIGHT_TOKENS, EIGHT_TOKENS, EIGHT_TOKENS, "no picture"];
         let error = failure(measure(&state, &fills, &mut client));
@@ -329,7 +336,7 @@ mod tests {
         let (_there, served) = connection();
         let mut client = Client::new(&served);
         let urls = [EIGHT_TOKENS, ONE_TOKEN];
-        let mut both = || prepare(&state, &urls, &[8, 1], &[1, 11], &mut client);
+        let mut both = || prepare(&state, &urls, &[EIGHT, ONE], &[1, 11], &mut client);
         let (pictures, held) = both().ok().expect("room for both");
         let read = pictures
             .iter()

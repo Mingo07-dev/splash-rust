@@ -2,11 +2,12 @@
 //! the prompts and the refusals of the vision oracle.
 //!
 //! Run with:
-//! SPLASH_RUST_GLIMMER_GGUF=<path> cargo test -p splash-server --test glimmer_pictures -- --ignored
+//! SPLASH_RUST_GLIMMER_GGUF=<path> cargo test -p splash-server --test picture_oracle glimmer -- --ignored
+//! and the same with SPLASH_RUST_M6_GGUF and qwen4.
 
 mod common;
-#[path = "common/glimmer.rs"]
-mod glimmer;
+#[path = "common/gguf.rs"]
+mod gguf;
 #[path = "common/vision.rs"]
 mod vision;
 
@@ -18,34 +19,75 @@ use common::{FakeEngine, config, post, start};
 use serde_json::{Value, json};
 use splash_image::Budget;
 use splash_server::{Chat, ChatFormat, Log};
-use vision::{data_url, list, picture_part, picture_url, request, text};
+use vision::{Oracle, list, picture_part, text};
 
 const CHAT: &str = "/v1/chat/completions";
 
+fn glimmer_oracle() -> Oracle {
+    Oracle::new("glimmer", json!({"current_date": "2026-12-27"}))
+}
+
+fn qwen4_oracle() -> Oracle {
+    Oracle::new("qwen4", json!({}))
+}
+
+fn glimmer_chat() -> Chat {
+    chat(ChatFormat::Glimmer, "SPLASH_RUST_GLIMMER_GGUF")
+}
+
+fn qwen4_chat() -> Chat {
+    chat(ChatFormat::Qwen4, "SPLASH_RUST_M6_GGUF")
+}
+
+fn chat(format: ChatFormat, variable: &str) -> Chat {
+    let (tokenizer, template) = gguf::model(variable);
+    let chat = Chat::new(format, tokenizer, template);
+    chat.with_pictures(Budget::default()).expect("its tokens")
+}
+
 /// A server with splash-m1's context, that sees.
-fn serve() -> (SocketAddr, Arc<FakeEngine>) {
+fn serve(chat: Chat) -> (SocketAddr, Arc<FakeEngine>) {
     let engine = Arc::new(FakeEngine::with_context(131_072));
-    let (tokenizer, template) = glimmer::model();
-    let chat = Chat::new(ChatFormat::Glimmer, tokenizer, template);
-    let chat = chat.with_pictures(Budget::default()).expect("its tokens");
     let log = Log::new(std::io::sink());
     (start(config(), chat, engine.clone(), log), engine)
 }
 
 #[test]
 #[ignore = "needs Muse Glimmer's GGUF file and the vision oracle"]
-fn the_prompts_are_those_of_splash_m1() {
-    let (address, engine) = serve();
-    let cases = vision::json("cases.json");
+fn glimmer_prompts_are_those_of_splash_m1() {
+    check_prompts(glimmer_chat(), &glimmer_oracle());
+}
+
+#[test]
+#[ignore = "needs a Qwen4 GGUF file and the vision oracle"]
+fn qwen4_prompts_are_those_of_splash_m1() {
+    check_prompts(qwen4_chat(), &qwen4_oracle());
+}
+
+#[test]
+#[ignore = "needs Muse Glimmer's GGUF file and the vision oracle"]
+fn glimmer_refusals_are_those_of_splash_m1() {
+    check_refusals(glimmer_chat(), &glimmer_oracle());
+}
+
+#[test]
+#[ignore = "needs a Qwen4 GGUF file and the vision oracle"]
+fn qwen4_refusals_are_those_of_splash_m1() {
+    check_refusals(qwen4_chat(), &qwen4_oracle());
+}
+
+fn check_prompts(chat: Chat, oracle: &Oracle) {
+    let (address, engine) = serve(chat);
+    let cases = oracle.json("cases.json");
     let digests: HashMap<&str, &str> = list(&cases["pictures"])
         .iter()
         .map(|picture| (text(&picture["name"]), text(&picture["digest"])))
         .collect();
-    let prompts = vision::json("prompts.json");
+    let prompts = oracle.json("prompts.json");
     for case in list(&prompts) {
         let name = text(&case["name"]);
         // The engine has no answer: its job is all that is wanted.
-        post(address, CHAT, &request(case));
+        post(address, CHAT, &oracle.request(case));
         let job = engine.job();
         assert_eq!(json!(job.prompt), case["ids"], "{name}");
         let digest = |bytes: [u8; 16]| bytes.map(|byte| format!("{byte:02x}")).concat();
@@ -69,17 +111,17 @@ fn the_prompts_are_those_of_splash_m1() {
 }
 
 /// The message lists that splash-m1 refused, by the names of its answers.
-fn refused() -> Vec<(String, Value)> {
+fn refused(oracle: &Oracle) -> Vec<(String, Value)> {
     let ask = json!({"type": "text", "text": "What is this?"});
     let user = |parts: &[Value]| json!({"role": "user", "content": parts});
-    let tiny = picture_part(&json!(picture_url("tiny")));
-    let over = picture_part(&json!(picture_url("over")));
+    let tiny = picture_part(&json!(oracle.picture_url("tiny")));
+    let over = picture_part(&json!(oracle.picture_url("over")));
     let beside = |part: Value| json!([user(&[part, ask.clone()])]);
 
-    let cases = vision::json("cases.json");
+    let cases = oracle.json("cases.json");
     let bad = list(&cases["refused"]).iter();
     let bad = bad.filter(|case| case.get("error").is_some()).map(|case| {
-        let part = picture_part(&json!(refused_url(case)));
+        let part = picture_part(&json!(refused_url(oracle, case)));
         (text(&case["name"]).to_owned(), beside(part))
     });
     let mut refused: Vec<_> = bad.collect();
@@ -112,9 +154,9 @@ fn refused() -> Vec<(String, Value)> {
 }
 
 /// The URL of a case that splash-m1 refused: a file, or a text made for it.
-fn refused_url(case: &Value) -> String {
+fn refused_url(oracle: &Oracle, case: &Value) -> String {
     if let Some(file) = case["file"].as_str() {
-        return data_url(file);
+        return oracle.data_url(file);
     }
     if let Some(url) = case["url"].as_str() {
         return url.to_owned();
@@ -134,12 +176,10 @@ fn refused_url(case: &Value) -> String {
     }
 }
 
-#[test]
-#[ignore = "needs Muse Glimmer's GGUF file and the vision oracle"]
-fn the_refusals_are_those_of_splash_m1() {
-    let (address, engine) = serve();
-    let answers = vision::json("errors.json");
-    let refused = refused();
+fn check_refusals(chat: Chat, oracle: &Oracle) {
+    let (address, engine) = serve(chat);
+    let answers = oracle.json("errors.json");
+    let refused = refused(oracle);
     let names =
         |names: &mut dyn Iterator<Item = &str>| names.map(str::to_owned).collect::<Vec<_>>();
     assert_eq!(

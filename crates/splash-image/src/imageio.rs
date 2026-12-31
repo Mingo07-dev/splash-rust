@@ -1,11 +1,12 @@
 //! ImageIO, which decodes the files this crate rebuilds: the samples of the
 //! first image as it holds them, turned to RGB as Pillow 13.0.0 converts its
-//! own modes. No colour profile is applied and nothing is composited.
+//! own modes. No colour profile is applied, and what is transparent is laid on
+//! white only when asked.
 
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
-use crate::picture::Rgb;
+use crate::picture::{Rgb, over_white};
 
 type Ref = *const c_void;
 
@@ -65,6 +66,17 @@ impl Drop for Owned {
     }
 }
 
+/// How much of each pixel shows; the rest is white.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Opacity {
+    /// All of it, whatever alpha the file stores.
+    Full,
+    /// What its alpha sample says, if it has one.
+    Stored,
+    /// Nothing of the pixels of this colour, all of the others.
+    Keyed([u8; 3]),
+}
+
 /// How the samples of an image lie in its bytes.
 struct Layout {
     width: usize,
@@ -76,6 +88,8 @@ struct Layout {
     little_endian: bool,
     /// An alpha or a filler sample stands before the colour.
     alpha_first: bool,
+    /// The sample that is not colour is an alpha, not multiplied into it.
+    straight_alpha: bool,
     colours: Colours,
 }
 
@@ -132,6 +146,7 @@ impl Layout {
             per_row,
             little_endian,
             alpha_first: matches!(alpha, 2 | 4 | 6),
+            straight_alpha: matches!(alpha, 3 | 4),
             colours,
         };
         let samples = per_pixel / bits;
@@ -196,6 +211,22 @@ impl Layout {
             }
         }
     }
+
+    /// The pixel at `x` of `row`, what `opacity` hides of it white.
+    fn shown(&self, row: &[u8], x: usize, opacity: Opacity) -> [u8; 3] {
+        let colour = self.pixel(row, x);
+        let alpha = match opacity {
+            Opacity::Full => return colour,
+            Opacity::Stored if !self.straight_alpha => return colour,
+            Opacity::Stored => {
+                let samples = self.per_pixel / self.bits;
+                let at = if self.alpha_first { 0 } else { samples - 1 };
+                self.channel(self.sample(row, x * self.per_pixel + at * self.bits), false)
+            }
+            Opacity::Keyed(key) => u8::from(colour != key) * 255,
+        };
+        over_white(colour, alpha)
+    }
 }
 
 /// The RGB colours of an indexed space.
@@ -218,7 +249,7 @@ fn colour_table(space: Ref) -> Option<Vec<u8>> {
 }
 
 /// The first image of `file` in RGB, if ImageIO reads it at `width` by `height`.
-pub(crate) fn decode(file: &[u8], width: usize, height: usize) -> Option<Rgb> {
+pub(crate) fn decode(file: &[u8], width: usize, height: usize, opacity: Opacity) -> Option<Rgb> {
     // SAFETY: the data copies the bytes of a live slice of that length; the
     // source and the image are made from live objects and take no options.
     let (image, _source, _data) = unsafe {
@@ -250,7 +281,7 @@ pub(crate) fn decode(file: &[u8], width: usize, height: usize) -> Option<Rgb> {
     let mut data = Vec::with_capacity(width.checked_mul(height)?.checked_mul(3)?);
     for row in bytes.chunks(layout.per_row).take(height) {
         for x in 0..width {
-            data.extend(layout.pixel(row, x));
+            data.extend(layout.shown(row, x, opacity));
         }
     }
     Some(Rgb {

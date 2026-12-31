@@ -10,7 +10,7 @@ use splash_gguf::GgufFile;
 use splash_tokenizer::Tokenizer;
 
 use super::client::{Served, Streamed, await_that};
-use super::vision::{self, list, picture_part, picture_url, request, text};
+use super::vision::{Oracle, list, picture_part, text};
 use super::{
     CHAT, FREED, LLMBAR_KILLS_AFTER, becomes_ready, completes_as_splash_m1, done, leaves, oracle,
     reasons_as_asked, shows_no_tag,
@@ -29,13 +29,21 @@ const NEAR_TIES: [(&str, usize, f32); 5] = [
 /// Until the GPU has a picture well under way.
 const BEGUN: Duration = Duration::from_secs(3);
 
+/// The pictures, prompts and answers of splash-m1.
+fn pictures() -> Oracle {
+    Oracle::new("glimmer", json!({"current_date": "2026-12-27"}))
+}
+
 pub fn answers_as_splash_m1(model: &str, draft: &str, projector: &str) {
     let file = GgufFile::open(model).expect("the model opens");
     let tokenizer = Tokenizer::from_metadata(&file.header().metadata).expect("its tokenizer");
 
     let mut served = Served::start("glimmer", 131_072, model, Some(draft), Some(projector));
     becomes_ready(&served);
-    let (prompts, answers) = (vision::json("prompts.json"), vision::json("answers.json"));
+    let (prompts, answers) = (
+        pictures().json("prompts.json"),
+        pictures().json("answers.json"),
+    );
     for (case, expected) in list(&prompts).iter().zip(list(&answers)) {
         assert_eq!(case["name"], expected["name"]);
         answers_case(&served, &tokenizer, case, expected);
@@ -57,7 +65,7 @@ pub fn answers_as_splash_m1(model: &str, draft: &str, projector: &str) {
 fn answers_case(served: &Served, tokenizer: &Tokenizer, case: &Value, expected: &Value) {
     let name = text(&case["name"]);
     let start = Instant::now();
-    let answer = served.post(CHAT, &request(case)).json();
+    let answer = served.post(CHAT, &pictures().request(case)).json();
     let time = start.elapsed().as_secs_f64();
     let message = &answer["choices"][0]["message"];
     let (ours, theirs) = (text(&message["content"]), &expected["message"]["content"]);
@@ -73,7 +81,7 @@ fn answers_case(served: &Served, tokenizer: &Tokenizer, case: &Value, expected: 
     assert_eq!(input as usize, ids, "{name}");
     if name == "second_turn_2" {
         // Of the turn before, only its answer is read, and what came next.
-        let before = list(&vision::json("prompts.json"))
+        let before = list(&pictures().json("prompts.json"))
             .iter()
             .find(|case| case["name"] == "second_turn")
             .map(|case| list(&case["ids"]).len());
@@ -101,11 +109,11 @@ fn answers_case(served: &Served, tokenizer: &Tokenizer, case: &Value, expected: 
 /// The same request again, whole and streamed.
 fn answers_the_same_again(served: &Served, prompts: &Value, name: &str) {
     let case = list(prompts).iter().find(|case| case["name"] == name);
-    let mut body = request(case.expect(name));
+    let mut body = pictures().request(case.expect(name));
     let whole = served.post(CHAT, &body).json();
     body["stream"] = json!(true);
     let streamed = Streamed::from(served.post(CHAT, &body).events());
-    let answers = vision::json("answers.json");
+    let answers = pictures().json("answers.json");
     let answer = list(&answers).iter().find(|answer| answer["name"] == name);
     let expected = &answer.expect(name)["message"]["content"];
     assert_eq!(&whole["choices"][0]["message"]["content"], expected);
@@ -116,7 +124,7 @@ fn answers_the_same_again(served: &Served, prompts: &Value, name: &str) {
 /// engine then begins to encode.
 fn begin_pictures(served: &Served, count: usize) -> std::net::TcpStream {
     let started = served.count("Started ·");
-    let mut parts = vec![picture_part(&json!(picture_url("over"))); count];
+    let mut parts = vec![picture_part(&json!(pictures().picture_url("over"))); count];
     parts.push(json!({"type": "text", "text": "What is this?"}));
     let body = json!({"messages": [{"role": "user", "content": parts}]});
     let stream = served.begin(CHAT, &body);

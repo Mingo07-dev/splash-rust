@@ -1,22 +1,19 @@
-//! The grid of 28-pixel tokens a picture is resized into. Translated from
-//! `nearest_grid` and `muse_size` of `server/images.py` of paperniuk/splash
-//! 1.9.1-m1.1 (Apache-2.0; see NOTICE). Upstream takes the first of the nearest
-//! grids in the order CPython lists a set of them, so that order is
-//! reproduced here.
+//! The grid of tokens a picture is resized into. Translated from
+//! `nearest_grid`, `muse_size` and `smart_resize` of `server/images.py` of
+//! paperniuk/splash 1.9.1-m1.1 (Apache-2.0; see NOTICE).
 
-use crate::ImageError;
-
-/// The side in pixels of a token: two 14-pixel patches.
-pub(crate) const TOKEN_SIDE: u32 = 28;
+use crate::{Budget, ImageError, Processor};
 
 /// Rows and columns of tokens.
 pub(crate) type Tokens = (u32, u32);
 
 /// The grid of at most `cells` tokens nearest the shape of a picture of
-/// `height` by `width` pixels, both positive.
+/// `height` by `width` pixels, both positive. Upstream takes the first of the
+/// nearest in the order CPython lists a set of them, so that order is
+/// reproduced here.
 pub(crate) fn nearest_grid(height: u32, width: u32, cells: u32) -> Result<Tokens, ImageError> {
     let narrow = ImageError::TooNarrow { tokens: cells };
-    let side = f64::from(TOKEN_SIDE);
+    let side = f64::from(Processor::Glimmer.token_side());
     let (mut rows, mut columns) = (f64::from(height) / side, f64::from(width) / side);
     let ratio = columns / rows;
     let budget = f64::from(cells);
@@ -49,6 +46,42 @@ pub(crate) fn nearest_grid(height: u32, width: u32, cells: u32) -> Result<Tokens
     // Both sides fit in the budget, which is a u32.
     best.map(|(row, column)| (row as u32, column as u32))
         .ok_or(narrow)
+}
+
+/// Qwen's grid of 32-pixel tokens for a picture of `height` by `width` pixels,
+/// both positive and neither over 200 times the other: each side rounded, or
+/// both scaled to have no more than `max_pixels` and, if that allows, no fewer
+/// than 65,536.
+pub(crate) fn smart_resize(height: u32, width: u32, max_pixels: u32) -> Tokens {
+    let side = Processor::Qwen4.token_side();
+    let cell = u64::from(side * side);
+    let (most, least) = (
+        u64::from(max_pixels),
+        u64::from(*Budget::MAX_PIXELS.start()),
+    );
+    let (h, w, side) = (f64::from(height), f64::from(width), f64::from(side));
+    let source = u64::from(height) * u64::from(width);
+    let rounded = |pixels: f64| (pixels / side).round_ties_even() as u64;
+    let (mut rows, mut columns) = (rounded(h), rounded(w));
+    if rows * columns * cell > most {
+        let beta = (source as f64 / f64::from(max_pixels)).sqrt();
+        let under = |pixels: f64| ((pixels / beta / side).floor() as u64).max(1);
+        (rows, columns) = (under(h), under(w));
+    } else if rows * columns * cell < least {
+        let beta = (least as f64 / source as f64).sqrt();
+        let over = |pixels: f64| (pixels * beta / side).ceil() as u64;
+        (rows, columns) = (over(h), over(w));
+    }
+    // What was scaled up may be too large again.
+    while rows * columns * cell > most {
+        if rows >= columns && rows > 1 {
+            rows -= 1;
+        } else {
+            columns -= 1;
+        }
+    }
+    // Both fit in the budget, which is a u32.
+    (rows as u32, columns as u32)
 }
 
 /// The slots of the set CPython builds from four pairs inserted in this order:
@@ -96,7 +129,6 @@ fn tuple_hash((first, second): (u64, u64)) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Budget;
 
     #[test]
     fn grids_of_known_shapes() {
@@ -139,12 +171,42 @@ mod tests {
     }
 
     #[test]
+    fn qwens_grids_of_known_shapes() {
+        const MOST: u32 = 4_194_304;
+        for (height, width, max_pixels, rows, columns) in [
+            // Rounded, a half to the even side.
+            (320, 640, MOST, 10, 20),
+            (336, 368, MOST, 10, 12),
+            // Scaled up to the least, and down to the most.
+            (10, 10, MOST, 8, 8),
+            (3000, 3000, MOST, 64, 64),
+            (1, 200, MOST, 1, 114),
+            // Up, and then down again under a small cap.
+            (1, 200, 65_536, 1, 64),
+        ] {
+            assert_eq!(
+                smart_resize(height, width, max_pixels),
+                (rows, columns),
+                "{height}x{width}"
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "needs testdata/oracle/glimmer/vision"]
     fn grids_are_upstreams_for_every_shape_of_the_oracle() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../testdata/oracle/glimmer/vision/shapes.json"
-        );
+        shapes_match("glimmer", Processor::Glimmer);
+    }
+
+    #[test]
+    #[ignore = "needs testdata/oracle/qwen4/vision"]
+    fn qwens_grids_are_upstreams_for_every_shape_of_the_oracle() {
+        shapes_match("qwen4", Processor::Qwen4);
+    }
+
+    fn shapes_match(family: &str, processor: Processor) {
+        let oracle = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/oracle");
+        let path = format!("{oracle}/{family}/vision/shapes.json");
         let text = std::fs::read(path).expect("the oracle's shapes");
         type Shape = (u32, u32, u32, Option<u32>, Option<u32>);
         let shapes: Vec<Shape> = serde_json::from_slice(&text).expect("shapes");
@@ -152,7 +214,7 @@ mod tests {
         for (height, width, max_pixels, rows, columns) in shapes {
             let budget = Budget::from_max_pixels(max_pixels).expect("a cap");
             assert_eq!(
-                nearest_grid(height, width, budget.tokens).ok(),
+                processor.tokens((height, width), false, budget).ok(),
                 rows.zip(columns),
                 "{height}x{width} within {max_pixels}"
             );

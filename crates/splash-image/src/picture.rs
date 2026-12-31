@@ -7,6 +7,15 @@ pub(crate) struct Rgb {
     pub data: Vec<u8>,
 }
 
+/// `colour` over white, in the arithmetic of Pillow's `paste` with a mask.
+pub(crate) fn over_white(colour: [u8; 3], alpha: u8) -> [u8; 3] {
+    let alpha = u32::from(alpha);
+    colour.map(|value| {
+        let sum = 255 * (255 - alpha) + u32::from(value) * alpha + 128;
+        (((sum >> 8) + sum) >> 8) as u8
+    })
+}
+
 /// Whether the orientation `tag` (EXIF tag 274) swaps width and height.
 pub(crate) fn swaps_sides(tag: u8) -> bool {
     (5..=8).contains(&tag)

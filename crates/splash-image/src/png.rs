@@ -1,12 +1,14 @@
 //! A PNG as Pillow 13.0.0 reads it: what it refuses, where it finds an
 //! orientation, and which rows its image data holds. ImageIO then decodes a
-//! file rebuilt from the critical chunks alone, so no transparency, colour
-//! profile or animation reaches it.
+//! file rebuilt from the critical chunks alone, so no colour profile or
+//! animation reaches it, and its transparency is told apart.
 //!
 //! Upstream takes a picture whose image data is corrupt: the rows before the
 //! fault, the rest zero, and its orientation not applied. So does this.
 
+use crate::imageio::Opacity;
 use crate::orientation::{self, Exif, Xmp};
+use crate::picture::over_white;
 use crate::zlib::{self, Filled, Inflater};
 
 pub(crate) const SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -113,6 +115,7 @@ struct Notes {
     xmp: Option<Text>,
     /// The bytes of the texts so far.
     texts: usize,
+    transparency: Option<Vec<u8>>,
     frames: bool,
     sequence: Option<u32>,
 }
@@ -165,8 +168,9 @@ impl Notes {
             b"cHRM" => least(32)?,
             b"sRGB" => least(1)?,
             b"pHYs" => least(9)?,
-            b"tRNS" if matches!(header.colour, 0 | 2) => {
-                least(if header.colour == 2 { 6 } else { 2 })?
+            b"tRNS" if header.depth > 0 && matches!(header.colour, 0 | 2 | 3) => {
+                least([2, 0, 6, 0][usize::from(header.colour)])?;
+                self.transparency = Some(data.to_vec());
             }
             b"eXIf" => self.keep(b"exif", data.to_vec(), true),
             b"iCCP" => {
@@ -442,14 +446,29 @@ impl<'a> Png<'a> {
         }
     }
 
+    /// How much of each pixel shows, as Pillow has it, besides what the palette
+    /// says: of a key only the low bytes count, and they are compared to the 8
+    /// bits a sample becomes.
+    pub(crate) fn opacity(&self) -> Opacity {
+        let Some(chunk) = &self.notes.transparency else {
+            return Opacity::Stored;
+        };
+        match (self.header.colour, self.header.depth) {
+            (0, 1) => Opacity::Keyed([u8::from(chunk[..2] != [0, 0]) * 255; 3]),
+            (0, _) => Opacity::Keyed([chunk[1]; 3]),
+            (2, _) => Opacity::Keyed([chunk[1], chunk[3], chunk[5]]),
+            _ => Opacity::Full,
+        }
+    }
+
     /// Whether the image data is corrupt, which leaves the picture as stored.
     pub(crate) fn corrupt(&self) -> bool {
         matches!(self.rows(&self.data.concat(), |_| {}), Ok(End::Corrupt))
     }
 
-    /// The file ImageIO decodes, and whether the image data is corrupt. The
-    /// caller has bounded the number of pixels.
-    pub(crate) fn rebuilt(&self) -> Result<(Vec<u8>, bool), Refused> {
+    /// The file ImageIO decodes, its palette over white if `white`, and whether
+    /// the image data is corrupt. The caller has bounded the number of pixels.
+    pub(crate) fn rebuilt(&self, white: bool) -> Result<(Vec<u8>, bool), Refused> {
         let mut data = self.data.concat();
         let end = self.rows(&data, |_| {})?;
         // ImageIO reads only a stream that is whole: give it one.
@@ -475,6 +494,11 @@ impl<'a> Png<'a> {
             // Every index has a colour: black where the file gives none.
             let mut palette = self.palette.to_vec();
             palette.resize(3 << header.depth, 0);
+            if let Some(alphas) = self.notes.transparency.as_ref().filter(|_| white) {
+                for (colour, &alpha) in palette.as_chunks_mut::<3>().0.iter_mut().zip(alphas) {
+                    *colour = over_white(*colour, alpha);
+                }
+            }
             push_chunk(&mut file, b"PLTE", &palette);
         }
         push_chunk(&mut file, b"IDAT", &data);
