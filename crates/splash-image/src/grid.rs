@@ -7,6 +7,10 @@ use crate::{Budget, ImageError, Processor};
 /// Rows and columns of tokens.
 pub(crate) type Tokens = (u32, u32);
 
+/// The most pixels NemoChonk's tower takes along a side (`image_size` of its
+/// projector).
+const LONGEST_SIDE: u32 = 1540;
+
 /// The grid of at most `cells` tokens nearest the shape of a picture of
 /// `height` by `width` pixels, both positive. Upstream takes the first of the
 /// nearest in the order CPython lists a set of them, so that order is
@@ -73,7 +77,13 @@ pub(crate) fn smart_resize(height: u32, width: u32, max_pixels: u32) -> Tokens {
         (rows, columns) = (over(h), over(w));
     }
     // What was scaled up may be too large again.
-    while rows * columns * cell > most {
+    shrunk((rows, columns), most / cell)
+}
+
+/// The grid of at most `cells` tokens, one or more, that takes the fewest lines
+/// from the longer side of `rows` by `columns`.
+fn shrunk((mut rows, mut columns): (u64, u64), cells: u64) -> Tokens {
+    while rows * columns > cells {
         if rows >= columns && rows > 1 {
             rows -= 1;
         } else {
@@ -82,6 +92,25 @@ pub(crate) fn smart_resize(height: u32, width: u32, max_pixels: u32) -> Tokens {
     }
     // Both fit in the budget, which is a u32.
     (rows as u32, columns as u32)
+}
+
+/// Pixtral's grid of 28-pixel tokens for a picture of `height` by `width`
+/// pixels, both positive: both sides scaled so that neither is over
+/// [`LONGEST_SIDE`], and then whole tokens that hold them. The rule is
+/// llama.cpp's (tools/mtmd/mtmd-image.cpp, e805ea6e); a cap under the square of
+/// the longest side, `max_pixels`, is of this crate.
+pub(crate) fn within_side(height: u32, width: u32, max_pixels: u32) -> Tokens {
+    let side = Processor::NemoChonk.token_side();
+    let source = f64::from(height) * f64::from(width);
+    let ratio = (f64::from(height.max(width)) / f64::from(LONGEST_SIDE))
+        .max((source / f64::from(max_pixels)).sqrt())
+        .max(1.0);
+    let tokens = |pixels: u32| {
+        let scaled = (f64::from(pixels) / ratio).round_ties_even() as u64;
+        scaled.max(1).div_ceil(u64::from(side))
+    };
+    let cells = u64::from(max_pixels / (side * side));
+    shrunk((tokens(height), tokens(width)), cells)
 }
 
 /// The slots of the set CPython builds from four pairs inserted in this order:
@@ -190,6 +219,36 @@ mod tests {
                 "{height}x{width}"
             );
         }
+    }
+
+    #[test]
+    fn pixtrals_grids_of_known_shapes() {
+        const MOST: u32 = 4_194_304;
+        for (height, width, max_pixels, rows, columns) in [
+            // As large as it is, in tokens that are not all full.
+            (10, 10, MOST, 1, 1),
+            (28, 29, MOST, 1, 2),
+            // Down to the longest side; a half goes to the even pixel.
+            (3000, 4000, MOST, 42, 55),
+            (3080, 57, MOST, 55, 1),
+            (1, 100_000, MOST, 1, 55),
+            (1540, 1540, MOST, 55, 55),
+            // Under a smaller cap: no more than 83 tokens.
+            (1540, 1540, 65_536, 9, 9),
+            (1, 1540, 65_536, 1, 55),
+        ] {
+            assert_eq!(
+                within_side(height, width, max_pixels),
+                (rows, columns),
+                "{height}x{width}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "needs testdata/oracle/nemo/vision"]
+    fn pixtrals_grids_are_the_references_for_every_shape_of_the_oracle() {
+        shapes_match("nemo", Processor::NemoChonk);
     }
 
     #[test]

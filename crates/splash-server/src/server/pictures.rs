@@ -159,10 +159,12 @@ mod tests {
     const ONE: Grid = Grid {
         height: 2,
         width: 2,
+        breaks: false,
     };
     const EIGHT: Grid = Grid {
         height: 4,
         width: 8,
+        breaks: false,
     };
 
     /// The pixels behind a token of Muse Glimmer: 28 each way, of three bytes.

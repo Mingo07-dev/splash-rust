@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """References of a family's image input, from splash-m1 1.9.1-m1.1: Muse Glimmer's, or with
-``--family qwen4`` that of Qwen4-35B-A3B, asked of M6.
+``--family qwen4`` that of Qwen4-35B-A3B, asked of M6. ``--family nemochonk`` has ``pixels``
+alone: splash-m1 does not know the model, so ``nemo_pictures.py`` prepares its pictures.
 
 ``pixels`` prepares every picture of ``make_pictures.py`` (its ``--out`` is the family's folder)
 with the release's own ``server/images.py`` and writes, beside the pictures:
 
 - ``cases.json``: each case's grid, tokens and digest, or its error text;
-- ``pixels/<name>.bin``: the RGB bytes of each accepted picture;
+- ``pixels/<name>.bin``: the RGB bytes of each accepted picture, NemoChonk's in fp32;
 - ``decoded/<name>.bin``: those of the generated JPEGs before any resize;
 - ``shapes.json``: the grid of a sweep of shapes, under several budgets.
 
@@ -49,16 +50,18 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import family
+import nemo_pictures
 
 
 @dataclass(frozen=True)
 class Eyes:
     """How a family's pictures are prepared and stand in a prompt."""
 
-    # The name of its preparation in ``server/images.py``.
-    prepare: str
+    # What makes a prepared picture of the release's ``server.images`` and a file.
+    prepare: Callable
     # Rows and columns of tokens for a height, a width and a pixel cap; None if refused.
     grid: Callable
+    # Of splash-m1's prompts, which NemoChonk has none of.
     pad: int
     # The ids before and after a picture's pads that the template does not write itself.
     around: tuple[list[int], list[int]]
@@ -77,8 +80,13 @@ def grid_of_qwen4(images, height: int, width: int, budget: int):
 
 
 EYES = {
-    "glimmer": Eyes("prepare_muse", grid_of_glimmer, 200092, ([200080], [200081])),
-    "qwen4": Eyes("prepare", grid_of_qwen4, 248056, ([], [])),
+    "glimmer": Eyes(
+        lambda images, file: images.prepare_muse(file), grid_of_glimmer, 200092, ([200080], [200081])
+    ),
+    "qwen4": Eyes(lambda images, file: images.prepare(file), grid_of_qwen4, 248056, ([], [])),
+    "nemochonk": Eyes(
+        nemo_pictures.prepare, lambda _, *shape: nemo_pictures.grid(*shape), 10, ([], [13])
+    ),
 }
 # Of the family that is asked for; ``main`` sets them.
 FAMILY = family.FAMILIES["glimmer"]
@@ -109,7 +117,7 @@ def payload_url(case: dict) -> str:
 
 def outcome(images, payload: bytes):
     try:
-        return getattr(images, SIGHT.prepare)(payload)
+        return SIGHT.prepare(images, payload)
     except images.ImageError as error:
         return str(error)
 
@@ -198,8 +206,7 @@ LOOK = {
 }
 
 
-def file_url(path: str) -> str:
-    file = OUT / path
+def file_url(file: Path) -> str:
     return f"data:image/{MIMES[file.suffix]};base64," + base64.b64encode(file.read_bytes()).decode()
 
 
@@ -229,7 +236,7 @@ class Asker:
             content = message.get("content")
             if isinstance(content, list):
                 content = [
-                    picture_part(file_url(files[part["picture"]])) if "picture" in part else part
+                    picture_part(file_url(OUT / files[part["picture"]])) if "picture" in part else part
                     for part in content
                 ]
             messages.append(message | {"content": content})
@@ -328,10 +335,10 @@ def refused_bodies(refused: list[dict]) -> Iterator[tuple[str, list[dict]]]:
         return [{"role": "user", "content": [*parts, ask]}]
 
     for case in refused:
-        url = file_url(case["file"]) if "file" in case else payload_url(case)
+        url = file_url(OUT / case["file"]) if "file" in case else payload_url(case)
         yield case["name"], user(picture_part(url))
-    tiny = picture_part(file_url("pictures/tiny.png"))
-    full = picture_part(file_url("pictures/over.png"))
+    tiny = picture_part(file_url(OUT / "pictures/tiny.png"))
+    full = picture_part(file_url(OUT / "pictures/over.png"))
     yield "system_picture", [{"role": "system", "content": [tiny]}, *user()]
     yield "assistant_picture", [*user(), {"role": "assistant", "content": [tiny]}, *user()]
     yield "url_not_text", user(picture_part(7))
@@ -417,6 +424,8 @@ def main() -> None:
     args = parser.parse_args()
     FAMILY, SIGHT = family.FAMILIES[args.family], EYES[args.family]
     OUT = FAMILY.directory / "vision"
+    if args.family == "nemochonk" and args.part == "answers":
+        parser.error("splash-m1 does not know NemoChonk; its prompts: dump_nemo.py pictures")
     # Pillow warns of large pictures that the cases hold on purpose.
     warnings.simplefilter("ignore")
     PARTS[args.part](args)

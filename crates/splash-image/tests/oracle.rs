@@ -10,6 +10,9 @@ use splash_image::{Budget, Processor, decode_data_url, prepare};
 struct Family {
     processor: Processor,
     folder: &'static str,
+    /// How far a value may be from the reference's, on the scale of a byte:
+    /// none for pixels in bytes, which are equal.
+    fp32: Option<f32>,
 }
 
 impl Family {
@@ -72,6 +75,10 @@ impl Family {
                 );
                 let pixels =
                     std::fs::read(self.oracle().join(case["pixels"].as_str().unwrap())).unwrap();
+                if let Some(most) = self.fp32 {
+                    let worst = furthest(&found.pixels, &pixels);
+                    return (worst > most).then(|| format!("a value is {worst} off"));
+                }
                 if found.pixels != pixels {
                     let differing = found.pixels.iter().zip(&pixels).filter(|(a, b)| a != b);
                     let worst = differing.clone().map(|(a, b)| a.abs_diff(*b)).max();
@@ -107,13 +114,40 @@ impl Family {
     }
 }
 
+/// The largest difference between two lists of little-endian fp32 values.
+fn furthest(found: &[u8], expected: &[u8]) -> f32 {
+    assert_eq!(found.len(), expected.len());
+    let value = |bytes: &[u8]| f32::from_le_bytes(bytes.try_into().unwrap());
+    let pairs = found
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(expected.as_chunks::<4>().0);
+    pairs
+        .map(|(a, b)| (value(a) - value(b)).abs())
+        .fold(0.0, |worst, off| {
+            if off.is_nan() {
+                f32::INFINITY
+            } else {
+                off.max(worst)
+            }
+        })
+}
+
 const GLIMMER: Family = Family {
     processor: Processor::Glimmer,
     folder: "glimmer",
+    fp32: None,
 };
 const QWEN4: Family = Family {
     processor: Processor::Qwen4,
     folder: "qwen4",
+    fp32: None,
+};
+const NEMOCHONK: Family = Family {
+    processor: Processor::NemoChonk,
+    folder: "nemo",
+    fp32: Some(1e-3),
 };
 
 #[test]
@@ -139,5 +173,13 @@ fn refused_files_say_what_upstream_says() {
 fn qwens_pictures_are_byte_equal_and_its_refusals_the_same() {
     for group in ["pictures", "sweep", "refused"] {
         QWEN4.compare(group);
+    }
+}
+
+#[test]
+#[ignore = "needs testdata/oracle/nemo/vision"]
+fn nemochonks_pictures_are_the_references_and_its_refusals_the_same() {
+    for group in ["pictures", "sweep", "refused"] {
+        NEMOCHONK.compare(group);
     }
 }

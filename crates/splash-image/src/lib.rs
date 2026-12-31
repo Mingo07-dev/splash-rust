@@ -6,6 +6,7 @@
 //! crate before any decoder sees it, and no decoder gets more of a file than
 //! the chunks its pixels need.
 
+mod cubic;
 mod data_url;
 mod digest;
 mod error;
@@ -37,12 +38,21 @@ const DECOMPRESSION_BOMB: u64 = 178_956_970;
 pub struct Grid {
     pub height: u32,
     pub width: u32,
+    /// Whether a token ends each row of the picture's tokens but the last.
+    pub breaks: bool,
 }
 
 impl Grid {
-    /// The image tokens of the prompt the picture takes.
+    /// The tokens of the prompt the picture takes, with those that end a row.
     pub fn tokens(self) -> u32 {
-        self.height / 2 * (self.width / 2)
+        let (rows, columns) = (self.height / 2, self.width / 2);
+        rows * columns + if self.breaks { rows - 1 } else { 0 }
+    }
+
+    /// Whether the picture's token `at` is one that ends a row.
+    pub fn is_break(self, at: u32) -> bool {
+        let columns = self.width / 2;
+        self.breaks && at % (columns + 1) == columns
     }
 }
 
@@ -50,7 +60,8 @@ impl Grid {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedImage {
     pub grid: Grid,
-    /// Half a token a patch each way, rows top to bottom, three bytes a pixel.
+    /// Half a token a patch each way, rows top to bottom. A pixel is three
+    /// bytes; NemoChonk's three little-endian fp32 values on the bytes' scale.
     pub pixels: Vec<u8>,
     /// The first 16 bytes of the SHA-256 of the grid and the pixels.
     pub digest: [u8; 16],
@@ -148,6 +159,7 @@ impl<'a> Picture<'a> {
         Grid {
             height: rows * 2,
             width: columns * 2,
+            breaks: self.processor.breaks_rows(),
         }
     }
 
@@ -158,17 +170,13 @@ impl<'a> Picture<'a> {
         let upright = picture::upright(stored, orientation);
         let (rows, columns) = self.tokens;
         let side = self.processor.token_side() as usize;
-        let resized = resize::resize(
-            upright,
-            columns as usize * side,
-            rows as usize * side,
-            self.processor.filter(),
-        );
+        let (width, height) = (columns as usize * side, rows as usize * side);
+        let pixels = self.processor.resized(upright, width, height);
         let grid = self.grid();
         Ok(PreparedImage {
             grid,
-            digest: digest::digest(grid.height, grid.width, &resized.data),
-            pixels: resized.data,
+            digest: digest::digest(grid.height, grid.width, &pixels),
+            pixels,
         })
     }
 
@@ -373,6 +381,22 @@ mod tests {
     const TURNED: &[u8] = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0";
     const XMP: &[u8] = b"<x:xmpmeta tiff:Orientation=\"6\"/>";
 
+    #[test]
+    fn a_token_ends_each_row_of_nemochonks_but_the_last() {
+        let row = [0; 56];
+        let turned = png_row(56, 8, 0, &row, &[(b"eXIf", TURNED)]);
+        let prepared = prepare(&turned, Processor::NemoChonk, Budget::default()).unwrap();
+        let grid = prepared.grid;
+        assert_eq!((grid.height, grid.width, grid.tokens()), (4, 2, 3));
+        let breaks: Vec<u32> = (0..grid.tokens()).filter(|&at| grid.is_break(at)).collect();
+        assert_eq!(breaks, [1]);
+        assert_eq!(
+            prepared.pixels.len(),
+            Processor::NemoChonk.pixel_bytes(grid)
+        );
+        assert!(!grid_of(&turned).is_break(1));
+    }
+
     /// The grid of a file's header, in tokens.
     fn grid_of(file: &[u8]) -> Grid {
         Picture::open(file, Processor::Glimmer, Budget::default())
@@ -386,6 +410,7 @@ mod tests {
         let tall = Grid {
             height: 4,
             width: 2,
+            breaks: false,
         };
         let exif = png_row(56, 8, 0, &row, &[(b"eXIf", TURNED)]);
         assert_eq!(grid_of(&exif), tall);
@@ -404,6 +429,7 @@ mod tests {
         let tall = Grid {
             height: 4,
             width: 2,
+            breaks: false,
         };
         for (flag, kind, data) in [(0x08, b"EXIF", TURNED), (0x04, b"XMP ", XMP)] {
             let mut chunks = b"WEBPVP8X\x0a\0\0\0".to_vec();

@@ -51,8 +51,12 @@ pub(super) struct PictureFormat {
     pub processor: Processor,
     /// The token the template writes for a picture.
     pub pad: &'static str,
-    /// The tokens before and after its pads, unless the template writes them.
-    pub around: Option<[&'static str; 2]>,
+    /// The token before its pads, unless the template writes it.
+    pub before: Option<&'static str>,
+    /// The token after each row of its pads but the last, if any is.
+    pub row_break: Option<&'static str>,
+    /// The token after its pads, unless the template writes it.
+    pub after: Option<&'static str>,
 }
 
 impl ChatFormat {
@@ -88,14 +92,24 @@ impl ChatFormat {
             Self::Qwen4 => Some(PictureFormat {
                 processor: Processor::Qwen4,
                 pad: "<|image_pad|>",
-                around: None,
+                before: None,
+                row_break: None,
+                after: None,
             }),
             Self::Glimmer => Some(PictureFormat {
                 processor: Processor::Glimmer,
                 pad: "<|patch|>",
-                around: Some(["<|image_start|>", "<|image_end|>"]),
+                before: Some("<|image_start|>"),
+                row_break: None,
+                after: Some("<|image_end|>"),
             }),
-            Self::NemoChonk => None,
+            Self::NemoChonk => Some(PictureFormat {
+                processor: Processor::NemoChonk,
+                pad: "[IMG]",
+                before: None,
+                row_break: Some("[IMG_BREAK]"),
+                after: Some("[IMG_END]"),
+            }),
         }
     }
 

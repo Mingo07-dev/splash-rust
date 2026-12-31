@@ -34,6 +34,7 @@ fn tokens(count: u32) -> Grid {
     Grid {
         height: 2,
         width: 2 * count,
+        breaks: false,
     }
 }
 
