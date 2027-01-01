@@ -199,7 +199,7 @@ fn run(
             }
             Step::Prompt(rows) => {
                 let block = Block::prompt(&m6.device, *rows).unwrap();
-                states.prefill(&m6.device, 0, block)
+                states.prefill(&m6.device, 0, block, &[])
             }
         };
         let step = step.unwrap();

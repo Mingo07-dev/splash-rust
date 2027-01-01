@@ -57,6 +57,7 @@ fn load(glimmer: &Glimmer) -> Model<'_> {
 /// A picture's rows, and the prompt's tokens that they stand for.
 struct Picture {
     rows: Buffer,
+    grid: PatchGrid,
     tokens: Range<usize>,
 }
 
@@ -85,6 +86,7 @@ impl Picture {
         );
         Self {
             rows,
+            grid,
             tokens: offset..offset + grid.tokens() as usize,
         }
     }
@@ -100,6 +102,8 @@ impl Picture {
         Some(PictureRows {
             first: (part.start - step.start) as u32,
             count: part.len() as u32,
+            grid: self.grid,
+            skipped: (part.start - self.tokens.start) as u32,
             rows: self.rows.view(start, part.len() * bytes).unwrap(),
         })
     }
@@ -186,6 +190,7 @@ impl Hidden {
         });
         let picture = Picture {
             rows,
+            grid: PatchGrid::new(80, 70).unwrap(),
             tokens: PICTURE,
         };
         Self {

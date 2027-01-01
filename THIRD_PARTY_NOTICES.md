@@ -21,6 +21,11 @@ IQ2 and IQ3 grids in `kernels/src/metal/abi/QuantTables.h` are ggml's
 `kernels/src/metal/kernels/common/quant_formats.h` and the GGUF kernels built
 on it follow ggml's Metal `dequantize.h` and `mul_mm.metal`.
 
+NemoChonk's resize of a picture (`crates/splash-image/src/cubic.rs`) follows
+`resize_bicubic_opencv` of `tools/mtmd/mtmd-image.cpp` at `e805ea6e`, and its
+vision tower (`crates/splash-model/src/vision/nemochonk/`) the graph of
+`tools/mtmd/models/pixtral.cpp` there.
+
 ```text
 MIT License
 

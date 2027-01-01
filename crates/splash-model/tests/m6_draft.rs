@@ -139,7 +139,9 @@ fn the_draft_proposes_upstreams_tokens() {
     let width = dims.captured_layers.len() * dims.hidden as usize;
     for start in STARTS {
         let mut states = States::new(device, &model.dims, 1, tokens).unwrap();
-        let step = model.prompt(device, &mut states, 0, &ids[..start]).unwrap();
+        let step = model
+            .prompt(device, &mut states, 0, &ids[..start], &[])
+            .unwrap();
         m6.run(|g| model.decode(g, &step, &scratch).unwrap());
         let ours = &scratch.captures().unwrap().rows;
         let upstream = Upstream::read("", start);

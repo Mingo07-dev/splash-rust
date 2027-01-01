@@ -15,8 +15,8 @@ use crate::sampling::Sampling;
 use crate::scratch::Rows;
 use crate::selection::RowMode;
 use crate::target::{
-    DraftTarget, PictureRows, TargetModel, TargetScratch, TargetSizes, TargetStates, check_tokens,
-    step_block,
+    DraftTarget, PictureRows, TargetModel, TargetScratch, TargetSizes, TargetStates,
+    check_pictures, check_tokens, step_block,
 };
 use crate::{ModelError, Result};
 
@@ -152,12 +152,12 @@ impl TargetModel for Model<'_> {
         pictures: &[PictureRows],
     ) -> Result<Step> {
         check_lane(lane)?;
-        if !pictures.is_empty() {
-            return unsupported("a picture");
-        }
         check_tokens(tokens, self.dims.vocabulary)?;
         let block = Block::prompt(device, tokens.len() as u32)?;
-        self.step(device, states, tokens, block)
+        check_pictures(pictures, self.dims.hidden, block.rows())?;
+        let mut step = self.step(device, states, tokens, block)?;
+        step.pictures = pictures.to_vec();
+        Ok(step)
     }
 
     fn decode_first(&self, graph: &mut CommandGraph, step: &Step, scratch: &Scratch) -> Result<()> {

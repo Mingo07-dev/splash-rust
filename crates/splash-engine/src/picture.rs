@@ -23,7 +23,7 @@ pub struct Picture {
     /// one with the same picture and not from one with another, and a picture
     /// seen before is not encoded again.
     pub digest: [u8; 16],
-    /// Red, green and blue of the picture's rows from the top.
+    /// What the encoder takes of it.
     pub pixels: Vec<u8>,
 }
 
@@ -191,6 +191,8 @@ impl Pictures<'_> {
             found.push(PictureRows {
                 first: (part.start - step.start) as u32,
                 count: part.len() as u32,
+                grid: picture.grid,
+                skipped: (part.start - span.start) as u32,
                 rows: rows.view((part.start - span.start) * bytes, part.len() * bytes)?,
             });
             if span.end > step.end {

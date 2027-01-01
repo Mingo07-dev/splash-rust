@@ -3,12 +3,14 @@
 //! Translated in part from paperniuk/splash 1.9.1-m1.1 (353ce8f3),
 //! runtime/ops/Vision.hpp (`kMuseGlimmerVisionLayout`),
 //! runtime/model/MuseGlimmerVision.cpp (`requireMetadata`) and
-//! VisionPreparation.cpp (`requireClipMetadata`; Apache-2.0; see NOTICE).
+//! VisionPreparation.cpp (Apache-2.0; see NOTICE).
 
 use splash_gguf::{Metadata, Value};
 
 use crate::Result;
 use crate::metadata::{mismatch, require_architecture, require_counts, require_float};
+use crate::vision::CHANNELS;
+use crate::vision::metadata::{ARCHITECTURE, check_activation, check_pixel_scale};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Dimensions {
@@ -37,20 +39,12 @@ pub struct Dimensions {
     pub rope_theta: f32,
 }
 
-/// What a projector's GGUF names as its `general.architecture`.
-pub const ARCHITECTURE: &str = "clip";
-/// And, of the towers of that architecture, as its own.
-const PROJECTOR_TYPE: &str = "muse-glimmer-1.5";
-
-/// The colours of a pixel.
-pub const CHANNELS: u32 = 3;
+/// What a projector's GGUF names as its tower.
+pub const PROJECTOR_TYPE: &str = "muse-glimmer-1.5";
 
 /// Columns of a patch's stored row: its values, then zeros up to whole chunks
 /// of the matrix kernels.
 pub const PATCH_COLUMNS: u32 = 1280;
-
-/// The most patches of a picture.
-pub const MAX_PATCHES: u32 = 16_384;
 
 /// The tower of Muse-Glimmer-1.5-30B.
 pub const MUSE_GLIMMER: Dimensions = Dimensions {
@@ -116,36 +110,13 @@ impl Dimensions {
     }
 }
 
-/// The pixels are read as x / 127.5 - 1.
-fn check_pixel_scale(metadata: &Metadata) -> Result<()> {
-    for key in ["clip.vision.image_mean", "clip.vision.image_std"] {
-        let found = metadata.get(key);
-        let half = |value: &Value| *value == Value::F32(0.5);
-        let halves = |values: &[Value]| values.len() == 3 && values.iter().all(half);
-        if !found.and_then(Value::as_array).is_some_and(halves) {
-            return Err(mismatch(key, "three times 0.5", found));
-        }
-    }
-    Ok(())
-}
-
-/// The tower's activation is GELU; some converters do not say so.
-fn check_activation(metadata: &Metadata) -> Result<()> {
-    let key = "clip.use_gelu";
-    match metadata.get(key) {
-        None | Some(Value::Bool(true)) => Ok(()),
-        Some(value) if value.as_u64() == Some(1) => Ok(()),
-        found => Err(mismatch(key, true, found)),
-    }
-}
-
 #[cfg(test)]
-pub(super) mod tests {
+mod tests {
     use super::*;
     use crate::test_support::{Entry, metadata};
 
     /// What the converter writes of the tower.
-    pub(in crate::vision) fn entries() -> Vec<(&'static str, Entry)> {
+    fn entries() -> Vec<(&'static str, Entry)> {
         vec![
             ("general.architecture", Entry::Text("clip")),
             (

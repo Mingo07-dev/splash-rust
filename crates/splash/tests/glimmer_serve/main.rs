@@ -13,14 +13,18 @@
 #[path = "../common/client.rs"]
 mod client;
 mod pictures;
+#[path = "../common/pictures.rs"]
+mod seen;
+#[path = "../common/splash_m1.rs"]
+mod splash_m1;
 #[path = "../../../splash-server/tests/common/vision.rs"]
 mod vision;
 
 use std::net::TcpStream;
-use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use client::{Served, Streamed, await_that, numbers, read_until};
+use client::{Served, Streamed, await_that, read_until};
+use seen::{done, leaves, path, room};
 use serde_json::{Value, json};
 
 const CHAT: &str = "/v1/chat/completions";
@@ -50,17 +54,6 @@ fn long_prompt() -> Vec<u32> {
     let bytes = oracle("long/ids.u32");
     let ids = &bytes.as_chunks().0[..LONG];
     ids.iter().map(|&id| u32::from_le_bytes(id)).collect()
-}
-
-/// The memory for a model: two do not fit in it.
-fn room() -> MutexGuard<'static, ()> {
-    static ROOM: Mutex<()> = Mutex::new(());
-    ROOM.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// The path that the variable `name` holds.
-fn path(name: &str) -> String {
-    std::env::var(name).unwrap_or_else(|_| panic!("set {name}"))
 }
 
 #[test]
@@ -232,19 +225,6 @@ fn a_client_that_leaves_frees_the_engine(served: &Served, long: &[u32]) {
     }
 }
 
-/// The next client is answered within `patience` of the end of `stream`.
-fn leaves(served: &Served, stream: TcpStream, patience: Duration) {
-    let cancelled = served.count("Cancelled ·");
-    drop(stream);
-    let start = Instant::now();
-    let body = json!({"prompt": "One, two,", "temperature": 0, "max_tokens": 16});
-    served.post(TEXT, &body);
-    let time = start.elapsed();
-    println!("the next answered after {:.1} s", time.as_secs_f64());
-    assert_eq!(served.count("Cancelled ·"), cancelled + 1);
-    assert!(time < patience, "it went on");
-}
-
 /// Asks for what follows a long prompt, which the engine then begins to read.
 fn begin_long(served: &Served, long: &[u32], stream: bool) -> TcpStream {
     let started = served.count("Started ·");
@@ -262,12 +242,6 @@ fn ends_when_asked(served: &mut Served, long: &[u32]) {
     println!("ended after {:.2} s", start.elapsed().as_secs_f64());
     assert!(status.success(), "{status}");
     assert!(start.elapsed() < LLMBAR_KILLS_AFTER, "too slow an end");
-}
-
-/// The numbers of each answer that came to its end.
-fn done(lines: &[String]) -> Vec<[u32; 3]> {
-    let done = lines.iter().filter(|line| line.starts_with("Done · "));
-    done.map(|line| numbers(line)).collect()
 }
 
 /// The lines LLMBar looks for, each with the numbers it takes from it.
