@@ -32,6 +32,7 @@ const LONG_ROWS_A_MISS: usize = 35;
 
 /// Texts of `long`, by the tokens they end at.
 const LONG_TEXTS: [&str; 4] = ["end_4096", "end_8192", "end_32768", "end_131072"];
+const LONGEST_TEXTS: [&str; 2] = ["end_262144", "end_524288"];
 
 fn assert_near(run: Run, rows_a_miss: usize) {
     println!(
@@ -65,6 +66,21 @@ fn forced_texts_leave_the_oracles_best_tokens() {
 #[test]
 #[ignore = "needs NemoChonk's GGUF (SPLASH_RUST_NEMO_GGUF)"]
 fn long_texts_leave_the_oracles_best_tokens() {
+    check_long(&LONG_TEXTS);
+}
+
+/// The same past the tokens the family is offered with, and why it is not with
+/// more: on 2026-12-31 our best token was another in 17 of these 514 rows, and
+/// 14 may be (the leads were at most 0.459, the mean errors 0.071 and 0.086).
+/// The engine against itself, with the last 256 rows before them one by one:
+/// 12, at most 0.142.
+#[test]
+#[ignore = "misses its bar; needs NemoChonk's GGUF (SPLASH_RUST_NEMO_GGUF)"]
+fn longest_texts_leave_the_oracles_best_tokens() {
+    check_long(&LONGEST_TEXTS);
+}
+
+fn check_long(names: &[&str]) {
     let nemo = Nemo::open();
     let mut model = Model::load(&nemo.device, &nemo.file).unwrap();
     model.mode = RowMode::Independent;
@@ -74,8 +90,5 @@ fn long_texts_leave_the_oracles_best_tokens() {
         folder: "nemo/",
         rows: ROWS,
     };
-    assert_near(
-        forced.check_long(&LONG_TEXTS, LOGIT_ERROR),
-        LONG_ROWS_A_MISS,
-    );
+    assert_near(forced.check_long(names, LOGIT_ERROR), LONG_ROWS_A_MISS);
 }
