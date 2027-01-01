@@ -22,7 +22,7 @@ use crate::ops::{
 };
 use crate::scratch::{Rows, linear_scratch};
 use crate::selection::RowMode;
-use crate::target::{check_tokens, step_block};
+use crate::target::{PictureRows, check_pictures, check_tokens, step_block};
 use crate::{ModelError, Result};
 
 /// Layers of a step the GPU starts on while the others are put together, about
@@ -74,6 +74,7 @@ pub struct Step {
     pub kv: KvStep,
     pub ple: PleStep,
     tokens: Buffer,
+    pictures: Vec<PictureRows>,
 }
 
 /// The inputs of some layers' mixers, kept for a draft.
@@ -315,11 +316,13 @@ impl<'a> Model<'a> {
                 .ple
                 .step(device, table, lanes, &tokens, block.clone())?,
             tokens: device.buffer_with(&tokens)?,
+            pictures: Vec::new(),
             block,
         })
     }
 
-    /// The next `tokens` of a lane's prompt, as many as the scratch has rows.
+    /// The next `tokens` of a lane's prompt, as many as the scratch has rows,
+    /// some of which `pictures` stand in for.
     /// The lane must take one ([`States::takes_prompt`]). Until
     /// [`States::keep_prompt`], another step of the lane replaces this one.
     pub fn prompt(
@@ -328,17 +331,20 @@ impl<'a> Model<'a> {
         states: &mut States,
         lane: usize,
         tokens: &[u32],
+        pictures: &[PictureRows],
     ) -> Result<Step> {
         check_tokens(tokens, self.dims.vocabulary)?;
         let block = Block::prompt(device, tokens.len() as u32)?;
+        check_pictures(pictures, self.dims.hidden, block.rows())?;
         let table = &self.table;
         Ok(Step {
-            kv: states.kv.prefill(device, lane, block.clone())?,
+            kv: states.kv.prefill(device, lane, block.clone(), pictures)?,
             gdn: GdnRows::Prompt(states.gdn.prefill(lane, block.rows())?),
             ple: states
                 .ple
                 .prefill(device, table, lane, tokens, block.clone())?,
             tokens: device.buffer_with(tokens)?,
+            pictures: pictures.to_vec(),
             block,
         })
     }
@@ -377,6 +383,17 @@ impl<'a> Model<'a> {
         let rows = step.block.rows();
         let output = &scratch.mixed;
         self.embed_tokens(graph, &step.tokens, output, rows);
+        for picture in &step.pictures {
+            let width = self.dims.hidden;
+            let at = |buffer, row| RowsAt {
+                buffer,
+                row,
+                stride: width,
+                column: 0,
+            };
+            let (from, to) = (at(&picture.rows, 0), at(output, picture.first));
+            copy_rows(graph, from, to, picture.count, width);
+        }
         self.hyper()
             .init(graph, output, &scratch.residual.streams, rows);
         step.kv.rope_tables(graph);

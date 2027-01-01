@@ -1,5 +1,5 @@
-//! A picture's patches and the order the tower keeps them in: cut into windows
-//! of [`WINDOW`] patches a side from the top left, those at the right and at
+//! A picture's patches and the order Muse Glimmer's tower keeps them in: cut
+//! into windows of [`WINDOW`] patches a side from the top left, those at the right and at
 //! the bottom smaller; the windows row by row, and the patches of each row by
 //! row. A window is then one run of rows.
 //!
@@ -7,17 +7,22 @@
 //! runtime/metal/kernels/shared/muse_glimmer_vision.metal (Apache-2.0; see
 //! NOTICE).
 
-use super::dimensions::{CHANNELS, MAX_PATCHES, MUSE_GLIMMER};
+use super::CHANNELS;
+use super::glimmer::dimensions::MUSE_GLIMMER;
 use crate::{ModelError, Result};
 
 const WINDOW: u32 = MUSE_GLIMMER.window;
-const MERGE: u32 = MUSE_GLIMMER.merge;
+/// Patches of the side of the square that one row stands for, in every tower.
+const MERGE: u32 = 2;
+/// The most patches of a picture.
+pub const MAX_PATCHES: u32 = 16_384;
 
 /// A picture's size in patches: an even number of them a side.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PatchGrid {
     height: u32,
     width: u32,
+    breaks: bool,
 }
 
 /// The rows of a window's patches.
@@ -38,7 +43,24 @@ impl PatchGrid {
                  {MAX_PATCHES} in all at most"
             )));
         }
-        Ok(Self { height, width })
+        Ok(Self {
+            height,
+            width,
+            breaks: false,
+        })
+    }
+
+    /// The same picture whose rows of squares have a row between them in the
+    /// text model's prompt.
+    pub fn with_breaks(self) -> Self {
+        Self {
+            breaks: true,
+            ..self
+        }
+    }
+
+    pub fn breaks(self) -> bool {
+        self.breaks
     }
 
     pub fn height(self) -> u32 {
@@ -53,14 +75,35 @@ impl PatchGrid {
         self.height * self.width
     }
 
-    /// Rows the picture takes in the text model's prompt.
+    /// Rows the picture takes in the text model's prompt: one a square, and the
+    /// breaks.
     pub fn tokens(self) -> u32 {
+        let breaks = if self.breaks {
+            self.token_rows() - 1
+        } else {
+            0
+        };
+        self.squares() + breaks
+    }
+
+    /// The squares of patches that a row stands for.
+    pub fn squares(self) -> u32 {
         self.patches() / (MERGE * MERGE)
     }
 
-    /// Bytes of the picture's pixels, red, green and blue of each row by row.
-    pub fn pixel_bytes(self) -> usize {
-        let patch = MUSE_GLIMMER.patch;
+    /// Those from the picture's top to its bottom.
+    pub fn token_rows(self) -> u32 {
+        self.height / MERGE
+    }
+
+    /// Those from its left to its right.
+    pub fn token_columns(self) -> u32 {
+        self.width / MERGE
+    }
+
+    /// Bytes of the picture's pixels, red, green and blue of each row by row,
+    /// in patches of `patch` pixels a side.
+    pub fn pixel_bytes(self, patch: u32) -> usize {
         (self.patches() * patch * patch * CHANNELS) as usize
     }
 
@@ -156,6 +199,8 @@ mod tests {
     #[test]
     fn a_picture_is_a_row_for_every_four_patches() {
         let grid = grid(34, 2);
-        assert_eq!((grid.tokens(), grid.pixel_bytes()), (17, 34 * 2 * 588));
+        assert_eq!((grid.tokens(), grid.pixel_bytes(14)), (17, 34 * 2 * 588));
+        let broken = grid.with_breaks();
+        assert_eq!((broken.tokens(), broken.squares()), (17 + 16, 17));
     }
 }

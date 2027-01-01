@@ -1,7 +1,7 @@
 //! Requests with pictures, to a model that chats as Muse Glimmer does.
 
 use serde_json::{Value, json};
-use splash_image::{Budget, PreparedImage, decode_data_url, prepare};
+use splash_image::{Budget, PreparedImage, Processor, decode_data_url, prepare};
 use splash_server::{Chat, ChatFormat};
 
 use super::common::{await_that, begin, send};
@@ -39,7 +39,7 @@ fn showing(parts: &[Value]) -> Value {
 
 fn prepared(url: &str) -> PreparedImage {
     let file = decode_data_url(url).expect("a data URL");
-    prepare(&file, Budget::default()).expect("a picture")
+    prepare(&file, Processor::Glimmer, Budget::default()).expect("a picture")
 }
 
 /// Why `body` is refused.

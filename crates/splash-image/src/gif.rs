@@ -1,7 +1,7 @@
 //! The first frame of a GIF as Pillow 13.0.0 gives it: on a canvas of the
 //! screen's size, grown if the frame reaches past it, filled with the colour of
-//! the transparent index or of index 0, and no pixel composited. ImageIO
-//! decodes the frame alone, from a file rebuilt without transparency.
+//! the transparent index or of index 0. ImageIO decodes the frame alone, from a
+//! file rebuilt without transparency.
 
 /// What the file is refused for; upstream says the same of each.
 pub(crate) struct Refused;
@@ -128,7 +128,8 @@ impl<'a> Gif<'a> {
         self.frame
     }
 
-    fn colour_table(&self) -> [u8; 768] {
+    /// The colours of the indices, that of the transparent one white if `white`.
+    fn colour_table(&self, white: bool) -> [u8; 768] {
         let mut table = [0; 768];
         match self.colours {
             Some(colours) => {
@@ -141,19 +142,22 @@ impl<'a> Gif<'a> {
                 }
             }
         }
+        if let Some(index) = self.transparent.filter(|_| white) {
+            table[usize::from(index) * 3..][..3].fill(255);
+        }
         table
     }
 
     /// The colour of the canvas where the frame does not reach.
-    pub(crate) fn fill(&self) -> [u8; 3] {
+    pub(crate) fn fill(&self, white: bool) -> [u8; 3] {
         let at = usize::from(self.transparent.unwrap_or(0)) * 3;
-        let table = self.colour_table();
+        let table = self.colour_table(white);
         [table[at], table[at + 1], table[at + 2]]
     }
 
     /// The file ImageIO decodes, once the stream is known to hold every pixel
     /// of the frame. The caller has bounded the size of the canvas.
-    pub(crate) fn rebuilt(&self) -> Result<Vec<u8>, Refused> {
+    pub(crate) fn rebuilt(&self, white: bool) -> Result<Vec<u8>, Refused> {
         let (_, _, width, height) = self.frame;
         if !(2..=8).contains(&self.code_size) {
             return Err(Refused);
@@ -167,7 +171,7 @@ impl<'a> Gif<'a> {
         let mut file = b"GIF89a".to_vec();
         file.extend(&size);
         file.extend([0xf7, 0, 0]);
-        file.extend(self.colour_table());
+        file.extend(self.colour_table(white));
         file.extend([b',', 0, 0, 0, 0]);
         file.extend(&size);
         file.push(if self.interlaced { 0x40 } else { 0 });

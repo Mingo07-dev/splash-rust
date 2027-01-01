@@ -55,11 +55,7 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
     let signals = EndSignals::hold()?;
     let model = GgufFile::open(&options.model)?;
     let family = Family::of(&model)?;
-    let projector = match family {
-        Family::Qwen4 | Family::NemoChonk => None,
-        Family::Glimmer => options.projector.as_ref(),
-    };
-    let projector = projector.map(GgufFile::open).transpose();
+    let projector = options.projector.as_ref().map(GgufFile::open).transpose();
     let projector = projector.map_err(|err| format!("--mmproj: {err}"))?;
     let files = Files {
         model: &model,
@@ -103,9 +99,6 @@ fn serve<'a, M: TargetModel>(
     let sees = files.projector.is_some();
     let ready = ready_line(options, sees, &address.to_string());
     log.line(&format!("Loading · model {}", options.served_name));
-    if options.projector.is_some() && !sees {
-        log.line("--mmproj is ignored: this server takes no images");
-    }
     if open_to_all(options, address) {
         log.line("Warning · without --api-key whoever reaches this address can use it");
     }
@@ -133,6 +126,9 @@ fn work<'a, M: TargetModel>(
     let (model, draft) = load(&device, files.model, options.draft.as_deref())?;
     let tower = files.projector.map(|file| VisionTower::load(&device, file));
     let tower = tower.transpose()?;
+    if let Some(tower) = &tower {
+        check_width(tower.output(), model.sizes().hidden)?;
+    }
     let mut sequence = Sequence::new(&device, &model, context)?;
     if let Some(draft) = &draft {
         sequence = sequence.with_draft(draft)?;
@@ -140,10 +136,21 @@ fn work<'a, M: TargetModel>(
     if let Some(tower) = &tower {
         sequence = sequence.with_encoder(tower);
     }
-    decoder::warm_up(&mut sequence, tower.is_some())?;
+    decoder::warm_up(&mut sequence, tower.as_ref())?;
     loaded();
     inbox.work(&mut sequence);
     Ok(())
+}
+
+/// Refuses a projector of another model, whose rows are not as wide.
+fn check_width(projector: u32, model: u32) -> Result<(), String> {
+    if projector == model {
+        return Ok(());
+    }
+    Err(format!(
+        "--mmproj: the projector is of another model: its rows have {projector} values, the \
+         model's {model}"
+    ))
 }
 
 fn end_when_asked(signals: &EndSignals, worker: &Worker, patience: Duration, log: &Log) -> ! {
@@ -195,6 +202,13 @@ mod tests {
         assert!(!open("0.0.0.0:1", &["--api-key", "k"]));
         assert!(!open("127.0.0.1:1", &[]));
         assert!(!open("[::1]:1", &[]));
+    }
+
+    #[test]
+    fn a_projector_of_another_model_is_refused() {
+        assert!(check_width(2048, 2048).is_ok());
+        let refused = check_width(6144, 2048).unwrap_err();
+        assert!(refused.starts_with("--mmproj: the projector is of another model"));
     }
 
     #[test]

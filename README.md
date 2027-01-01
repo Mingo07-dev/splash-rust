@@ -16,7 +16,7 @@ with either.
 - Speculative decoding with a DFlash2 draft: about 1.6 to 3.6 times faster, with the same
   greedy output.
 - `splash serve`: chat and text completions, whole or streamed, tool calls, reasoning, and
-  pictures with Muse Glimmer.
+  pictures.
 - Long context: 524,288 tokens with Qwen4, 131,072 with the other two.
 - A prompt that goes on from the one before it is not read again from the start.
 
@@ -31,9 +31,9 @@ prompts; "reference" is the engine each family is checked against, on the same p
 
 | Model | With draft | Without | Reference | Memory |
 |---|---|---|---|---|
-| Qwen4-35B-A3B (Q8_0 mix) | 93 | 42 | 90 | 27 GB |
+| Qwen4-35B-A3B (Q8_0 mix) | 93 | 42 | 90 | 27 GB, 33 with pictures |
 | Muse Glimmer 1.5 30B (INT4 as Q4_K) | 32 | 8.8 | 24.5 | 19 GB, 22 with pictures |
-| NemoChonk Nano 95B-A7B (IQ3_XXS) | 52 | 32 | 31 (no draft) | 38 GiB at 128K tokens |
+| NemoChonk Nano 95B-A7B (IQ3_XXS) | 52 | 32 | 31 (no draft) | 38 GiB at 128K tokens; 42 for the server with pictures |
 
 Longer prompts are slower: with 8K tokens of prompt, 47, 28 and 35 tok/s. On 12 longer
 prompts like real use (4K to 16K tokens: code, agents, documents, chat) Splash's M1 fork
@@ -67,7 +67,7 @@ we run:
 
 | Family | Model | Draft |
 |---|---|---|
-| Muse Glimmer | `Muse-Glimmer-1.5-30B-Unbound-INT4-Q4_K.gguf` of [nokeepai/Muse-Glimmer-1.5-30B-Unbound-GGUF](https://huggingface.co/nokeepai/Muse-Glimmer-1.5-30B-Unbound-GGUF), an uncensored build; for pictures also `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` | [meta-models/Muse-Glimmer-1.5-30B-INT4-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant) |
+| Muse Glimmer | `Muse-Glimmer-1.5-30B-Unbound-INT4-Q4_K.gguf` of [nokeepai/Muse-Glimmer-1.5-30B-Unbound-GGUF](https://huggingface.co/nokeepai/Muse-Glimmer-1.5-30B-Unbound-GGUF), an uncensored build | [meta-models/Muse-Glimmer-1.5-30B-INT4-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant) |
 | NemoChonk | `NemoChonk-Nano-95B-A7B-Preview-LiberShift-IQ3_XXS.gguf` of [akumaburn/NemoChonk-Nano-95B-A7B-Preview-LiberShift-MACaQ-GGUF](https://huggingface.co/akumaburn/NemoChonk-Nano-95B-A7B-Preview-LiberShift-MACaQ-GGUF), an uncensored build, **converted** as below | [tlwu/NemoChonk-Nano-95B-A7B-DFlash2](https://huggingface.co/tlwu/NemoChonk-Nano-95B-A7B-DFlash2) |
 | Qwen4 | Our own mix of Q8_0, Q5_K and Q4_K, not published | [incoai/Qwen4-35B-A3B-DFlash2](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) |
 
@@ -107,7 +107,19 @@ curl http://127.0.0.1:8080/v1/chat/completions -H 'Content-Type: application/jso
   -d '{"model": "local", "messages": [{"role": "user", "content": "Hello!"}]}'
 ```
 
-`--mmproj <GGUF>` adds Muse Glimmer's pictures, sent as data URLs.
+`--mmproj <GGUF>` adds pictures, sent as data URLs (PNG, JPEG, GIF, WebP); web addresses
+are refused. Each family takes its own projector file:
+
+| Family | Projector |
+|---|---|
+| Muse Glimmer | `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf`, from the page of the model |
+| NemoChonk | `mmproj-NemoChonk-Nano-95B-A7B-Preview-Q8_0.gguf` of [ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF) |
+| Qwen4 | `mmproj-BF16.gguf` of [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) |
+
+The largest picture takes 16 s to the first token with Qwen4, 23 s with NemoChonk; a
+photo of 640 by 480 less than 1 s with Qwen4. With Qwen4, 13 of 24 answers about test
+pictures are those of Splash's M1 fork, whole or up to a near tie; the other 11 part from
+them at a clearer choice. NemoChonk's were compared with no other engine, as none here shows it pictures.
 
 ## Limits
 

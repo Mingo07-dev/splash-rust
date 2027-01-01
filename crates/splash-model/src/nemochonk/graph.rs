@@ -13,9 +13,13 @@ use super::kv::{KvState, KvStep};
 use super::layer::{Layer, LayerScratch};
 use super::state::{GdpState, GdpStep};
 use super::weights::{EmbeddingWeights, HeadWeights, LayerWeights, MixerWeights, WeightLoader};
-use crate::ops::{Block, Input, LinearOps, MAX_BLOCK_ROWS, Target, WideRead, WideRows, WideWrite};
+use crate::ops::{
+    Block, Input, LinearOps, MAX_BLOCK_ROWS, RowsAt, Target, WideRead, WideRows, WideWrite,
+    copy_rows,
+};
 use crate::scratch::Rows;
 use crate::selection::RowMode;
+use crate::target::PictureRows;
 use crate::{ModelError, Result};
 
 #[derive(Debug)]
@@ -56,6 +60,8 @@ pub struct Step {
     pub kv: KvStep,
     /// bf16.
     embedded: Buffer,
+    /// What stands for some of a prompt's tokens.
+    pub(super) pictures: Vec<PictureRows>,
 }
 
 impl Step {
@@ -172,13 +178,24 @@ impl<'a> Model<'a> {
             kv: states.kv.step(rows)?,
             gdp: states.gdp.step(rows),
             embedded,
+            pictures: Vec::new(),
             block,
         })
     }
 
-    /// Starts the streams with the step's embedded tokens, as the first layer
-    /// takes them.
+    /// Starts the streams with the step's embedded tokens and pictures, as the
+    /// first layer takes them.
     pub fn embed(&self, graph: &mut CommandGraph, step: &Step, scratch: &Scratch) {
+        for picture in &step.pictures {
+            let at = |buffer, row| RowsAt {
+                buffer,
+                row,
+                stride: self.dims.hidden,
+                column: 0,
+            };
+            let (from, to) = (at(&picture.rows, 0), at(&step.embedded, picture.first));
+            copy_rows(graph, from, to, picture.count, self.dims.hidden);
+        }
         let (read, second) = self.layer(0).reads(&scratch.layers);
         let wide = scratch.layers.wide(&self.dims, step.rows());
         wide.start(graph, &step.embedded, read, second);

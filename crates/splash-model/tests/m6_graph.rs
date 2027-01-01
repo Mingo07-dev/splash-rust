@@ -223,7 +223,7 @@ fn check_prompt(m6: &M6, model: &Model, chunks: &[&[u32]], layers: usize) {
     let mut states = States::new(device, &model.dims, 1, rows).unwrap();
     let mut got = vec![Vec::new(); layers];
     for chunk in chunks {
-        let step = model.prompt(device, &mut states, 0, chunk).unwrap();
+        let step = model.prompt(device, &mut states, 0, chunk, &[]).unwrap();
         let streams = streams_of(m6, model, &step, &scratch, layers);
         for (got, streams) in got.iter_mut().zip(streams) {
             got.extend(streams);

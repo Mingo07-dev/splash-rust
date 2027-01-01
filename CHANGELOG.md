@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `splash serve --mmproj` takes pictures with Qwen4-35B-A3B and NemoChonk Nano too.
+
 ## 0.1.0
 
 First version, experimental: tested on one machine, a MacBook Pro M1 Max with 64 GB. The

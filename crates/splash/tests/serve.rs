@@ -37,13 +37,12 @@ fn a_file_that_is_no_model_is_an_error() {
 #[test]
 fn a_model_that_does_not_load_ends_the_process() {
     let path = model_without_tensors("qwen4exp", "no-tensors");
-    let Failure { stdout, .. } = fail_to_serve(&path, &["--mmproj", NO_FILE]);
+    let Failure { stdout, .. } = fail_to_serve(&path, &[]);
     let lines: Vec<&str> = stdout
         .lines()
         .map(|line| line.split_once(' ').expect("a time").1)
         .collect();
-    let ignored = "--mmproj is ignored: this server takes no images";
-    assert_eq!(lines, ["Loading · model m6", ignored]);
+    assert_eq!(lines, ["Loading · model m6"]);
 }
 
 #[test]
@@ -70,22 +69,24 @@ fn both_families_are_served_with_or_without_a_draft() {
 /// Before anything is loaded, or a client told to wait.
 #[test]
 fn a_projector_that_cannot_serve_is_an_error() {
-    let model = model_without_tensors("muse-glimmer", "blind");
-    for (projector, error) in [
-        (NO_FILE, "error: --mmproj: "),
-        // It opens, but the pictures of the model have no tokens.
-        (
-            &model,
-            "error: the model's vocabulary has no tokens for pictures\n",
-        ),
-    ] {
-        let failure = fail_to_serve(&model, &["--mmproj", projector]);
-        assert_eq!(failure.stdout, "");
-        assert!(failure.stderr.starts_with(error), "{}", failure.stderr);
+    for family in ["qwen4exp", "muse-glimmer"] {
+        let model = model_without_tensors(family, &format!("blind-{family}"));
+        for (projector, error) in [
+            (NO_FILE, "error: --mmproj: "),
+            // It opens, but the pictures of the model have no tokens.
+            (
+                &model,
+                "error: the model's vocabulary has no tokens for pictures\n",
+            ),
+        ] {
+            let failure = fail_to_serve(&model, &["--mmproj", projector]);
+            assert_eq!(failure.stdout, "");
+            assert!(failure.stderr.starts_with(error), "{}", failure.stderr);
+        }
+        let blind = ["--mmproj", NO_FILE, "--language-only"];
+        let Failure { stdout, stderr } = fail_to_serve(&model, &blind);
+        assert!(stdout.contains("Loading · model m6"), "{stdout}{stderr}");
     }
-    let blind = ["--mmproj", NO_FILE, "--language-only"];
-    let Failure { stdout, stderr } = fail_to_serve(&model, &blind);
-    assert!(stdout.contains("Loading · model m6"), "{stdout}{stderr}");
 }
 
 #[test]

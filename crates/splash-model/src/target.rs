@@ -9,6 +9,7 @@ use crate::ops::{Block, Tree};
 use crate::planes::Planes;
 use crate::sampling::Sampling;
 use crate::selection::RowMode;
+use crate::vision::PatchGrid;
 use crate::{ModelError, Result};
 
 /// What a draft shares with the model it was made for.
@@ -155,6 +156,10 @@ pub struct PictureRows {
     /// The first of the step's rows that they take the place of.
     pub first: u32,
     pub count: u32,
+    /// The whole picture's.
+    pub grid: PatchGrid,
+    /// Rows of the picture before these, which earlier steps took.
+    pub skipped: u32,
     /// bf16, as wide as the model, one after another.
     pub rows: Buffer,
 }
@@ -246,6 +251,32 @@ pub(crate) fn step_block(
         RowMode::Shared => Block::chains(device, &rows),
         RowMode::Independent => Block::rows_apart(device, trees),
     }
+}
+
+/// Refuses pictures' rows of another width than `hidden`, past the `step_rows`,
+/// in another order than the step's or past their picture's end.
+pub(crate) fn check_pictures(pictures: &[PictureRows], hidden: u32, step_rows: u32) -> Result<()> {
+    let mut free = 0;
+    for picture in pictures {
+        let PictureRows {
+            first, count, rows, ..
+        } = picture;
+        let bytes = *count as usize * hidden as usize * size_of::<u16>();
+        let end = u64::from(*first) + u64::from(*count);
+        let of_picture = u64::from(picture.skipped) + u64::from(*count);
+        if rows.len() != bytes
+            || u64::from(*first) < free
+            || end > u64::from(step_rows)
+            || of_picture > u64::from(picture.grid.tokens())
+        {
+            return Err(ModelError::Unsupported(format!(
+                "{count} picture rows in {} bytes from row {first} of a step of {step_rows}",
+                rows.len()
+            )));
+        }
+        free = end;
+    }
+    Ok(())
 }
 
 /// Refuses tokens that no row of a `vocabulary` is for.

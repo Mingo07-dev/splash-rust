@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""References of Muse Glimmer's image input, from splash-m1 1.9.1-m1.1.
+"""References of a family's image input, from splash-m1 1.9.1-m1.1: Muse Glimmer's, or with
+``--family qwen4`` that of Qwen4-35B-A3B, asked of M6. ``--family nemochonk`` has ``pixels``
+alone: splash-m1 does not know the model, so ``nemo_pictures.py`` prepares its pictures.
 
-``pixels`` prepares every picture of ``make_pictures.py`` with the release's own
-``prepare_muse`` and writes, beside the pictures:
+``pixels`` prepares every picture of ``make_pictures.py`` (its ``--out`` is the family's folder)
+with the release's own ``server/images.py`` and writes, beside the pictures:
 
 - ``cases.json``: each case's grid, tokens and digest, or its error text;
-- ``pixels/<name>.bin``: the RGB bytes of each accepted picture;
+- ``pixels/<name>.bin``: the RGB bytes of each accepted picture, NemoChonk's in fp32;
 - ``decoded/<name>.bin``: those of the generated JPEGs before any resize;
 - ``shapes.json``: the grid of a sweep of shapes, under several budgets.
 
@@ -42,14 +44,54 @@ import time
 import urllib.error
 import urllib.request
 import warnings
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import family
+import nemo_pictures
 
-GLIMMER = family.FAMILIES["glimmer"]
-OUT = GLIMMER.directory / "vision"
+
+@dataclass(frozen=True)
+class Eyes:
+    """How a family's pictures are prepared and stand in a prompt."""
+
+    # What makes a prepared picture of the release's ``server.images`` and a file.
+    prepare: Callable
+    # Rows and columns of tokens for a height, a width and a pixel cap; None if refused.
+    grid: Callable
+    # Of splash-m1's prompts, which NemoChonk has none of.
+    pad: int
+    # The ids before and after a picture's pads that the template does not write itself.
+    around: tuple[list[int], list[int]]
+
+
+def grid_of_glimmer(images, height: int, width: int, budget: int):
+    return images.nearest_grid(height, width, images.MUSE_FACTOR, images.max_patches(budget) // 4)
+
+
+def grid_of_qwen4(images, height: int, width: int, budget: int):
+    try:
+        size = images.smart_resize(height, width, budget)
+    except images.ImageError:
+        return None
+    return tuple(side // images.FACTOR for side in size)
+
+
+EYES = {
+    "glimmer": Eyes(
+        lambda images, file: images.prepare_muse(file), grid_of_glimmer, 200092, ([200080], [200081])
+    ),
+    "qwen4": Eyes(lambda images, file: images.prepare(file), grid_of_qwen4, 248056, ([], [])),
+    "nemochonk": Eyes(
+        nemo_pictures.prepare, lambda _, *shape: nemo_pictures.grid(*shape), 10, ([], [13])
+    ),
+}
+# Of the family that is asked for; ``main`` sets them.
+FAMILY = family.FAMILIES["glimmer"]
+SIGHT = EYES["glimmer"]
+OUT = FAMILY.directory / "vision"
 SHAPES = 5000
 TIMED = ["", "grey", "photo420", "over"]
 BUDGETS = [65_536, 262_144, 1_048_576, 4_194_304]
@@ -75,7 +117,7 @@ def payload_url(case: dict) -> str:
 
 def outcome(images, payload: bytes):
     try:
-        return images.prepare_muse(payload)
+        return SIGHT.prepare(images, payload)
     except images.ImageError as error:
         return str(error)
 
@@ -129,8 +171,7 @@ def shapes(images) -> list[list]:
     found = []
     for at, (height, width) in enumerate(sizes):
         budget = BUDGETS[-1] if at % 3 else rng.choice(BUDGETS)
-        tokens = images.max_patches(budget) // 4
-        grid = images.nearest_grid(height, width, images.MUSE_FACTOR, tokens)
+        grid = SIGHT.grid(images, height, width, budget)
         found.append([height, width, budget, *(grid or (None, None))])
     return found
 
@@ -155,7 +196,6 @@ def dump_pixels() -> None:
 
 
 MIMES = {".png": "png", ".jpg": "jpeg", ".webp": "webp", ".gif": "gif", ".bmp": "bmp", ".tiff": "tiff"}
-OPENING, PAD, CLOSING = 200080, 200092, 200081
 LOOK = {
     "type": "function",
     "function": {
@@ -166,8 +206,7 @@ LOOK = {
 }
 
 
-def file_url(path: str) -> str:
-    file = OUT / path
+def file_url(file: Path) -> str:
     return f"data:image/{MIMES[file.suffix]};base64," + base64.b64encode(file.read_bytes()).decode()
 
 
@@ -197,11 +236,11 @@ class Asker:
             content = message.get("content")
             if isinstance(content, list):
                 content = [
-                    picture_part(file_url(files[part["picture"]])) if "picture" in part else part
+                    picture_part(file_url(OUT / files[part["picture"]])) if "picture" in part else part
                     for part in content
                 ]
             messages.append(message | {"content": content})
-        thinks = {"enable_thinking": False, **GLIMMER.template_kwargs}
+        thinks = {"enable_thinking": False, **FAMILY.template_kwargs}
         body = {"messages": messages, "chat_template_kwargs": thinks}
         return body | ({"tools": case["tools"]} if "tools" in case else {})
 
@@ -234,12 +273,13 @@ def widen(tokens: list[int], pictures: list[str], counts: dict[str, int]) -> tup
     """The ids with each picture's pad as often as it has tokens, and where those are."""
     ids, spans, names = [], [], iter(pictures)
     for token in tokens:
-        if token != PAD:
+        if token != SIGHT.pad:
             ids.append(token)
             continue
         name = next(names)
-        spans.append({"picture": name, "offset": len(ids) + 1, "tokens": counts[name]})
-        ids += [OPENING, *[PAD] * counts[name], CLOSING]
+        opening, closing = SIGHT.around
+        spans.append({"picture": name, "offset": len(ids) + len(opening), "tokens": counts[name]})
+        ids += [*opening, *[SIGHT.pad] * counts[name], *closing]
     if next(names, None) is not None:
         raise SystemExit(f"error: a picture of {pictures} has no pad in its prompt")
     return ids, spans
@@ -295,10 +335,10 @@ def refused_bodies(refused: list[dict]) -> Iterator[tuple[str, list[dict]]]:
         return [{"role": "user", "content": [*parts, ask]}]
 
     for case in refused:
-        url = file_url(case["file"]) if "file" in case else payload_url(case)
+        url = file_url(OUT / case["file"]) if "file" in case else payload_url(case)
         yield case["name"], user(picture_part(url))
-    tiny = picture_part(file_url("pictures/tiny.png"))
-    full = picture_part(file_url("pictures/over.png"))
+    tiny = picture_part(file_url(OUT / "pictures/tiny.png"))
+    full = picture_part(file_url(OUT / "pictures/over.png"))
     yield "system_picture", [{"role": "system", "content": [tiny]}, *user()]
     yield "assistant_picture", [*user(), {"role": "assistant", "content": [tiny]}, *user()]
     yield "url_not_text", user(picture_part(7))
@@ -326,9 +366,9 @@ def dump_answers() -> None:
     refused = [case for case in prepared["refused"] if "error" in case]
     files = {case["name"]: case["file"] for case in known}
     counts = {case["name"]: case["tokens"] for case in known}
-    args = argparse.Namespace(port=GLIMMER.port, model=GLIMMER.model)
+    args = argparse.Namespace(port=FAMILY.port, model=FAMILY.model)
     prompts, answers = [], []
-    with family.serve(GLIMMER, args, pictures=True) as key:
+    with family.serve(FAMILY, args, pictures=True) as key:
         asker = Asker(args.port, args.model, key)
         errors = [refusal(asker, *one) for one in refused_bodies(refused)]
         for case in conversations(listed):
@@ -362,8 +402,8 @@ def time_first_tokens(asker: Asker) -> None:
 def dump_times(args: argparse.Namespace) -> None:
     if args.port:
         return time_first_tokens(Asker(args.port, args.model, "none"))
-    args = argparse.Namespace(port=GLIMMER.port, model=GLIMMER.model)
-    with family.serve(GLIMMER, args, pictures=True) as key:
+    args = argparse.Namespace(port=FAMILY.port, model=FAMILY.model)
+    with family.serve(FAMILY, args, pictures=True) as key:
         time_first_tokens(Asker(args.port, args.model, key))
 
 
@@ -375,11 +415,17 @@ PARTS = {
 
 
 def main() -> None:
+    global FAMILY, SIGHT, OUT
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("part", choices=PARTS)
+    parser.add_argument("--family", choices=EYES, default="glimmer")
     parser.add_argument("--port", type=int, help="of a running server, for times")
     parser.add_argument("--model", help="its model's name")
     args = parser.parse_args()
+    FAMILY, SIGHT = family.FAMILIES[args.family], EYES[args.family]
+    OUT = FAMILY.directory / "vision"
+    if args.family == "nemochonk" and args.part == "answers":
+        parser.error("splash-m1 does not know NemoChonk; its prompts: dump_nemo.py pictures")
     # Pillow warns of large pictures that the cases hold on purpose.
     warnings.simplefilter("ignore")
     PARTS[args.part](args)

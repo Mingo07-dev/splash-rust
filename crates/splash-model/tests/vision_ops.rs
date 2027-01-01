@@ -14,9 +14,11 @@ use splash_model::ops::{
     HeadRows, RowsAt, StreamRows, attend_heads, layer_norm, layer_norm_stream, merge_patches,
     patch_positions, patch_rows, turn_heads,
 };
-use splash_model::vision::dimensions::{MUSE_GLIMMER, PATCH_COLUMNS};
+use splash_model::vision::PatchGrid;
+use splash_model::vision::glimmer::dimensions::{MUSE_GLIMMER, PATCH_COLUMNS};
+use splash_model::vision::glimmer::reference;
+use splash_model::vision::reference::{attend, layer_norm as normalized};
 use splash_model::vision::weights::LayerNormWeights;
-use splash_model::vision::{PatchGrid, reference};
 
 const HIDDEN: usize = MUSE_GLIMMER.hidden as usize;
 const HEAD: usize = MUSE_GLIMMER.head as usize;
@@ -50,7 +52,7 @@ fn no_floats(device: &Device, count: usize) -> Buffer {
 fn patches_are_the_pictures_pixels_in_the_windows_order() {
     let device = Device::new().unwrap();
     for grid in grids() {
-        let bytes = noise(grid.pixel_bytes(), 5, 128.0);
+        let bytes = noise(grid.pixel_bytes(MUSE_GLIMMER.patch), 5, 128.0);
         let pixels: Vec<u8> = bytes.into_iter().map(|x| (x + 128.0) as u8).collect();
         let given = device.buffer_with(&pixels).unwrap();
         let rows = no_bf16(&device, (grid.patches() * PATCH_COLUMNS) as usize);
@@ -148,7 +150,7 @@ fn a_layer_norm_leaves_bf16_rows_or_changes_the_stream() {
         layer_norm(graph, given, &weights, epsilon, &output);
         layer_norm_stream(graph, given, &weights, epsilon);
     });
-    let wanted = reference::layer_norm(&rows, [&weight, &bias]);
+    let wanted = normalized(&rows, [&weight, &bias], epsilon);
     assert_close("bf16", &read_bf16(&output), &wanted, BF16_ERROR, 1e-5);
     assert_close("fp32", &stream.read().unwrap(), &wanted, 0.0, 1e-5);
 }
@@ -164,6 +166,8 @@ fn tower_rows<'a>([query_key, values, output]: [&'a Buffer; 3], first: u32) -> H
         column,
     };
     HeadRows {
+        head: MUSE_GLIMMER.head,
+        head_strides: [MUSE_GLIMMER.head; 4],
         queries: at(query_key, first, 2 * hidden, 0),
         keys: at(query_key, first, 2 * hidden, hidden),
         values: at(values, first, hidden, 0),
@@ -181,7 +185,7 @@ fn heads_read_the_values_of_all_rows() {
         let query_key = rounded(held * 2 * HIDDEN, 31, 3.0);
         let values = rounded(held * HIDDEN, 33, 2.0);
         let given = [&query_key, &values].map(|rows| bf16_of(&device, rows));
-        let attend = |parts: &[Range<u32>]| {
+        let read_by = |parts: &[Range<u32>]| {
             let output = no_bf16(&device, rows * HIDDEN);
             let at = tower_rows([&given[0], &given[1], &output], FIRST as u32);
             run(&device, |graph| {
@@ -191,11 +195,11 @@ fn heads_read_the_values_of_all_rows() {
             });
             read_bf16(&output)
         };
-        let read = attend(&[Range {
+        let read = read_by(&[Range {
             start: 0,
             end: HEADS,
         }]);
-        let parts = attend(&[0..5, 5..6, 6..HEADS]);
+        let parts = read_by(&[0..5, 5..6, 6..HEADS]);
         assert!(read == parts, "{rows} rows by parts of the heads");
 
         let of = |half: usize, row: usize| {
@@ -204,7 +208,7 @@ fn heads_read_the_values_of_all_rows() {
         let keys: Vec<f32> = (0..rows).flat_map(|row| of(1, row)).collect();
         for row in [0, rows / 2 - 1, rows - 1] {
             let values = &values[FIRST * HIDDEN..][..rows * HIDDEN];
-            let wanted = reference::attend(&of(0, row), &keys, values);
+            let wanted = attend::<HIDDEN, HEAD>(&of(0, row), &keys, values);
             let got = &read[row * HIDDEN..][..HIDDEN];
             for (column, (got, (value, magnitude))) in got.iter().zip(wanted).enumerate() {
                 // The probabilities are rounded to bf16.

@@ -52,8 +52,8 @@ fn usage() -> &'static str {
      --host <address>        Where to listen (default 127.0.0.1)\n  \
      --port <n>              On which port\n  \
      --api-key <key>         What clients must send (default: nothing)\n  \
-     --mmproj <path>         GGUF file of Muse Glimmer's vision projector: pictures\n                          \
-     are seen (ignored for the other models)\n  \
+     --mmproj <path>         GGUF file of the model's vision projector: pictures\n                          \
+     are seen\n  \
      --max-image-pixels <n>  Most pixels of a picture, 65536 to 4194304 (default): a\n                          \
      larger one is made smaller\n  \
      --language-only         No pictures, whatever --mmproj says\n  \

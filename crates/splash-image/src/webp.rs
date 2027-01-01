@@ -1,6 +1,7 @@
 //! A WebP file taken apart: libwebp, under ImageIO, gets a still file of the
 //! first frame's image chunks alone, and an animation's canvas is filled with
-//! black around that frame, as Pillow 13.0.0 gives it.
+//! black around that frame, as Pillow 13.0.0 gives it, transparent if the file
+//! says it has alpha.
 
 use crate::orientation::{self, Exif, Xmp};
 
@@ -74,6 +75,8 @@ pub(crate) struct Webp<'a> {
     canvas: (u32, u32),
     /// Left, top, width and height of the first frame.
     frame: (u32, u32, u32, u32),
+    /// Whether an alpha the frame may store counts.
+    has_alpha: bool,
     image: Image<'a>,
     exif: Option<&'a [u8]>,
     xmp: Option<&'a [u8]>,
@@ -96,6 +99,7 @@ impl<'a> Webp<'a> {
             return Ok(Self {
                 canvas: size,
                 frame: (0, 0, size.0, size.1),
+                has_alpha: true,
                 image,
                 exif: None,
                 xmp: None,
@@ -132,6 +136,7 @@ impl<'a> Webp<'a> {
         Ok(Self {
             canvas,
             frame,
+            has_alpha: !animated || flags & HAS_ALPHA != 0,
             image,
             exif,
             xmp,
@@ -145,6 +150,11 @@ impl<'a> Webp<'a> {
     /// Left, top, width and height of the first frame on the canvas.
     pub(crate) fn frame(&self) -> (u32, u32, u32, u32) {
         self.frame
+    }
+
+    /// Whether what the frame says is transparent is; a canvas around it is too.
+    pub(crate) fn has_alpha(&self) -> bool {
+        self.has_alpha
     }
 
     pub(crate) fn orientation(&self) -> u8 {

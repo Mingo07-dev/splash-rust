@@ -15,10 +15,12 @@
 use splash_metal::{Buffer, CommandGraph, Device, Storage};
 
 use super::Dimensions;
+use super::places::Places;
 use crate::ops::{
     Block, KvLayer, MAX_BLOCK_ROWS, MAX_LANES, TARGET_PAIRS, Tree, attention_commit,
     indexer_commit, target_rope_tables,
 };
+use crate::target::PictureRows;
 use crate::{ModelError, Result};
 
 /// Tokens of a page (`SPLASH_TARGET_KV_BLOCK_TOKENS`).
@@ -146,6 +148,8 @@ pub struct KvLaneStep {
     /// step, and where accepting its rows writes them.
     pub pending: Buffer,
     pub next_pending: Buffer,
+    /// What a prompt's rows leave.
+    places: Places,
 }
 
 /// A step of some lanes, which every attention layer of its graph takes part
@@ -219,6 +223,7 @@ struct Lane {
     committed: u32,
     /// Rows of the last step, until some are accepted.
     stepped: u32,
+    places: Places,
 }
 
 /// The attention states of a number of lanes, empty at first.
@@ -234,11 +239,13 @@ pub struct KvStates {
 }
 
 impl Lane {
-    /// Goes on after `tokens` tokens, with the first pending keys.
-    fn begin(&mut self, tokens: u32) {
+    /// Goes on after `tokens` tokens that left `places`, with the first pending
+    /// keys.
+    fn begin(&mut self, tokens: u32, places: Places) {
         self.turn = 0;
         self.committed = tokens;
         self.stepped = 0;
+        self.places = places;
     }
 }
 
@@ -246,6 +253,7 @@ impl Lane {
 #[derive(Clone, Debug)]
 pub struct KvCheckpoint {
     tokens: u32,
+    places: Places,
     /// The keys of its unfinished block.
     pending: Vec<u8>,
 }
@@ -321,6 +329,7 @@ impl KvStates {
                 turn: 0,
                 committed: 0,
                 stepped: 0,
+                places: Places::default(),
             })
         };
         Ok(Self {
@@ -337,7 +346,7 @@ impl KvStates {
     /// unread: rows read only the tokens before them and their own.
     pub fn reset(&mut self) {
         for lane in &mut self.lanes {
-            lane.begin(0);
+            lane.begin(0, Places::default());
         }
     }
 
@@ -347,6 +356,7 @@ impl KvStates {
         let lane = &self.lanes[lane];
         Ok(KvCheckpoint {
             tokens: lane.committed,
+            places: lane.places,
             pending: lane.pending[lane.turn].read()?,
         })
     }
@@ -356,7 +366,7 @@ impl KvStates {
     pub fn restore(&mut self, lane: usize, checkpoint: &KvCheckpoint) -> Result<()> {
         let lane = &mut self.lanes[lane];
         lane.pending[0].write(&checkpoint.pending)?;
-        lane.begin(checkpoint.tokens);
+        lane.begin(checkpoint.tokens, checkpoint.places);
         Ok(())
     }
 
@@ -369,18 +379,24 @@ impl KvStates {
     /// [`Self::accept`], another step of a lane replaces this one. All steps
     /// share the buffers of their rows' keys and tables.
     pub fn step(&mut self, device: &Device, lanes: &[usize], block: Block) -> Result<KvStep> {
-        let step = self.rows_after(device, lanes, block, self.rows.clone())?;
+        let step = self.rows_after(device, lanes, block, &[], self.rows.clone())?;
         for (&index, rows) in lanes.iter().zip(step.block.lanes()) {
             self.lanes[index].stepped = rows.rows;
         }
         Ok(step)
     }
 
-    /// The next rows of a lane's prompt, those of a [`Block::prompt`]. Its
-    /// layers write what the lane carries on; [`Self::keep_prefill`] keeps it.
-    pub fn prefill(&mut self, device: &Device, lane: usize, block: Block) -> Result<KvStep> {
+    /// The next rows of a lane's prompt, those of a [`Block::prompt`], some of
+    /// which stand for `pictures`. Its layers write what the lane carries on; [`Self::keep_prefill`] keeps it.
+    pub fn prefill(
+        &mut self,
+        device: &Device,
+        lane: usize,
+        block: Block,
+        pictures: &[PictureRows],
+    ) -> Result<KvStep> {
         let rows = RowBuffers::new(device, &self.layout, block.rows())?;
-        let step = self.rows_after(device, &[lane], block, rows)?;
+        let step = self.rows_after(device, &[lane], block, pictures, rows)?;
         self.lanes[lane].stepped = 0;
         Ok(step)
     }
@@ -390,16 +406,19 @@ impl KvStates {
         for (of_step, rows) in step.lanes.iter().zip(step.block.lanes()) {
             let lane = &mut self.lanes[of_step.lane];
             lane.committed = of_step.committed + rows.rows;
+            lane.places = of_step.places;
             lane.turn = 1 - lane.turn;
         }
     }
 
-    /// Rows of `lanes` after their tokens, computed in `buffers`.
+    /// Rows of `lanes` after their tokens, computed in `buffers`: of a prompt
+    /// with `pictures`, or of texts.
     fn rows_after(
         &self,
         device: &Device,
         lanes: &[usize],
         block: Block,
+        pictures: &[PictureRows],
         buffers: RowBuffers,
     ) -> Result<KvStep> {
         let distinct = (1..lanes.len()).all(|i| !lanes[..i].contains(&lanes[i]));
@@ -426,13 +445,30 @@ impl KvStates {
                     rows.rows
                 )));
             }
-            let tree = block.trees().get(at);
-            let depth = |row| tree.map_or(row, |tree| tree.depth(row));
-            positions.extend((0..rows.rows).flat_map(|row| [committed + depth(row); 3]));
-            // A block's record: its first token's position and rotary axes.
-            let open = committed / self.layout.block_tokens;
+            let block_tokens = self.layout.block_tokens;
+            // The rows of a tree are a text's, and so are those of its blocks.
+            let (of_rows, of_blocks, after) = match block.trees().get(at) {
+                Some(tree) => {
+                    let place = |row| lane.places.text(committed + tree.depth(row));
+                    let of_rows = (0..rows.rows).map(place).collect();
+                    (of_rows, Vec::new(), lane.places)
+                }
+                None => {
+                    let next = lane.places;
+                    let (of_rows, after) =
+                        next.prompt(committed, rows.rows, pictures, block_tokens);
+                    (of_rows.clone(), of_rows, after)
+                }
+            };
+            positions.extend(of_rows.into_iter().flatten());
+            // A block's record: its first token's position and rotary places.
+            let open = committed / block_tokens;
             let of_lane = open..open + lane_blocks;
-            blocks.extend(of_lane.flat_map(|b| [b * self.layout.block_tokens; 4]));
+            blocks.extend(of_lane.flat_map(|b| {
+                let first = b * block_tokens;
+                let [time, down, across] = lane.places.first_of_block(first, committed, &of_blocks);
+                [first, time, down, across]
+            }));
             steps.push(KvLaneStep {
                 lane: index,
                 committed,
@@ -440,6 +476,7 @@ impl KvStates {
                 index_pages: lane.index_pages.clone(),
                 pending: lane.pending[lane.turn].clone(),
                 next_pending: lane.pending[1 - lane.turn].clone(),
+                places: after,
             });
         }
         Ok(KvStep {
@@ -490,7 +527,10 @@ impl KvStates {
         }
         for (of_step, path) in step.lanes.iter().zip(paths) {
             let lane = &mut self.lanes[of_step.lane];
-            lane.committed += path.count_ones();
+            let (committed, rows) = (lane.committed, path.count_ones());
+            let block_tokens = self.layout.block_tokens;
+            lane.places = lane.places.after_text(committed, rows, block_tokens);
+            lane.committed += rows;
             lane.turn = 1 - lane.turn;
             lane.stepped = 0;
         }
@@ -644,7 +684,7 @@ mod tests {
             let device = Device::new().unwrap();
             let mut states = KvStates::new(&device, &QWEN4_35B, 2, 64).unwrap();
             let block = Block::prompt(&device, 42).unwrap();
-            let step = states.prefill(&device, 1, block).unwrap();
+            let step = states.prefill(&device, 1, block, &[]).unwrap();
             assert_eq!(step.layer_rows, 42);
             let mut graph = CommandGraph::new();
             let refused = states.accept(&device, &mut graph, &step, &[1]);
@@ -659,7 +699,10 @@ mod tests {
             step.lanes[0].next_pending.write(&[7u16]).unwrap();
             assert_eq!(firsts(&next.lanes[0].pending)[0], 7);
             let block = Block::prompt(&device, 23).unwrap();
-            assert!(states.prefill(&device, 1, block).is_err(), "a full lane");
+            assert!(
+                states.prefill(&device, 1, block, &[]).is_err(),
+                "a full lane"
+            );
             assert!(Block::prompt(&device, 0).is_err());
             assert!(Block::prompt(&device, MAX_PROMPT_ROWS + 1).is_err());
         }
@@ -693,12 +736,15 @@ mod tests {
             let device = Device::new().unwrap();
             let mut states = KvStates::new(&device, &QWEN4_35B, 1, 32).unwrap();
             let block = |rows: u32| Block::prompt(&device, rows).unwrap();
-            let first = states.prefill(&device, 0, block(32)).unwrap();
+            let first = states.prefill(&device, 0, block(32), &[]).unwrap();
             states.keep_prefill(&first);
-            assert!(states.prefill(&device, 0, block(1)).is_err(), "a full lane");
+            assert!(
+                states.prefill(&device, 0, block(1), &[]).is_err(),
+                "a full lane"
+            );
             states.reset();
             assert_eq!(states.committed(0), 0);
-            let again = states.prefill(&device, 0, block(32)).unwrap();
+            let again = states.prefill(&device, 0, block(32), &[]).unwrap();
             let (first, again) = (&first.lanes[0], &again.lanes[0]);
             assert_eq!(again.committed, 0);
             assert!(again.pages.same_allocation(&first.pages));

@@ -2,7 +2,7 @@
 //! (353ce8f3), dev/tests/server/test_chat_messages.py (Apache-2.0; see NOTICE).
 
 use serde_json::{Value, json};
-use splash_image::Budget;
+use splash_image::{Budget, Grid};
 
 use super::{prompt, refused, user};
 use crate::chat::*;
@@ -27,6 +27,15 @@ fn seeing() -> Chat {
 
 fn picture(url: &str) -> Value {
     json!({"type": "image_url", "image_url": {"url": url}})
+}
+
+/// A picture of a row of `count` tokens.
+fn tokens(count: u32) -> Grid {
+    Grid {
+        height: 2,
+        width: 2 * count,
+        breaks: false,
+    }
 }
 
 fn text(text: &str) -> Value {
@@ -147,7 +156,7 @@ fn each_picture_gets_its_pads_between_the_two_tokens_around_them() {
     let ids = chat.ids(&rendered);
     assert_eq!(placed(&ids), [PAD, PAD]);
     let first = ids.iter().position(|&id| id == PAD).unwrap();
-    let wide = chat.widen(ids.clone(), &[3, 1]).unwrap();
+    let wide = chat.widen(ids.clone(), &[tokens(3), tokens(1)]).unwrap();
     assert_eq!(wide.offsets, [first + 1, first + 7]);
     let shown = [
         &[OPEN, PAD, PAD, PAD, CLOSE, 98, OPEN, PAD, CLOSE],
@@ -156,8 +165,9 @@ fn each_picture_gets_its_pads_between_the_two_tokens_around_them() {
     .concat();
     assert_eq!(wide.ids, [&ids[..first], &shown].concat());
     // As many places as pictures, or none is where it belongs.
-    for tokens in [&[3][..], &[3, 1, 1]] {
-        let refused = chat.widen(ids.clone(), tokens).map(|_| ()).unwrap_err();
+    for pictures in [1, 3] {
+        let grids = vec![tokens(1); pictures];
+        let refused = chat.widen(ids.clone(), &grids).map(|_| ()).unwrap_err();
         assert_eq!(
             refused.message,
             "image count does not match the rendered template"
@@ -185,7 +195,7 @@ fn a_pad_that_a_request_spells_is_text() {
     let rendered = prompt(&chat, &body).unwrap();
     let ids = chat.ids(&rendered);
     assert_eq!(placed(&ids), [PAD, PAD]);
-    let wide = chat.widen(ids, &[2, 1]).unwrap();
+    let wide = chat.widen(ids, &[tokens(2), tokens(1)]).unwrap();
     assert_eq!(placed(&wide.ids), [OPEN, PAD, PAD, CLOSE, OPEN, PAD, CLOSE]);
     for offset in wide.offsets {
         assert_eq!(wide.ids[offset - 1..=offset], [OPEN, PAD]);

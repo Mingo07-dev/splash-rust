@@ -50,6 +50,10 @@ pub struct Dimensions {
 /// What a GGUF of this family names as its `general.architecture`.
 pub const ARCHITECTURE: &str = "qwen4exp";
 
+/// What a prompt holds at each token of a picture, which the n-gram embedding
+/// reads there.
+pub const IMAGE_TOKEN: u64 = 248_056;
+
 /// The tokens that end a text: `<|endoftext|>` and `<|im_end|>` (upstream's
 /// `stopTokens` in `runtime/model/Qwen4Exp.hpp`).
 pub const STOP_TOKENS: [u32; 2] = [248_044, 248_046];
@@ -132,6 +136,12 @@ impl Dimensions {
         ];
         require_counts(metadata, ARCHITECTURE, &counts)?;
         require_float(metadata, ARCHITECTURE, "rope.freq_base", d.rope_theta)?;
+        let key = "qwen4exp.ple.image_token_id";
+        if let Some(found) = metadata.get_u64(key)?
+            && found != IMAGE_TOKEN
+        {
+            return Err(mismatch(key, IMAGE_TOKEN, found));
+        }
         d.check_layer_lists(metadata)?;
         Ok(d)
     }

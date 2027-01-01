@@ -115,7 +115,7 @@ fn generate(
 /// The longest body `route` takes.
 fn most_bytes(state: &State, route: &Route) -> usize {
     match route {
-        Route::Chat | Route::ApplyTemplate if state.chat.picture_budget().is_some() => {
+        Route::Chat | Route::ApplyTemplate if state.chat.sees_pictures() => {
             http::MOST_PICTURE_BYTES
         }
         _ => http::MOST_TEXT_BYTES,

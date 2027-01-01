@@ -3,7 +3,7 @@
 //!
 //! Translated in part from paperniuk/splash 1.9.1-m1.1 (353ce8f3),
 //! runtime/ops/DenseLinear.cpp (Apache-2.0; see NOTICE). Changes: only the
-//! Apple7/8 tiles, three epilogues; the quantized weights on a tile of SIMD
+//! Apple7/8 tiles, four epilogues; the quantized weights on a tile of SIMD
 //! group matrices (`gguf_dense_mma.metal`), faster here than upstream's.
 
 use splash_metal::{Buffer, CommandGraph, Device, PipelineKey, Size3};
@@ -55,6 +55,9 @@ pub enum Epilogue {
     None,
     /// The output is their GELU, the one by the error function; bf16.
     Gelu,
+    /// [`Self::Gelu`] by the approximation of the hyperbolic tangent, of bf16
+    /// weights alone.
+    GeluTanh,
     /// They are added to the output, fp32.
     Residual,
 }
@@ -65,6 +68,7 @@ impl Epilogue {
         match self {
             Self::None => "",
             Self::Gelu => "_gelu_erf",
+            Self::GeluTanh => "_gelu_tanh",
             Self::Residual => "_residual",
         }
     }
@@ -72,7 +76,7 @@ impl Epilogue {
     /// Of an output value.
     fn bytes(self) -> usize {
         match self {
-            Self::None | Self::Gelu => size_of::<u16>(),
+            Self::None | Self::Gelu | Self::GeluTanh => size_of::<u16>(),
             Self::Residual => size_of::<f32>(),
         }
     }
@@ -246,7 +250,7 @@ mod tests {
     use crate::float::{bf16_bits, bf16_round, bf16_to_f32, f16_bits, f16_to_f32};
     use crate::quant::QuantFormat;
     use crate::reference;
-    use crate::vision::reference::gelu;
+    use crate::vision::reference::{gelu, gelu_tanh};
 
     /// Half a step of eight bits, and the rounding of a long fp32 sum by the
     /// magnitude of its terms.
@@ -377,6 +381,7 @@ mod tests {
                 let (value, rounding) = match epilogue {
                     Epilogue::None => (value, BF16_ERROR),
                     Epilogue::Gelu => (gelu(value), BF16_ERROR),
+                    Epilogue::GeluTanh => (gelu_tanh(value), BF16_ERROR),
                     Epilogue::Residual => (value + before[place], 0.0),
                 };
                 let allowed = value.abs() * rounding + (magnitude + 1.0) * SUM_ERROR;
@@ -407,6 +412,7 @@ mod tests {
             for epilogue in EPILOGUES {
                 narrow.check(&device, 1, rows, epilogue);
             }
+            narrow.check(&device, 1, rows, Epilogue::GeluTanh);
         }
         let wide = Sample::floats(&device, 256, WIDE_INPUTS);
         assert_eq!(Tile::of(520, 256, WIDE_INPUTS, 1), WIDE);
