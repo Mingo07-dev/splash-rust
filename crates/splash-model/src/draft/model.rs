@@ -477,9 +477,9 @@ impl Draft {
 /// The mode whose tiles are the fastest for projections stored so.
 fn fastest_mode(projections: StoredProjections) -> RowMode {
     match projections {
-        StoredProjections::Bf16 | StoredProjections::Nvfp4 => RowMode::Shared,
+        StoredProjections::Bf16 => RowMode::Shared,
         // The wide tile takes them.
-        StoredProjections::FractionalQ4 => RowMode::Independent,
+        StoredProjections::FractionalQ4 | StoredProjections::Nvfp4 => RowMode::Independent,
     }
 }
 

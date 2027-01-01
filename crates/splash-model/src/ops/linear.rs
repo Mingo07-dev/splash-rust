@@ -433,7 +433,7 @@ impl LinearOps {
 fn takes_gates(tile: LinearTile, segments: &[&Planes]) -> bool {
     match tile {
         LinearTile::Register { .. } | LinearTile::Prefill { .. } => true,
-        LinearTile::Wide { .. } => segments.iter().all(|s| s.format.is_uniform()),
+        LinearTile::Wide { .. } => segments.iter().all(|s| s.format.is_wide_by_blocks()),
         LinearTile::Column | LinearTile::Mma { .. } => false,
     }
 }
@@ -517,7 +517,7 @@ impl Segment<'_> {
 
     fn wide(&self, lanes: u32, splits: u32) -> Dispatch {
         let format = self.weights.format.name;
-        if self.weights.format.is_uniform() {
+        if self.weights.format.is_wide_by_blocks() {
             let kernel = format!("wide_{format}");
             let table = self.scratch.table();
             return self.decode(&kernel, &table, [splits, lanes], WIDE_THREADS);
@@ -665,7 +665,8 @@ mod tests {
 
     use super::*;
     use crate::float::{bf16_bits, bf16_round, bf16_to_f32, f16_bits};
-    use crate::quant::QuantFormat;
+    use crate::nvfp4::{Nvfp4Weights, dequantize_nvfp4, nvfp4_blocks};
+    use crate::quant::{NVFP4, QuantFormat};
     use crate::reference;
 
     /// Nine blocks, in splits that are not alike.
@@ -699,6 +700,56 @@ mod tests {
         (0..count).flat_map(block).collect()
     }
 
+    /// NVFP4 blocks of any code and any scale but the NaNs, some negative.
+    fn nvfp4(count: usize, seed: usize) -> Vec<u8> {
+        let byte = |at: usize| (share(seed + at) * 256.0) as u8;
+        let codes: Vec<u8> = (0..count * 128).map(byte).collect();
+        // Magnitudes of 2^-6 to 15, or the zero and the least of them.
+        let scale = |at: usize| match byte(at + codes.len()) {
+            few @ 0..8 => few & 1 | few << 6 & 0x80,
+            byte => (8 + byte % 72) | byte & 0x80,
+        };
+        let scales: Vec<u8> = (0..count * 16).map(scale).collect();
+        nvfp4_blocks(Nvfp4Weights {
+            codes: &codes,
+            scales: &scales,
+            tensor_scale: 0.003,
+        })
+        .unwrap()
+    }
+
+    /// What the wide tile takes a block of 256 at a time.
+    #[derive(Clone, Copy, Debug)]
+    enum Blocks {
+        UniformQ4K,
+        Nvfp4,
+    }
+
+    impl Blocks {
+        const ALL: [Self; 2] = [Self::UniformQ4K, Self::Nvfp4];
+
+        fn format(self) -> &'static QuantFormat {
+            match self {
+                Self::UniformQ4K => QuantFormat::of(TensorType::Q4_K).unwrap(),
+                Self::Nvfp4 => &NVFP4,
+            }
+        }
+
+        fn native(self, count: usize, seed: usize) -> Vec<u8> {
+            match self {
+                Self::UniformQ4K => uniform_blocks(count, seed),
+                Self::Nvfp4 => nvfp4(count, seed),
+            }
+        }
+
+        fn dense(self, native: &[u8]) -> Vec<f32> {
+            match self {
+                Self::UniformQ4K => dequantize_to_vec(TensorType::Q4_K, native).unwrap(),
+                Self::Nvfp4 => dequantize_nvfp4(native),
+            }
+        }
+    }
+
     struct Fixture {
         device: Device,
         ops: LinearOps,
@@ -710,12 +761,12 @@ mod tests {
     }
 
     impl Fixture {
-        fn new() -> Self {
+        fn new(blocks: Blocks) -> Self {
             let device = Device::new().unwrap();
-            let format = QuantFormat::of(TensorType::Q4_K).unwrap();
+            let format = blocks.format();
             let row_blocks = COLUMNS as usize / 256;
             let native =
-                SEGMENTS.map(|rows| uniform_blocks(rows as usize * row_blocks, rows as usize));
+                SEGMENTS.map(|rows| blocks.native(rows as usize * row_blocks, rows as usize));
             let planes = |(&rows, native): (&u32, &Vec<u8>)| {
                 let staged = native.len();
                 let native = native.chunks_exact(staged / rows as usize);
@@ -732,7 +783,7 @@ mod tests {
                     mode: RowMode::Independent,
                 },
                 weights,
-                dense: dequantize_to_vec(TensorType::Q4_K, &native.concat()).unwrap(),
+                dense: blocks.dense(&native.concat()),
                 input: values(MOST_ROWS * COLUMNS as usize, 1.0),
                 gates: values(MOST_ROWS * OUTPUTS, 4.0),
                 device,
@@ -814,42 +865,47 @@ mod tests {
     }
 
     #[test]
-    fn uniform_blocks_project_as_their_weights() {
-        let fixture = Fixture::new();
-        let want = reference::project(&fixture.input, &fixture.dense, COLUMNS as usize);
-        for rows in [1, 8, MOST_ROWS] {
-            let sums = fixture.project(TensorType::F32, false, 0, rows);
-            for (at, (&sum, &(value, magnitude))) in sums.iter().zip(&want).enumerate() {
-                let (row, output) = (at / OUTPUTS, at % OUTPUTS);
-                let error = (sum - value).abs();
-                assert!(
-                    error <= magnitude * SUM_ERROR,
-                    "{rows} rows: row {row}, output {output} is {sum}, wanted {value}"
-                );
-            }
-            let rounded: Vec<f32> = sums.iter().map(|&sum| bf16_round(sum)).collect();
-            assert!(fixture.project(TensorType::BF16, false, 0, rows) == rounded);
-            let gated = fixture.project(TensorType::BF16, true, 0, rows);
-            for ((&got, &value), &gate) in gated.iter().zip(&rounded).zip(&fixture.gates) {
-                let want = value * gate / (1.0 + (-gate).exp());
-                // Rounded before the gate and after it.
-                assert!((got - want).abs() <= want.abs() / 64.0, "{got} for {want}");
+    fn blocks_project_as_their_weights() {
+        for blocks in Blocks::ALL {
+            let fixture = Fixture::new(blocks);
+            let want = reference::project(&fixture.input, &fixture.dense, COLUMNS as usize);
+            for rows in [1, 8, MOST_ROWS] {
+                let sums = fixture.project(TensorType::F32, false, 0, rows);
+                for (at, (&sum, &(value, magnitude))) in sums.iter().zip(&want).enumerate() {
+                    let (row, output) = (at / OUTPUTS, at % OUTPUTS);
+                    let error = (sum - value).abs();
+                    assert!(
+                        error <= magnitude * SUM_ERROR,
+                        "{blocks:?}, {rows} rows: row {row}, output {output} is {sum}, wanted {value}"
+                    );
+                }
+                let rounded: Vec<f32> = sums.iter().map(|&sum| bf16_round(sum)).collect();
+                assert!(fixture.project(TensorType::BF16, false, 0, rows) == rounded);
+                let gated = fixture.project(TensorType::BF16, true, 0, rows);
+                for ((&got, &value), &gate) in gated.iter().zip(&rounded).zip(&fixture.gates) {
+                    let want = value * gate / (1.0 + (-gate).exp());
+                    // Rounded before the gate and after it.
+                    assert!((got - want).abs() <= want.abs() / 64.0, "{got} for {want}");
+                }
             }
         }
     }
 
     #[test]
-    fn a_row_of_uniform_blocks_does_not_depend_on_the_others() {
-        let fixture = Fixture::new();
-        for (dtype, gated) in [
-            (TensorType::F32, false),
-            (TensorType::BF16, false),
-            (TensorType::BF16, true),
-        ] {
-            let all = fixture.project(dtype, gated, 0, MOST_ROWS);
-            for row in [0, 7, 8, MOST_ROWS - 1] {
-                let alone = fixture.project(dtype, gated, row, 1);
-                assert!(alone == all[row * OUTPUTS..][..OUTPUTS], "row {row}");
+    fn a_row_of_blocks_does_not_depend_on_the_others() {
+        for blocks in Blocks::ALL {
+            let fixture = Fixture::new(blocks);
+            for (dtype, gated) in [
+                (TensorType::F32, false),
+                (TensorType::BF16, false),
+                (TensorType::BF16, true),
+            ] {
+                let all = fixture.project(dtype, gated, 0, MOST_ROWS);
+                for row in [0, 7, 8, MOST_ROWS - 1] {
+                    let alone = fixture.project(dtype, gated, row, 1);
+                    let same = alone == all[row * OUTPUTS..][..OUTPUTS];
+                    assert!(same, "{blocks:?}, row {row}");
+                }
             }
         }
     }

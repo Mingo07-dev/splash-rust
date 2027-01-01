@@ -80,7 +80,7 @@ pub static NVFP4: QuantFormat = QuantFormat {
     meta_groups: 8,
     register: true,
     sums: false,
-    wide: false,
+    wide: true,
 };
 
 /// Q4_K whose blocks have one scale and one minimum for all their 256 weights,
@@ -149,6 +149,12 @@ impl QuantFormat {
     /// Whether the weights are [`UNIFORM_Q4_K`].
     pub fn is_uniform(&self) -> bool {
         *self == UNIFORM_Q4_K
+    }
+
+    /// Whether the wide tile reads the format a block of 256 weights at a time,
+    /// from the register tile's bindings.
+    pub fn is_wide_by_blocks(&self) -> bool {
+        self.is_uniform() || *self == NVFP4
     }
 
     /// Whether the weights are affine groups, whose tiles split K by a law of

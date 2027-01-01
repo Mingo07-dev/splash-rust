@@ -127,7 +127,7 @@ pub fn linear_tile(
             // NemoChonk's 3072 inputs too are split as on the register tile,
             // whose bits they keep.
             let odd = !inputs.is_multiple_of(WIDE_LEAST);
-            let splits = if odd || formats.iter().all(|f| f.is_uniform()) {
+            let splits = if odd || formats.iter().all(|f| f.is_wide_by_blocks()) {
                 splits(&REGISTER_TIERS)
             } else {
                 wide_splits(formats, outputs)
@@ -151,13 +151,13 @@ pub fn linear_tile(
 }
 
 /// Whether the wide tile takes the projection: it is the fastest where both
-/// sides are long. Uniform blocks are split whole, whatever their number; the
+/// sides are long. Blocks of 256 are split whole, whatever their number; the
 /// other formats evenly.
 fn takes_wide(formats: &[&QuantFormat], outputs: u32, inputs: u32) -> bool {
-    let whole = if formats.iter().all(|f| f.is_uniform()) {
+    let whole = if formats.iter().all(|f| f.is_wide_by_blocks()) {
         formats.iter().all(|f| f.register_takes(inputs))
     } else {
-        inputs.is_multiple_of(WIDE_UNIT) && !formats.iter().any(|f| f.is_uniform())
+        inputs.is_multiple_of(WIDE_UNIT) && !formats.iter().any(|f| f.is_wide_by_blocks())
     };
     whole && formats.iter().all(|f| f.wide) && outputs >= WIDE_LEAST && inputs >= WIDE_LEAST
 }
@@ -238,7 +238,7 @@ fn affine_time(groups: u32, steps: u32, splits: u32, bits16: u32, cores: u32) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::quant::{AFFINE4, UNIFORM_Q4_K};
+    use crate::quant::{AFFINE4, NVFP4, UNIFORM_Q4_K};
     use splash_gguf::TensorType;
 
     fn tile(t: TensorType, rows: u32, n: u32, k: u32) -> Option<LinearTile> {
@@ -430,6 +430,17 @@ mod tests {
             let tile = linear_tile(RowMode::Independent, &[format], 1, n, k, 32);
             let wide = LinearTile::Wide { lanes: 1, splits };
             assert_eq!(tile, Some(wide), "{n} x {k}");
+        }
+    }
+
+    #[test]
+    fn nvfp4_takes_the_wide_tile_only_where_rows_are_independent() {
+        let tile = |mode, rows, n, k| linear_tile(mode, &[&NVFP4], rows, n, k, 24);
+        for (n, k, splits) in [(19_968, 6656, 4), (6656, 19_968, 8), (202_048, 6656, 1)] {
+            let wide = LinearTile::Wide { lanes: 1, splits };
+            assert_eq!(tile(RowMode::Independent, 8, n, k), Some(wide), "{n} x {k}");
+            let register = LinearTile::Register { lanes: 1, splits };
+            assert_eq!(tile(RowMode::Shared, 8, n, k), Some(register), "{n} x {k}");
         }
     }
 

@@ -8,7 +8,7 @@
   parts), ISTA-DASLab's NemoChonk Nano GSQ-RCO IQ3_XXS, whose tensors are of many types,
   and Meta's Muse Glimmer NVFP4 (a safetensors folder) with its NVFP4 draft.
 
-Known limits: on an M1, Muse Glimmer's NVFP4 is slower than its INT4 file (23 tok/s
+Known limits: on an M1, Muse Glimmer's NVFP4 is slower than its INT4 file (26.5 tok/s
 against 32 with a draft), and NemoChonk's GSQ-RCO a little slower than the LiberShift file
 (49 against 52).
 

@@ -34,7 +34,7 @@ prompts; "reference" is the engine each family is checked against, on the same p
 | Qwen4-35B-A3B (our Q8_0 mix) | 93 | 42 | 90 | 27 GB, 33 with pictures |
 | Qwen4-35B-A3B (UD-Q4_K_XL) | 95 | 44 | 92 | 27 GB |
 | Muse Glimmer 1.5 30B (INT4 as Q4_K) | 32 | 8.8 | 24.5 | 19 GB, 22 with pictures |
-| Muse Glimmer 1.5 30B (NVFP4) | 23 | 8.1 | 24.5, with the INT4 draft | 18 GB |
+| Muse Glimmer 1.5 30B (NVFP4) | 26.5 | 9.1 | 24.5, with the INT4 draft | 18 GB |
 | NemoChonk Nano 95B-A7B (LiberShift IQ3_XXS) | 52 | 32 | 31 (no draft) | 38 GiB at 128K tokens; 42 for the server with pictures |
 | NemoChonk Nano 95B-A7B (GSQ-RCO IQ3_XXS) | 49 | 29 | does not read it | 36 GiB at 128K tokens |
 
