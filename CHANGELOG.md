@@ -10,7 +10,8 @@
 
 Known limits: on an M1, Muse Glimmer's NVFP4 is slower than its INT4 file (26.5 tok/s
 against 32 with a draft), and NemoChonk's GSQ-RCO a little slower than the LiberShift file
-(49 against 52).
+(49 against 52). With Qwen4 a nearly black 16-bit grey picture reaches the model almost
+white, as in Splash's M1 fork.
 
 ## 0.1.0
 

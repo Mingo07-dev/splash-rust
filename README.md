@@ -43,6 +43,27 @@ prompts like real use (4K to 16K tokens: code, agents, documents, chat) Splash's
 1.9.1-m1.1 is still ahead with Qwen4, 92 tok/s against 89. Prompts of 8K tokens are read
 at about 750 tok/s with Qwen4 and 118 with Muse Glimmer.
 
+## Which model?
+
+Muse Glimmer (NVFP4) and NemoChonk (GSQ-RCO IQ3_XXS) as published, each with its draft,
+in our server, thinking, with the settings of its card, on the same M1 Max. One run each,
+on 1 January 2027.
+
+| | NemoChonk | Muse Glimmer |
+|---|---|---|
+| Coding problems | 24 of 24 | 24 of 24 |
+| Maths | 26 of 26 | 26 of 26 |
+| Tool calls | 20 of 20 | 19 of 20 |
+| Instructions in Italian | 9 of 10 | 10 of 10 |
+| Small projects worked on as an agent | 10 of 12 | 12 of 12 |
+| Time per project solved | 5 min 17 s | 10 min 15 s |
+| Memory of the server | 37 GiB | 21 GiB |
+
+Their answers are equal within noise: the first four sets are too easy to tell them
+apart, and 12 against 10 projects can be chance. NemoChonk was the faster one on every
+project, mostly because it writes twice as fast. So: NemoChonk if it fits in memory, Muse Glimmer if
+it does not. Qwen4 was not in this comparison; it writes the fastest.
+
 ## Requirements
 
 - An Apple silicon Mac with macOS 26.4 or later, and memory for the model (table above).
@@ -133,8 +154,12 @@ them at a clearer choice. NemoChonk's were compared with no other engine, as non
 - The server is meant for your own machine. It listens on loopback unless `--host` says
   otherwise, speaks plain HTTP, and slow clients can keep others out. `--api-key` asks
   clients for a key.
-- Answer quality was measured in full for Qwen4 only (coding, maths, tool calls: equal to
-  Splash's within noise), and in part, on fewer answers, for Muse Glimmer and NemoChonk.
+- Against the engine each family comes from, answer quality was measured in full for Qwen4
+  only (coding, maths, tool calls: equal within noise), and on fewer answers for Muse
+  Glimmer and NemoChonk.
+- No other engine here reads NemoChonk's GSQ-RCO file or Muse Glimmer's NVFP4 draft: the
+  first was checked layer by layer against a CPU reference, the second by its weights and
+  by the same greedy output with and without it.
 
 ## Help wanted
 
@@ -142,6 +167,9 @@ them at a clearer choice. NemoChonk's were compared with no other engine, as non
   how fast? The kernels are the ones chosen for M1 and M2.
 - **Speed**, above all Muse Glimmer without a draft, NemoChonk, and long prompts.
 - **Models**: which published files load, and new families.
+- **Maintainers.** New models and upstream versions come out every few days, more than one
+  person can follow. If you want to look after a part of this (a family, a generation of
+  Macs, the server), open an issue and say so.
 
 [CONTRIBUTING.md](CONTRIBUTING.md) says how to start.
 
