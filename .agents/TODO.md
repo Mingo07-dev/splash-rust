@@ -21,3 +21,4 @@ Missing or left-over work noticed by agents, outside the task they were doing.
 - [ ] 2026-12-29 — Glimmer's quality, seed 2, postponed: stopped at about 14 of 180 answers per server (about 11 h of GPU each left); `quality.py ask … --seeds 1 2` goes on from them, then `compare glimmer-ours glimmer-m1 --seeds 1 2`
 - [ ] 2026-12-29 — Glimmer, optional, postponed: spares beside the chain (6d, +3 to 6 % simulated); decoded pictures kept between turns; time to the first token after a picture measured again with the faster encoder and tile
 - [ ] 2026-12-29 — `splash serve`: a few slow clients can hold the 1 GiB for request bodies (503 for the others); left while it listens on loopback only
+- [ ] 2027-01-01 — Qwen4 pictures: a nearly black 16-bit grey picture is clipped to 96 % white before the model sees it, as splash-m1's preparation does and ours copies (`grey16` of the picture oracle): decide whether to part from upstream there
