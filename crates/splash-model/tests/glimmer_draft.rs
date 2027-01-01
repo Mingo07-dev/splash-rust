@@ -80,13 +80,14 @@ fn the_draft_proposes_upstreams_tokens() {
     let scratch = draft.scratch(device, MAX_PROMPT_ROWS).unwrap();
     let ids = ids_of("glimmer/long", STARTS[2] + 1);
     let width = draft.dims.captured_layers.len() * HIDDEN;
-    for start in STARTS {
-        let upstream = Upstream::read("glimmer/", start);
-        assert_eq!(upstream.captured.len(), start * width);
-        assert_eq!(upstream.anchor, ids[start]);
-        let captured = device.buffer_with(&upstream.captured).unwrap();
-        for (mode, bound) in [(RowMode::Independent, LOGIT_ERROR), (RowMode::Shared, 0.0)] {
-            draft.linear.mode = mode;
+    // Upstream's tiles first: theirs are the check that holds on any file.
+    for (mode, bound) in [(RowMode::Shared, 0.0), (RowMode::Independent, LOGIT_ERROR)] {
+        draft.linear.mode = mode;
+        for start in STARTS {
+            let upstream = Upstream::read("glimmer/", start);
+            assert_eq!(upstream.captured.len(), start * width);
+            assert_eq!(upstream.anchor, ids[start]);
+            let captured = device.buffer_with(&upstream.captured).unwrap();
             let (both, tokens) = ((&target, &draft), &ids[..start]);
             let proposed = propose(device, both, &captured, tokens, upstream.anchor, &scratch);
             let label = format!("after {start}, {mode:?}");

@@ -92,7 +92,10 @@ pub fn assert_agrees(label: &str, got: &Lattice, want: &Lattice, bound: f32) {
                 worst_edge = worst_edge.max(difference.abs());
             }
         }
-        assert_eq!(ours[0], theirs[0], "{label}: best of position {position}");
+        assert_eq!(
+            ours[0], theirs[0],
+            "{label}: best of position {position}, logits off by at most {worst} up to it"
+        );
     }
     println!(
         "{label}: {shared} of {} candidates shared, logits off by at most {worst}, \

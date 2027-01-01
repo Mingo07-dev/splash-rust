@@ -37,6 +37,14 @@ class FamilyTest(unittest.TestCase):
         self.assertEqual(chosen.directory, family.ROOT / "testdata" / "oracle" / "glimmer")
         self.assertIn("paperniuk-splash-1.9.1-m1.1", chosen.tool.parts)
 
+    def test_another_qwen4_is_served_by_one_release_and_checked_by_the_other(self) -> None:
+        chosen = family.resolve(_arguments("--family", "qwen4"))
+        self.assertEqual(chosen.directory, family.ROOT / "testdata" / "oracle" / "qwen4")
+        self.assertIn("paperniuk-splash-1.8.2-m1", chosen.tool.parts)
+        self.assertEqual(chosen.metallib, family.FAMILIES["m6"].metallib)
+        with mock.patch.object(family, "_variable", lambda name: Path("/r")):
+            self.assertEqual(chosen.data, family.FAMILIES["glimmer"].data)
+
     def test_a_model_draws_among_as_many_tokens_as_it_was_made_for(self) -> None:
         self.assertEqual([family.FAMILIES[name].top_k for name in ("m6", "glimmer", "nemochonk")], [20, 64, 0])
 
