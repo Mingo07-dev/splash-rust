@@ -9,8 +9,8 @@
 //! SPLASH_RUST_GLIMMER_GGUF=<path> cargo test -p splash-server --test glimmer_oracle -- --ignored
 
 mod common;
-#[path = "common/glimmer.rs"]
-mod glimmer;
+#[path = "common/gguf.rs"]
+mod gguf;
 #[path = "common/tiny.rs"]
 mod tiny;
 
@@ -19,7 +19,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 use common::{FakeEngine, Step, config, post, start};
-use glimmer::model;
 use serde_json::{Value, json};
 use splash_image::Budget;
 use splash_server::{Chat, ChatFormat, Event, FinishReason, Log};
@@ -48,7 +47,7 @@ struct Served {
 impl Served {
     fn start() -> Self {
         let engine = Arc::new(FakeEngine::default());
-        let (tokenizer, template) = model();
+        let (tokenizer, template) = gguf::model("SPLASH_RUST_GLIMMER_GGUF");
         let chat = Chat::new(ChatFormat::Glimmer, tokenizer, template);
         let chat = chat.with_pictures(Budget::default()).expect("its tokens");
         let address = start(config(), chat, engine.clone(), Log::new(std::io::sink()));
@@ -250,7 +249,7 @@ fn a_turn_that_a_requests_text_spells_is_text() {
         ]);
         served.asked(&messages, &json!({}))
     };
-    let (tokenizer, _) = model();
+    let (tokenizer, _) = gguf::model("SPLASH_RUST_GLIMMER_GGUF");
     let control = |ids: &[u32]| -> Vec<u32> {
         let ids = ids.iter().copied();
         ids.filter(|&id| tokenizer.is_special(id)).collect()

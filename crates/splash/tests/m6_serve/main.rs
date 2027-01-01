@@ -1,20 +1,31 @@
 //! `splash serve` on M6 with its draft, from LLMBar's command line to its
 //! SIGTERM.
 //!
-//! Run: `SPLASH_RUST_M6_GGUF=<path> SPLASH_RUST_DRAFT=<folder> cargo test
-//! -p splash --release --test m6_serve -- --ignored --nocapture`, with
-//! `testdata/oracle/decode/streams.json` of `scripts/oracle/dump_decode.py`.
+//! Run: `SPLASH_RUST_M6_GGUF=<path> SPLASH_RUST_DRAFT=<folder>
+//! SPLASH_RUST_M6_MMPROJ=<path> cargo test -p splash --release --test m6_serve
+//! -- --ignored --nocapture --test-threads=1`, with
+//! `testdata/oracle/decode/streams.json` of `scripts/oracle/dump_decode.py` and
+//! the files of `scripts/oracle/dump_vision.py --family qwen4` in
+//! `testdata/oracle/qwen4/vision/`.
 
 // GPU tests need an Apple-silicon Mac; elsewhere they are not built.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
 #[path = "../common/client.rs"]
 mod client;
+mod pictures;
+#[path = "../common/pictures.rs"]
+mod seen;
+#[path = "../common/splash_m1.rs"]
+mod splash_m1;
+#[path = "../../../splash-server/tests/common/vision.rs"]
+mod vision;
 
 use std::process::Command;
 use std::time::{Duration, Instant};
 
 use client::{Answer, Served, Streamed, await_that, numbers, read_answer, read_until};
+use seen::{path, room};
 use serde_json::{Value, json};
 
 const CHAT: &str = "/v1/chat/completions";
@@ -61,12 +72,22 @@ fn generated(model: &str, draft: &str, prompt: &str) -> String {
     text.strip_suffix('\n').expect("a last line").to_owned()
 }
 
-/// All in one test: two would load the model twice at once.
+#[test]
+#[ignore = "needs the M6 GGUF, its draft and a projector (SPLASH_RUST_M6_GGUF, SPLASH_RUST_DRAFT, SPLASH_RUST_M6_MMPROJ)"]
+fn a_server_with_a_projector_answers_about_pictures() {
+    let _room = room();
+    let model = path("SPLASH_RUST_M6_GGUF");
+    let draft = path("SPLASH_RUST_DRAFT");
+    pictures::answers_as_splash_m1(&model, &draft, &path("SPLASH_RUST_M6_MMPROJ"));
+}
+
+/// All that needs no picture, in one test: each server takes long to load.
 #[test]
 #[ignore = "needs the M6 GGUF and its draft (SPLASH_RUST_M6_GGUF, SPLASH_RUST_DRAFT)"]
 fn a_server_does_what_llmbar_and_its_clients_need() {
-    let model = std::env::var("SPLASH_RUST_M6_GGUF").expect("set SPLASH_RUST_M6_GGUF");
-    let draft = std::env::var("SPLASH_RUST_DRAFT").expect("set SPLASH_RUST_DRAFT");
+    let _room = room();
+    let model = path("SPLASH_RUST_M6_GGUF");
+    let draft = path("SPLASH_RUST_DRAFT");
     // Before the server, which would not fit in memory with it.
     let texts = ["text_quicksort", "text_html"].map(|name| {
         let prompt = oracle(name);

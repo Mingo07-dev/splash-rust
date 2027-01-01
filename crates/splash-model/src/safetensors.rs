@@ -1,8 +1,10 @@
-//! Tensors of a safetensors file, the format drafts come in.
+//! Tensors of safetensors files, the format drafts and some
+//! models come in.
 
-use std::collections::HashMap;
-use std::fs::File;
-use std::path::Path;
+use std::collections::{BTreeSet, HashMap};
+use std::fs::{self, File};
+use std::ops::Range;
+use std::path::{Component, Path};
 
 use memmap2::Mmap;
 use serde_json::Value;
@@ -12,18 +14,19 @@ use crate::{ModelError, Result};
 /// Bytes of the header's length, before the header.
 const LENGTH_BYTES: usize = 8;
 
-/// The types a draft's tensors are stored in.
+/// The types their tensors are stored in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dtype {
     F32,
     F16,
     Bf16,
     U8,
+    F8E4M3,
 }
 
 impl Dtype {
     fn of(name: &str) -> Option<Self> {
-        let all = [Self::F32, Self::F16, Self::Bf16, Self::U8];
+        let all = [Self::F32, Self::F16, Self::Bf16, Self::U8, Self::F8E4M3];
         all.into_iter().find(|dtype| dtype.name() == name)
     }
 
@@ -33,6 +36,7 @@ impl Dtype {
             Self::F16 => "F16",
             Self::Bf16 => "BF16",
             Self::U8 => "U8",
+            Self::F8E4M3 => "F8_E4M3",
         }
     }
 
@@ -40,7 +44,7 @@ impl Dtype {
         match self {
             Self::F32 => 4,
             Self::F16 | Self::Bf16 => 2,
-            Self::U8 => 1,
+            Self::U8 | Self::F8E4M3 => 1,
         }
     }
 }
@@ -50,9 +54,8 @@ impl Dtype {
 struct Entry {
     dtype: Dtype,
     shape: Vec<usize>,
-    /// Counted from the end of the header.
-    start: usize,
-    end: usize,
+    /// Its place in the file.
+    bytes: Range<usize>,
 }
 
 /// A tensor as stored, little-endian, row after row.
@@ -63,29 +66,49 @@ pub struct StoredTensor<'a> {
     pub bytes: &'a [u8],
 }
 
-/// A mapped safetensors file.
-pub struct SafetensorsFile {
-    map: Mmap,
-    data: usize,
-    tensors: HashMap<String, Entry>,
+/// The mapped safetensors files of a model.
+pub struct Safetensors {
+    files: Vec<Mmap>,
+    /// Each with the file it is in.
+    tensors: HashMap<String, (usize, Entry)>,
 }
 
-impl SafetensorsFile {
-    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        let path = path.as_ref();
-        let unreadable =
-            |error| ModelError::Safetensors(format!("cannot read {}: {error}", path.display()));
-        let file = File::open(path).map_err(unreadable)?;
-        // SAFETY: the file is only read; as with the GGUF, whoever changes a
-        // model file under a running engine changes what it reads.
-        let map = unsafe { Mmap::map(&file) }.map_err(unreadable)?;
-        let (data, tensors) = parse(&map)?;
-        Ok(Self { map, data, tensors })
+impl Safetensors {
+    /// The weights in `folder`: `model.safetensors`, or the files its index
+    /// names.
+    pub fn open(folder: &Path) -> Result<Self> {
+        let index = folder.join(INDEX);
+        let names = if index.exists() {
+            let text = fs::read_to_string(&index).map_err(|error| unreadable(&index, &error))?;
+            indexed_files(&text)?
+        } else {
+            BTreeSet::from(["model.safetensors".to_owned()])
+        };
+        let mut all = Self {
+            files: Vec::new(),
+            tensors: HashMap::new(),
+        };
+        for name in names {
+            let path = folder.join(name);
+            let file = File::open(&path).map_err(|error| unreadable(&path, &error))?;
+            // SAFETY: the file is only read; as with the GGUF, whoever changes a
+            // model file under a running engine changes what it reads.
+            let map = unsafe { Mmap::map(&file) }.map_err(|error| unreadable(&path, &error))?;
+            for (name, entry) in parse(&map)? {
+                if all.tensors.contains_key(&name) {
+                    let twice = format!("tensor {name} is in two files");
+                    return Err(ModelError::Safetensors(twice));
+                }
+                all.tensors.insert(name, (all.files.len(), entry));
+            }
+            all.files.push(map);
+        }
+        Ok(all)
     }
 
     /// The tensor of that name, whose shape must be `shape`.
     pub fn tensor(&self, name: &str, shape: &[usize]) -> Result<StoredTensor<'_>> {
-        let entry = self
+        let (file, entry) = self
             .tensors
             .get(name)
             .ok_or_else(|| ModelError::MissingTensor(name.to_owned()))?;
@@ -99,13 +122,62 @@ impl SafetensorsFile {
         Ok(StoredTensor {
             dtype: entry.dtype,
             shape: &entry.shape,
-            bytes: &self.map[self.data + entry.start..self.data + entry.end],
+            bytes: &self.files[*file][entry.bytes.clone()],
         })
+    }
+
+    /// The bytes of the tensor of that name, whose type and shape must be these.
+    pub fn bytes(&self, name: &str, shape: &[u32], dtype: Dtype) -> Result<&[u8]> {
+        let shape: Vec<usize> = shape.iter().map(|&n| n as usize).collect();
+        let tensor = self.tensor(name, &shape)?;
+        if tensor.dtype != dtype {
+            return Err(ModelError::TensorType {
+                name: name.to_owned(),
+                dtype: tensor.dtype.name(),
+                wanted: dtype.name(),
+            });
+        }
+        Ok(tensor.bytes)
+    }
+
+    /// The one F32 number of that name.
+    pub fn number(&self, name: &str) -> Result<f32> {
+        let bytes = self
+            .bytes(name, &[], Dtype::F32)
+            .or_else(|_| self.bytes(name, &[1], Dtype::F32))?;
+        let bytes = bytes.try_into().expect("an F32 has four bytes");
+        Ok(f32::from_le_bytes(bytes))
     }
 }
 
-/// Where the tensors' bytes start in the file, and every tensor.
-fn parse(file: &[u8]) -> Result<(usize, HashMap<String, Entry>)> {
+/// Lists the files of weights that one does not hold.
+const INDEX: &str = "model.safetensors.index.json";
+
+fn unreadable(path: &Path, error: &std::io::Error) -> ModelError {
+    ModelError::Safetensors(format!("cannot read {}: {error}", path.display()))
+}
+
+/// The files an index names, all beside it.
+fn indexed_files(index: &str) -> Result<BTreeSet<String>> {
+    let bad = |what: String| ModelError::Safetensors(format!("{INDEX}: {what}"));
+    let index: Value = serde_json::from_str(index).map_err(|error| bad(error.to_string()))?;
+    let files = index["weight_map"].as_object();
+    let files = files.ok_or_else(|| bad("no weight_map".to_owned()))?;
+    let plain = |file: &Value| {
+        let name = file.as_str()?;
+        let mut parts = Path::new(name).components();
+        let one = matches!(
+            (parts.next(), parts.next()),
+            (Some(Component::Normal(_)), None)
+        );
+        one.then(|| name.to_owned())
+    };
+    let named = |file| plain(file).ok_or_else(|| bad(format!("{file} is not a file beside it")));
+    files.values().map(named).collect()
+}
+
+/// Every tensor of a file.
+fn parse(file: &[u8]) -> Result<HashMap<String, Entry>> {
     let bad = |what: &str| ModelError::Safetensors(what.to_owned());
     let length = file
         .first_chunk::<LENGTH_BYTES>()
@@ -117,21 +189,20 @@ fn parse(file: &[u8]) -> Result<(usize, HashMap<String, Entry>)> {
         .ok_or_else(|| bad("the header does not fit in the file"))?;
     let header: HashMap<String, Value> = serde_json::from_slice(&file[LENGTH_BYTES..data])
         .map_err(|error| bad(&format!("the header is not a JSON object: {error}")))?;
-    let tensors = header
+    header
         .into_iter()
         .filter(|(name, _)| name != "__metadata__")
         .map(|(name, fields)| {
-            let entry = entry(&fields, file.len() - data)
+            let entry = entry(&fields, data..file.len())
                 .ok_or_else(|| bad(&format!("tensor {name} is malformed: {fields}")))?;
             Ok((name, entry))
         })
-        .collect::<Result<_>>()?;
-    Ok((data, tensors))
+        .collect()
 }
 
-/// The tensor of a header's `fields`, if its bytes are among the `stored` ones
-/// and as many as its shape takes.
-fn entry(fields: &Value, stored: usize) -> Option<Entry> {
+/// The tensor of a header's `fields`, if its bytes are among those `stored`
+/// after the header and as many as its shape takes.
+fn entry(fields: &Value, stored: Range<usize>) -> Option<Entry> {
     let dtype = Dtype::of(fields["dtype"].as_str()?)?;
     let sizes = |field: &str| -> Option<Vec<usize>> {
         let sizes = fields[field].as_array()?.iter();
@@ -144,12 +215,11 @@ fn entry(fields: &Value, stored: usize) -> Option<Entry> {
     let bytes = shape
         .iter()
         .try_fold(dtype.bytes(), |all, &n| all.checked_mul(n))?;
-    let fits = end <= stored && end.checked_sub(start) == Some(bytes);
+    let fits = end <= stored.len() && end.checked_sub(start) == Some(bytes);
     fits.then_some(Entry {
         dtype,
         shape,
-        start,
-        end,
+        bytes: stored.start + start..stored.start + end,
     })
 }
 
@@ -162,7 +232,7 @@ mod tests {
         [&length, header.as_bytes(), data].concat()
     }
 
-    fn one(fields: &str) -> Result<(usize, HashMap<String, Entry>)> {
+    fn one(fields: &str) -> Result<HashMap<String, Entry>> {
         parse(&file(&format!(r#"{{"a": {fields}}}"#), &[0; 12]))
     }
 
@@ -172,14 +242,13 @@ mod tests {
             "norm": {"dtype": "BF16", "shape": [2], "data_offsets": [0, 4]},
             "codes": {"dtype": "U8", "shape": [3, 1], "data_offsets": [9, 12]},
             "fc": {"dtype": "F32", "shape": [2, 1], "data_offsets": [4, 12]}}"#;
-        let (data, tensors) = parse(&file(header, &[0; 12])).unwrap();
-        assert_eq!(data, LENGTH_BYTES + header.len());
+        let tensors = parse(&file(header, &[0; 12])).unwrap();
         assert_eq!(tensors.len(), 3);
+        let data = LENGTH_BYTES + header.len();
         let want = Entry {
             dtype: Dtype::F32,
             shape: vec![2, 1],
-            start: 4,
-            end: 12,
+            bytes: data + 4..data + 12,
         };
         assert_eq!(tensors["fc"], want);
         assert_eq!(tensors["norm"].dtype, Dtype::Bf16);
@@ -201,6 +270,20 @@ mod tests {
         ] {
             assert!(one(fields).is_err(), "{fields}");
         }
+    }
+
+    #[test]
+    fn an_index_names_files_beside_it() {
+        let index = |file: &str| {
+            let map = format!(r#"{{"a": "m-1.safetensors", "b": "{file}", "c": "{file}"}}"#);
+            indexed_files(&format!(r#"{{"weight_map": {map}}}"#))
+        };
+        let want = ["m-1.safetensors", "m-2.safetensors"].map(str::to_owned);
+        assert_eq!(index("m-2.safetensors").unwrap(), BTreeSet::from(want));
+        for file in ["", ".", "..", "../m", "/m", "a/m"] {
+            assert!(index(file).is_err(), "{file}");
+        }
+        assert!(indexed_files("{}").is_err());
     }
 
     #[test]

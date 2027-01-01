@@ -34,7 +34,7 @@ fn a_cycles_time_by_kernel() {
     let folder = std::env::var("SPLASH_RUST_GLIMMER_DRAFT").expect("set SPLASH_RUST_GLIMMER_DRAFT");
     let mut model = Model::load(device, &glimmer.file).unwrap();
     model.mode = RowMode::Independent;
-    let draft = Draft::load(device, &PathBuf::from(folder), &glimmer.file, &model).unwrap();
+    let draft = Draft::with_heads(device, &PathBuf::from(folder), &model, Vec::new()).unwrap();
     let layers = &draft.dims.captured_layers;
     for start in STARTS {
         let ids = ids_of("glimmer/long", start + ROWS.len());

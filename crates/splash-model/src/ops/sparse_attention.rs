@@ -12,7 +12,7 @@ use splash_metal::{Buffer, CommandGraph, Device, PipelineKey, Size3, Storage};
 use super::{GROUP_THREADS, dispatch};
 use crate::nemochonk::Dimensions;
 use crate::nemochonk::kv::{KvLayer, KvStep};
-use crate::nemochonk::weights::{LayerNorm, SparseAttentionWeights};
+use crate::nemochonk::weights::{LayerNorm, SparseAttentionWeights, outputs};
 use crate::{ModelError, Result};
 
 /// Rows whose scores are in memory together.
@@ -176,7 +176,7 @@ pub fn store_keys(
         &StoreParams {
             rows: step.rows,
             first: step.first,
-            packed: weights.qkv.rows,
+            packed: outputs(&weights.qkv),
             head: dims.head,
             index: dims.indexer_head,
             epsilon: dims.layer_norm_epsilon,

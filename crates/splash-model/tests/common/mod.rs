@@ -6,6 +6,7 @@
 pub mod draft;
 pub mod glimmer;
 pub mod nemo;
+pub mod nvfp4;
 pub mod prefill;
 pub mod profile;
 pub mod rows;
@@ -196,8 +197,13 @@ pub fn project(
         .collect()
 }
 
-/// Where the scripts of `scripts/oracle` leave what they are asked for.
-pub const ORACLE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/oracle");
+/// Where the scripts of `scripts/oracle` leave what they are asked for: a
+/// folder of its own (`SPLASH_RUST_ORACLE`) for another file of a family than
+/// the usual one.
+pub fn oracle() -> String {
+    let usual = concat!(env!("CARGO_MANIFEST_DIR"), "/../../testdata/oracle");
+    std::env::var("SPLASH_RUST_ORACLE").unwrap_or_else(|_| usual.to_owned())
+}
 
 /// The first `count` ids of `scripts/oracle/dump_long.py`.
 pub fn oracle_ids(count: usize) -> Vec<u32> {
@@ -206,7 +212,7 @@ pub fn oracle_ids(count: usize) -> Vec<u32> {
 
 /// The first `count` ids of the long texts in the oracle's `set`.
 pub fn ids_of(set: &str, count: usize) -> Vec<u32> {
-    let path = format!("{ORACLE}/{set}/ids.u32");
+    let path = format!("{}/{set}/ids.u32", oracle());
     let bytes = std::fs::read(path).expect("the ids of dump_long.py");
     let ids = bytes.as_chunks().0.iter().take(count);
     ids.map(|&id| u32::from_le_bytes(id)).collect()

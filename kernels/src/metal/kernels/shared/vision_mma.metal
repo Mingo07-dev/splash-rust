@@ -1,5 +1,6 @@
-// splash-rust: copied unchanged from paperniuk/splash tag 1.9.1-m1.1
-// (353ce8f3), runtime/metal/kernels/shared/vision_mma.metal. Apache-2.0; see NOTICE.
+// splash-rust: from paperniuk/splash tag 1.9.1-m1.1 (353ce8f3), runtime/metal/kernels/shared/vision_mma.metal.
+// Apache-2.0; see NOTICE. Changes: an attention of heads of 128 values, whose queries and keys are fp32 and
+// whose staged keys fill the threadgroup memory without the bank spread.
 // Apple7/8 dense projections and attention on fp32 simdgroup matrices.
 // The bf16 operands widen exactly; the reduction order differs from MPP.
 
@@ -119,13 +120,15 @@ inline void gemm(device const bfloat *input, device const bfloat *weights,
 constexpr constant uint kRows = SPLASH_DENSE_ATTENTION_MMA_ROWS, kKeys = 32;
 constexpr constant uint kThreads = SPLASH_DENSE_ATTENTION_MMA_THREADS;
 static_assert(kThreads / 32 * 8 == kRows, "eight rows per simdgroup");
-template <uint kHeadDim>
-inline void attention(device const bfloat *queries, device const bfloat *keys,
+// The bank-spread rows of staged keys, but for heads whose keys and values fill the 32 KB alone.
+constexpr uint staged_key_stride(uint padded) { return padded < 128 ? padded + 4 : padded; }
+template <uint kHeadDim, typename QueryKey>
+inline void attention(device const QueryKey *queries, device const QueryKey *keys,
                       device const bfloat *values, device bfloat *output,
                       constant DenseAttentionParams &p, uint2 tg, uint sg, uint lane,
                       threadgroup float *stage_k, threadgroup float *stage_v) {
   constexpr uint kQkDim = splash_dense_attention_padded(kHeadDim);
-  constexpr uint kKeyStride = kQkDim + 4; // bank-spread rows
+  constexpr uint kKeyStride = staged_key_stride(kQkDim);
   // The two rows of a dimension PV takes are interleaved as one float2.
   constexpr uint kPairStride = 2 * kHeadDim;
   // Each staging run holds eight bf16 from one row. The host checks the
@@ -137,8 +140,8 @@ inline void attention(device const bfloat *queries, device const bfloat *keys,
   const uint fm = l.fm, fn = l.fn;
   const uint thread_index = sg * 32 + lane;
   const uint head = tg.y, row = tg.x * kRows + sg * 8 + fn;
-  device const bfloat *q = queries + ulong(head) * p.query_head_stride + ulong(row) * p.query_row_stride + fm;
-  device const bfloat *k = keys + ulong(head) * p.key_head_stride;
+  device const QueryKey *q = queries + ulong(head) * p.query_head_stride + ulong(row) * p.query_row_stride + fm;
+  device const QueryKey *k = keys + ulong(head) * p.key_head_stride;
   device const bfloat *v = values + ulong(head) * p.value_head_stride;
 
   // Q^T fragments: dimension 8 t + fm of rows (row, row + 1).
@@ -159,12 +162,16 @@ inline void attention(device const bfloat *queries, device const bfloat *keys,
     for (uint u = thread_index; u < kKeyRuns + kValuePairRuns; u += kThreads) {
       if (u < kKeyRuns) {
         const uint row = 8 * u / kQkDim, column = 8 * u % kQkDim;
-        const uint4 w = *reinterpret_cast<device const uint4 *>(k + ulong(base + row) * p.key_row_stride + column);
-        threadgroup float *dst = stage_k + row * kKeyStride + column;
-        *reinterpret_cast<threadgroup float4 *>(dst) =
-            float4(widen(w.xy, 0), widen(w.xy, 1), widen(w.xy, 2), widen(w.xy, 3));
-        *reinterpret_cast<threadgroup float4 *>(dst + 4) =
-            float4(widen(w.zw, 0), widen(w.zw, 1), widen(w.zw, 2), widen(w.zw, 3));
+        device const QueryKey *src = k + ulong(base + row) * p.key_row_stride + column;
+        threadgroup float4 *dst = reinterpret_cast<threadgroup float4 *>(stage_k + row * kKeyStride + column);
+        if constexpr (is_same_v<QueryKey, float>) {
+          dst[0] = *reinterpret_cast<device const float4 *>(src);
+          dst[1] = *reinterpret_cast<device const float4 *>(src + 4);
+        } else {
+          const uint4 w = *reinterpret_cast<device const uint4 *>(src);
+          dst[0] = float4(widen(w.xy, 0), widen(w.xy, 1), widen(w.xy, 2), widen(w.xy, 3));
+          dst[1] = float4(widen(w.zw, 0), widen(w.zw, 1), widen(w.zw, 2), widen(w.zw, 3));
+        }
       } else {
         const uint pair = 8 * (u - kKeyRuns) / kHeadDim, column = 8 * (u - kKeyRuns) % kHeadDim;
         device const bfloat *src = v + ulong(base + 2 * pair) * p.value_row_stride + column;
@@ -283,23 +290,28 @@ template [[host_name("dense_linear_mma_inkling_ffn_down_scaled_residual")]] kern
     dense_mma_scaled_residual<32, 256, 4096, 1024>;
 #undef DENSE_MMA_GEMM
 
-template <uint Dimensions>
-kernel void dense_attention_mma(device bfloat *queries [[buffer(0)]],
-                                 device bfloat *keys [[buffer(1)]],
+template <uint Dimensions, typename QueryKey>
+kernel void dense_attention_mma(device QueryKey *queries [[buffer(0)]],
+                                 device QueryKey *keys [[buffer(1)]],
                                  device bfloat *values [[buffer(2)]],
                                  device bfloat *output [[buffer(3)]],
                                  constant DenseAttentionParams &params [[buffer(4)]],
                                  uint2 tg [[threadgroup_position_in_grid]],
                                  uint sg [[simdgroup_index_in_threadgroup]],
                                  uint lane [[thread_index_in_simdgroup]]) {
-  alignas(16) threadgroup float stage_k[vision_mma::kKeys * (splash_dense_attention_padded(Dimensions) + 4)];
+  alignas(16) threadgroup float stage_k[vision_mma::kKeys *
+                                              vision_mma::staged_key_stride(
+                                                  splash_dense_attention_padded(Dimensions))];
   alignas(16) threadgroup float stage_v[vision_mma::kKeys * Dimensions];
-  vision_mma::attention<Dimensions>(queries, keys, values, output, params, tg, sg, lane, stage_k, stage_v);
+  vision_mma::attention<Dimensions, QueryKey>(queries, keys, values, output, params, tg, sg, lane, stage_k, stage_v);
 }
 
-using DenseAttentionKernel = void(device bfloat *, device bfloat *, device bfloat *, device bfloat *,
+template <typename QueryKey>
+using DenseAttentionKernel = void(device QueryKey *, device QueryKey *, device bfloat *, device bfloat *,
                                   constant DenseAttentionParams &, uint2, uint, uint);
-template [[host_name("dense_attention_mma_64")]] kernel DenseAttentionKernel dense_attention_mma<64>;
-template [[host_name("dense_attention_mma_72")]] kernel DenseAttentionKernel dense_attention_mma<72>;
+template [[host_name("dense_attention_mma_64")]] kernel DenseAttentionKernel<bfloat> dense_attention_mma<64, bfloat>;
+template [[host_name("dense_attention_mma_72")]] kernel DenseAttentionKernel<bfloat> dense_attention_mma<72, bfloat>;
 // Muse Glimmer's vision heads.
-template [[host_name("dense_attention_mma_96")]] kernel DenseAttentionKernel dense_attention_mma<96>;
+template [[host_name("dense_attention_mma_96")]] kernel DenseAttentionKernel<bfloat> dense_attention_mma<96, bfloat>;
+// NemoChonk's, of fp32 queries and keys.
+template [[host_name("dense_attention_mma_128")]] kernel DenseAttentionKernel<float> dense_attention_mma<128, float>;

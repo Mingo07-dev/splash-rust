@@ -3,48 +3,12 @@
 //! Block layouts follow ggml's `dequantize_row_*` (llama.cpp, MIT).
 
 use crate::error::{GgufError, Result};
+use crate::grids::{IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID};
 use crate::tensor_type::TensorType;
 
 /// Non-linear 4-bit quantisation values, ggml's `kvalues_iq4nl`.
 const KVALUES_IQ4NL: [i8; 16] = [
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
-];
-
-/// ggml's `iq3xxs_grid`: the magnitudes of four elements a word, the first one
-/// in the low byte.
-const IQ3XXS_GRID: [u32; 256] = [
-    0x04040404, 0x04040414, 0x04040424, 0x04040c0c, 0x04040c1c, 0x04040c3e, 0x04041404, 0x04041414,
-    0x04041c0c, 0x04042414, 0x04043e1c, 0x04043e2c, 0x040c040c, 0x040c041c, 0x040c0c04, 0x040c0c14,
-    0x040c140c, 0x040c142c, 0x040c1c04, 0x040c1c14, 0x040c240c, 0x040c2c24, 0x040c3e04, 0x04140404,
-    0x04140414, 0x04140424, 0x04140c0c, 0x04141404, 0x04141414, 0x04141c0c, 0x04141c1c, 0x04141c3e,
-    0x04142c0c, 0x04142c3e, 0x04143e2c, 0x041c040c, 0x041c043e, 0x041c0c04, 0x041c0c14, 0x041c142c,
-    0x041c3e04, 0x04240c1c, 0x04241c3e, 0x04242424, 0x04242c3e, 0x04243e1c, 0x04243e2c, 0x042c040c,
-    0x042c043e, 0x042c1c14, 0x042c2c14, 0x04341c2c, 0x04343424, 0x043e0c04, 0x043e0c24, 0x043e0c34,
-    0x043e241c, 0x043e340c, 0x0c04040c, 0x0c04041c, 0x0c040c04, 0x0c040c14, 0x0c04140c, 0x0c04141c,
-    0x0c041c04, 0x0c041c14, 0x0c041c24, 0x0c04243e, 0x0c042c04, 0x0c0c0404, 0x0c0c0414, 0x0c0c0c0c,
-    0x0c0c1404, 0x0c0c1414, 0x0c14040c, 0x0c14041c, 0x0c140c04, 0x0c140c14, 0x0c14140c, 0x0c141c04,
-    0x0c143e14, 0x0c1c0404, 0x0c1c0414, 0x0c1c1404, 0x0c1c1c0c, 0x0c1c2434, 0x0c1c3434, 0x0c24040c,
-    0x0c24042c, 0x0c242c04, 0x0c2c1404, 0x0c2c1424, 0x0c2c2434, 0x0c2c3e0c, 0x0c34042c, 0x0c3e1414,
-    0x0c3e2404, 0x14040404, 0x14040414, 0x14040c0c, 0x14040c1c, 0x14041404, 0x14041414, 0x14041434,
-    0x14041c0c, 0x14042414, 0x140c040c, 0x140c041c, 0x140c042c, 0x140c0c04, 0x140c0c14, 0x140c140c,
-    0x140c1c04, 0x140c341c, 0x140c343e, 0x140c3e04, 0x14140404, 0x14140414, 0x14140c0c, 0x14140c3e,
-    0x14141404, 0x14141414, 0x14141c3e, 0x14142404, 0x14142c2c, 0x141c040c, 0x141c0c04, 0x141c0c24,
-    0x141c3e04, 0x141c3e24, 0x14241c2c, 0x14242c1c, 0x142c041c, 0x142c143e, 0x142c240c, 0x142c3e24,
-    0x143e040c, 0x143e041c, 0x143e0c34, 0x143e242c, 0x1c04040c, 0x1c040c04, 0x1c040c14, 0x1c04140c,
-    0x1c04141c, 0x1c042c04, 0x1c04342c, 0x1c043e14, 0x1c0c0404, 0x1c0c0414, 0x1c0c1404, 0x1c0c1c0c,
-    0x1c0c2424, 0x1c0c2434, 0x1c14040c, 0x1c14041c, 0x1c140c04, 0x1c14142c, 0x1c142c14, 0x1c143e14,
-    0x1c1c0c0c, 0x1c1c1c1c, 0x1c241c04, 0x1c24243e, 0x1c243e14, 0x1c2c0404, 0x1c2c0434, 0x1c2c1414,
-    0x1c2c2c2c, 0x1c340c24, 0x1c341c34, 0x1c34341c, 0x1c3e1c1c, 0x1c3e3404, 0x24040424, 0x24040c3e,
-    0x24041c2c, 0x24041c3e, 0x24042c1c, 0x24042c3e, 0x240c3e24, 0x24141404, 0x24141c3e, 0x24142404,
-    0x24143404, 0x24143434, 0x241c043e, 0x241c242c, 0x24240424, 0x24242c0c, 0x24243424, 0x242c142c,
-    0x242c241c, 0x242c3e04, 0x243e042c, 0x243e0c04, 0x243e0c14, 0x243e1c04, 0x2c040c14, 0x2c04240c,
-    0x2c043e04, 0x2c0c0404, 0x2c0c0434, 0x2c0c1434, 0x2c0c2c2c, 0x2c140c24, 0x2c141c14, 0x2c143e14,
-    0x2c1c0414, 0x2c1c2c1c, 0x2c240c04, 0x2c24141c, 0x2c24143e, 0x2c243e14, 0x2c2c0414, 0x2c2c1c0c,
-    0x2c342c04, 0x2c3e1424, 0x2c3e2414, 0x34041424, 0x34042424, 0x34042434, 0x34043424, 0x340c140c,
-    0x340c340c, 0x34140c3e, 0x34143424, 0x341c1c04, 0x341c1c34, 0x34242424, 0x342c042c, 0x342c2c14,
-    0x34341c1c, 0x343e041c, 0x343e140c, 0x3e04041c, 0x3e04042c, 0x3e04043e, 0x3e040c04, 0x3e041c14,
-    0x3e042c14, 0x3e0c1434, 0x3e0c2404, 0x3e140c14, 0x3e14242c, 0x3e142c14, 0x3e1c0404, 0x3e1c0c2c,
-    0x3e1c1c1c, 0x3e1c3404, 0x3e24140c, 0x3e24240c, 0x3e2c0404, 0x3e2c0414, 0x3e2c1424, 0x3e341c04,
 ];
 
 /// Dequantises `bytes` of type `dtype` into `out`, one f32 per element.
@@ -129,8 +93,13 @@ fn block_layout(dtype: TensorType) -> Option<(usize, usize)> {
         | TensorType::BF16
         | TensorType::Q8_0
         | TensorType::Q4_1
+        | TensorType::IQ2_XXS
+        | TensorType::IQ2_XS
+        | TensorType::IQ2_S
         | TensorType::IQ3_XXS
+        | TensorType::IQ3_S
         | TensorType::IQ4_NL
+        | TensorType::IQ4_XS
         | TensorType::Q4_K
         | TensorType::Q5_K
         | TensorType::Q6_K => Some((dtype.block_size() as usize, dtype.type_size() as usize)),
@@ -148,8 +117,13 @@ fn dequant_block(dtype: TensorType, block: &[u8], y: &mut [f32]) -> Result<()> {
         TensorType::BF16 => dequant_bf16_block(block, y),
         TensorType::Q8_0 => dequant_q8_0_block(block, y),
         TensorType::Q4_1 => dequant_q4_1_block(block, y),
+        TensorType::IQ2_XXS => dequant_iq2_xxs_block(block, y),
+        TensorType::IQ2_XS => dequant_iq2_xs_block(block, y),
+        TensorType::IQ2_S => dequant_iq2_s_block(block, y),
         TensorType::IQ3_XXS => dequant_iq3_xxs_block(block, y),
+        TensorType::IQ3_S => dequant_iq3_s_block(block, y),
         TensorType::IQ4_NL => dequant_iq4_nl_block(block, y),
+        TensorType::IQ4_XS => dequant_iq4_xs_block(block, y),
         TensorType::Q4_K => dequant_q4_k_block(block, y),
         TensorType::Q5_K => dequant_q5_k_block(block, y),
         TensorType::Q6_K => dequant_q6_k_block(block, y),
@@ -188,9 +162,73 @@ fn dequant_q4_1_block(block: &[u8], y: &mut [f32]) {
 
 fn dequant_iq4_nl_block(block: &[u8], y: &mut [f32]) {
     let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
-    for (j, &q) in block[2..18].iter().enumerate() {
-        y[j] = d * (KVALUES_IQ4NL[(q & 0xF) as usize] as f32);
-        y[j + 16] = d * (KVALUES_IQ4NL[(q >> 4) as usize] as f32);
+    iq4_values(d, &block[2..18], y);
+}
+
+/// Groups of 32 elements as in IQ4_NL, whose scales have six bits: the high two
+/// of all eight in a word, then the low four, two a byte.
+fn dequant_iq4_xs_block(block: &[u8], y: &mut [f32]) {
+    let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+    let high = u16::from_le_bytes([block[2], block[3]]);
+    let groups = block[8..]
+        .as_chunks::<16>()
+        .0
+        .iter()
+        .zip(y.as_chunks_mut::<32>().0);
+    for (i, (codes, y)) in groups.enumerate() {
+        let scale = nibble(&block[4..8], i) + 16 * (high >> (2 * i) & 3) as u8;
+        iq4_values(d * (f32::from(scale) - 32.0), codes, y);
+    }
+}
+
+/// Thirty-two elements: the first half in the low bits of the `codes`.
+fn iq4_values(scale: f32, codes: &[u8], y: &mut [f32]) {
+    for (j, &q) in codes.iter().enumerate() {
+        y[j] = scale * f32::from(KVALUES_IQ4NL[usize::from(q & 0xF)]);
+        y[j + 16] = scale * f32::from(KVALUES_IQ4NL[usize::from(q >> 4)]);
+    }
+}
+
+/// For every 32 elements four grid indices of eight elements each, then a word:
+/// four sign indices of seven bits and a scale of four.
+fn dequant_iq2_xxs_block(block: &[u8], y: &mut [f32]) {
+    let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+    let groups = block[2..].as_chunks::<8>().0.iter();
+    for (group, y) in groups.zip(y.as_chunks_mut::<32>().0) {
+        let word = u32::from_le_bytes([group[4], group[5], group[6], group[7]]);
+        let scale = d * (0.5 + (word >> 28) as f32) * 0.25;
+        for (i, y) in y.as_chunks_mut().0.iter_mut().enumerate() {
+            let magnitudes = IQ2XXS_GRID[usize::from(group[i])].to_le_bytes();
+            signed(scale, magnitudes, signs_of(word >> (7 * i) & 0x7F), y);
+        }
+    }
+}
+
+/// For every eight elements a word, a grid index of nine bits and a sign index
+/// of seven; then the scales of every sixteen, two a byte.
+fn dequant_iq2_xs_block(block: &[u8], y: &mut [f32]) {
+    let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+    let (words, scales) = block[2..].split_at(64);
+    let eights = words.as_chunks().0.iter().zip(y.as_chunks_mut().0);
+    for (i, (word, y)) in eights.enumerate() {
+        let word = u16::from_le_bytes(*word);
+        let scale = d * (0.5 + f32::from(nibble(scales, i / 2))) * 0.25;
+        let magnitudes = IQ2XS_GRID[usize::from(word & 511)].to_le_bytes();
+        signed(scale, magnitudes, signs_of(u32::from(word >> 9)), y);
+    }
+}
+
+/// For every eight elements the low bits of a grid index, then their signs, then
+/// the index's two high bits; then the scales of every sixteen, two a byte.
+fn dequant_iq2_s_block(block: &[u8], y: &mut [f32]) {
+    let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+    let (low, rest) = block[2..].split_at(32);
+    let (signs, rest) = rest.split_at(32);
+    let (high, scales) = rest.split_at(8);
+    for (i, y) in y.as_chunks_mut().0.iter_mut().enumerate() {
+        let index = usize::from(low[i]) | usize::from(high[i / 4] >> (2 * (i % 4)) & 3) << 8;
+        let scale = d * (0.5 + f32::from(nibble(scales, i / 2))) * 0.25;
+        signed(scale, IQ2S_GRID[index].to_le_bytes(), signs[i].into(), y);
     }
 }
 
@@ -199,21 +237,53 @@ fn dequant_iq4_nl_block(block: &[u8], y: &mut [f32]) {
 fn dequant_iq3_xxs_block(block: &[u8], y: &mut [f32]) {
     let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
     let (grid, words) = block[2..].split_at(64);
-    let groups = grid.as_chunks::<8>().0.iter().zip(words.as_chunks().0);
-    for ((grid, word), y) in groups.zip(y.as_chunks_mut::<32>().0) {
-        let word = u32::from_le_bytes(*word);
+    let eights = grid.as_chunks::<2>().0.iter().zip(y.as_chunks_mut().0);
+    for (i, (grid, y)) in eights.enumerate() {
+        let word = u32::from_le_bytes(words.as_chunks().0[i / 4]);
         let scale = d * (0.5 + (word >> 28) as f32) * 0.5;
-        let eights = grid.as_chunks::<2>().0.iter().zip(y.as_chunks_mut::<8>().0);
-        for (eight, (grid, y)) in eights.enumerate() {
-            let signs = signs_of(word >> (7 * eight) & 0x7F);
-            let magnitudes = grid
-                .iter()
-                .flat_map(|&index| IQ3XXS_GRID[usize::from(index)].to_le_bytes());
-            for (j, (y, magnitude)) in y.iter_mut().zip(magnitudes).enumerate() {
-                let sign = if signs >> j & 1 == 1 { -1.0 } else { 1.0 };
-                *y = scale * f32::from(magnitude) * sign;
-            }
-        }
+        let halves = grid.map(|index| IQ3XXS_GRID[usize::from(index)]);
+        signed(
+            scale,
+            joined(halves),
+            signs_of(word >> (7 * (i % 4)) & 0x7F),
+            y,
+        );
+    }
+}
+
+/// The low bits of sixty-four grid indices of four elements each, then their
+/// ninth bits, the signs, and a scale for every 32 elements, two a byte.
+fn dequant_iq3_s_block(block: &[u8], y: &mut [f32]) {
+    let d = f16_to_f32(u16::from_le_bytes([block[0], block[1]]));
+    let (low, rest) = block[2..].split_at(64);
+    let (high, rest) = rest.split_at(8);
+    let (signs, scales) = rest.split_at(32);
+    for (i, y) in y.as_chunks_mut().0.iter_mut().enumerate() {
+        let scale = d * (1.0 + 2.0 * f32::from(nibble(scales, i / 4)));
+        let halves = [2 * i, 2 * i + 1].map(|at| {
+            let ninth = usize::from(high[at / 8] >> (at % 8) & 1) << 8;
+            IQ3S_GRID[usize::from(low[at]) | ninth]
+        });
+        signed(scale, joined(halves), signs[i].into(), y);
+    }
+}
+
+/// Four bits, the `index`-th of those that `bytes` hold two a byte.
+fn nibble(bytes: &[u8], index: usize) -> u8 {
+    bytes[index / 2] >> (4 * (index % 2)) & 0xF
+}
+
+/// The bytes of two grid entries, one after the other.
+fn joined([first, last]: [u32; 2]) -> [u8; 8] {
+    (u64::from(first) | u64::from(last) << 32).to_le_bytes()
+}
+
+/// Eight elements of these `magnitudes`, those whose bit of `signs` is set
+/// below zero.
+fn signed(scale: f32, magnitudes: [u8; 8], signs: u32, y: &mut [f32; 8]) {
+    for (j, (y, magnitude)) in y.iter_mut().zip(magnitudes).enumerate() {
+        let sign = if signs >> j & 1 == 1 { -1.0 } else { 1.0 };
+        *y = scale * f32::from(magnitude) * sign;
     }
 }
 
@@ -412,6 +482,32 @@ mod tests {
         assert_eq!(out[32..36], [4.0; 4]);
         let last = IQ3XXS_GRID[255].to_le_bytes().map(f32::from);
         assert_eq!(out[252..], last);
+    }
+
+    /// What gguf-py makes of a block of a scale of 4 and bytes that vary: its
+    /// first elements, the sum of all magnitudes and that of all elements by
+    /// their place.
+    #[test]
+    fn iq_blocks_match_gguf_py() {
+        #[rustfmt::skip]
+        let expected = [
+            (TensorType::IQ2_XXS, [-116.0, -116.0, -623.5, 116.0, -116.0, -362.5, -362.5, 116.0], 34081.0, -777607.0),
+            (TensorType::IQ2_XS, [-287.5, 92.0, 287.5, 92.0, 287.5, 287.5, 92.0, -92.0], 33982.0, 378175.5),
+            (TensorType::IQ2_S, [-87.5, -87.5, 28.0, -28.0, -150.5, -28.0, 28.0, 150.5], 46428.0, 64727.5),
+            (TensorType::IQ3_S, [-28.0, -28.0, 28.0, 252.0, -308.0, 196.0, -252.0, 140.0], 79480.0, 549904.0),
+            (TensorType::IQ4_XS, [-3500.0, 5300.0, -6500.0, 2500.0, -10400.0, 100.0, 11300.0, -2200.0], 913740.0, 10151208.0),
+        ];
+        for (dtype, first, magnitudes, by_place) in expected {
+            let varied = |i: usize| (i * 167 + 13) as u8;
+            let mut block: Vec<u8> = (0..dtype.type_size() as usize).map(varied).collect();
+            block[..2].copy_from_slice(&0x4400u16.to_le_bytes());
+            let out = dequantize_to_vec(dtype, &block).unwrap();
+            assert_eq!(out.len(), 256, "{dtype:?}");
+            assert_eq!(out[..8], first, "{dtype:?}");
+            assert_eq!(out.iter().map(|y| y.abs()).sum::<f32>(), magnitudes);
+            let places = out.iter().enumerate().map(|(i, y)| i as f32 * y);
+            assert_eq!(places.sum::<f32>(), by_place, "{dtype:?}");
+        }
     }
 
     #[test]

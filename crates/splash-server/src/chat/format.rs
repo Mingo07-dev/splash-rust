@@ -4,6 +4,8 @@
 //! install/families.py, server/chat_format.py and server/chat_templates.py
 //! (Apache-2.0; see NOTICE).
 
+use splash_image::Processor;
+
 use crate::engine::Sampling;
 use crate::output::Tag;
 
@@ -44,6 +46,19 @@ pub enum ChatFormat {
     NemoChonk,
 }
 
+/// How pictures are prepared for a family and stand in its prompt.
+pub(super) struct PictureFormat {
+    pub processor: Processor,
+    /// The token the template writes for a picture.
+    pub pad: &'static str,
+    /// The token before its pads, unless the template writes it.
+    pub before: Option<&'static str>,
+    /// The token after each row of its pads but the last, if any is.
+    pub row_break: Option<&'static str>,
+    /// The token after its pads, unless the template writes it.
+    pub after: Option<&'static str>,
+}
+
 impl ChatFormat {
     /// How tokens are drawn when a request does not say.
     pub fn default_sampling(self) -> Sampling {
@@ -71,11 +86,30 @@ impl ChatFormat {
         }
     }
 
-    /// The token before the pads of a picture, the pad, and the one after them.
-    pub(super) fn picture_tokens(self) -> Option<[&'static str; 3]> {
+    /// How it takes pictures, if it does.
+    pub(super) fn picture_format(self) -> Option<PictureFormat> {
         match self {
-            Self::Qwen4 | Self::NemoChonk => None,
-            Self::Glimmer => Some(["<|image_start|>", "<|patch|>", "<|image_end|>"]),
+            Self::Qwen4 => Some(PictureFormat {
+                processor: Processor::Qwen4,
+                pad: "<|image_pad|>",
+                before: None,
+                row_break: None,
+                after: None,
+            }),
+            Self::Glimmer => Some(PictureFormat {
+                processor: Processor::Glimmer,
+                pad: "<|patch|>",
+                before: Some("<|image_start|>"),
+                row_break: None,
+                after: Some("<|image_end|>"),
+            }),
+            Self::NemoChonk => Some(PictureFormat {
+                processor: Processor::NemoChonk,
+                pad: "[IMG]",
+                before: None,
+                row_break: Some("[IMG_BREAK]"),
+                after: Some("[IMG_END]"),
+            }),
         }
     }
 

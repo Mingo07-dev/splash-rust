@@ -7,6 +7,9 @@ pub(crate) const MAX_SOURCE_PIXELS: u64 = 32 * 1024 * 1024;
 /// The source pixels of a JPEG that upstream decodes reduced.
 pub(crate) const MAX_JPEG_SOURCE_PIXELS: u64 = 2 * MAX_SOURCE_PIXELS;
 
+/// The longer side of a picture over its shorter one, where a family has a limit.
+pub(crate) const MAX_ASPECT: u32 = 200;
+
 /// A refused picture. Its text is the one splash-m1 1.9.1-m1.1 answers with,
 /// which clients act on; it never holds bytes of the picture.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +29,8 @@ pub enum ImageError {
     JpegPixels {
         pixels: u64,
     },
+    /// A strip longer than a family takes, however few pixels it has.
+    AspectRatio,
     /// A strip whose single row of tokens exceeds the budget.
     TooNarrow {
         tokens: u32,
@@ -50,6 +55,9 @@ impl fmt::Display for ImageError {
                 "source image exceeds the pixel limit: {pixels} pixels > \
                  {MAX_JPEG_SOURCE_PIXELS} for a JPEG image"
             ),
+            Self::AspectRatio => {
+                write!(f, "absolute aspect ratio must be at most {MAX_ASPECT}")
+            }
             Self::TooNarrow { tokens } => write!(
                 f,
                 "image is too narrow: one row of 28-pixel tokens along it exceeds the limit \

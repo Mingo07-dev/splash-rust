@@ -6,6 +6,7 @@ use std::path::Path;
 use serde_json::Value;
 
 use crate::fractional::FRACTIONAL_GROUP;
+use crate::nvfp4::NVFP4_GROUP;
 use crate::ops::{
     CANDIDATES, CONV_GROUP, CONV_TAPS, DRAFT_HEAD, DRAFT_ROWS, DRAFT_WINDOW, DraftHeads,
     NormEpsilon, SELECTOR_RANK,
@@ -22,6 +23,8 @@ pub enum StoredProjections {
     Bf16,
     /// Meta's packed INT4 ([`crate::fractional`]).
     FractionalQ4,
+    /// NVFP4 of NVIDIA's Model Optimizer ([`crate::nvfp4`]).
+    Nvfp4,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -176,6 +179,11 @@ fn stored_projections(config: &Value) -> Result<StoredProjections> {
     let quantization = &config["quantization_config"];
     if quantization.is_null() {
         return Ok(StoredProjections::Bf16);
+    }
+    if quantization["quant_method"] == "modelopt" {
+        expect(quantization, "quant_algo", |v| v == "W4A16_NVFP4")?;
+        expect(quantization, "group_size", |v| *v == NVFP4_GROUP)?;
+        return Ok(StoredProjections::Nvfp4);
     }
     expect(quantization, "quant_method", |v| v == "fractional_q4")?;
     expect(quantization, "format", |v| v == "packed")?;
@@ -332,6 +340,26 @@ mod tests {
         );
         assert_eq!((dims.rope_theta, dims.norm_epsilon), (5e5, NormEpsilon::E5));
         assert!(!dims.causal && dims.projections == StoredProjections::FractionalQ4);
+    }
+
+    #[test]
+    fn model_optimizers_projections_are_nvfp4_of_float_activations() {
+        let stored = |algorithm: &str, group: u32| {
+            let quantization = json!({
+                "quant_method": "modelopt", "quant_algo": algorithm, "group_size": group,
+            });
+            let sizes = GLIMMER_30B.sizes();
+            changed(
+                glimmer_config(),
+                "/quantization_config",
+                quantization,
+                sizes,
+            )
+        };
+        let dims = stored("W4A16_NVFP4", 16).unwrap();
+        assert_eq!(dims.projections, StoredProjections::Nvfp4);
+        assert!(stored("W4A16_NVFP4", 32).is_err());
+        assert!(stored("NVFP4", 16).is_err());
     }
 
     #[test]

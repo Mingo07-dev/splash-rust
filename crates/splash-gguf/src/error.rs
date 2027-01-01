@@ -112,6 +112,9 @@ pub enum GgufError {
         /// Name of the tensor starting inside the previous one.
         second: String,
     },
+    /// The parts of a split file do not make one whole.
+    #[error("split GGUF: {0}")]
+    Split(String),
     /// An I/O error; `std::io::Error` is not comparable, so its text is kept.
     #[error("I/O error: {0}")]
     Io(String),

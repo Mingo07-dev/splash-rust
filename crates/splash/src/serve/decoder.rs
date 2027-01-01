@@ -5,7 +5,7 @@ use std::ops::ControlFlow;
 use splash_engine::decode::{Sequence, generate};
 use splash_engine::picture::Picture;
 use splash_model::target::TargetModel;
-use splash_model::vision::PatchGrid;
+use splash_model::vision::{PatchGrid, VisionTower};
 use splash_model::{ModelError, sampling};
 use splash_server::Sampling;
 
@@ -49,13 +49,13 @@ impl<M: TargetModel> Decoder for Sequence<'_, M> {
 
 /// Has the GPU take in the weights and build its programs, which would else
 /// keep the first client waiting for seconds: those of its pictures too, if it
-/// `sees` any.
+/// has a `tower` to see any.
 pub fn warm_up<M: TargetModel>(
     sequence: &mut Sequence<'_, M>,
-    sees: bool,
+    tower: Option<&VisionTower>,
 ) -> Result<(), ModelError> {
     let prompt: Vec<u32> = (0..WARM_UP).collect();
-    let pictures = sees.then(black).transpose()?.into_iter().collect();
+    let pictures = tower.map(black).transpose()?.into_iter().collect();
     sequence.resume_with_pictures(&prompt, pictures, sampling::Sampling::GREEDY, 0)?;
     let feed = |tokens: &[u32]| sequence.feed(tokens);
     generate(&prompt, WARM_UP as usize, &[], feed, |_| {
@@ -65,21 +65,26 @@ pub fn warm_up<M: TargetModel>(
 }
 
 /// A small picture for the first tokens of a prompt.
-fn black() -> Result<Picture, ModelError> {
-    let grid = PatchGrid::new(WARM_UP_PATCHES, WARM_UP_PATCHES)?;
+fn black(tower: &VisionTower) -> Result<Picture, ModelError> {
+    let grid = tower.grid(WARM_UP_PATCHES, WARM_UP_PATCHES)?;
     Ok(Picture {
         offset: 0,
         grid,
         digest: [0; 16],
-        pixels: vec![0; grid.pixel_bytes()],
+        pixels: vec![0; tower.pixel_bytes(grid)],
     })
 }
 
 fn of_the_engine(picture: splash_server::Picture) -> Result<Picture, ModelError> {
     let image = picture.image;
+    let grid = PatchGrid::new(image.grid.height, image.grid.width)?;
     Ok(Picture {
         offset: picture.offset,
-        grid: PatchGrid::new(image.grid.height, image.grid.width)?,
+        grid: if image.grid.breaks {
+            grid.with_breaks()
+        } else {
+            grid
+        },
         digest: image.digest,
         pixels: image.pixels,
     })

@@ -1,0 +1,61 @@
+name;email;city;amount;date
+  IVO RE ;IVO@EXAMPLE.NET;Roma;2.270,49;18/08/2026
+Lea Poli;lea@example.org;Torino;2242.45;2026-04-19
+Lea Poli;lea@example.org;Torino;1.248,18;2026-10-21
+  ADA NERI ;ADA@EXAMPLE.COM;Torino;1171.71;2026-03-10
+Lea Poli;not-an-address;Roma;1.664,17;02/10/2026
+Ivo Re;ivo@example.net;"Reggio; Emilia";1715.21;2026-10-24
+  BO LI ;BO@EXAMPLE.ORG;Torino;1.634,49;2026-09-01
+Ada Neri;ada@example.com;"Reggio; Emilia";94.46;2026-04-07
+Ada Neri;ada@example.com;Roma;2.040,76;15/06/2026
+  LEA POLI ;LEA@EXAMPLE.ORG;Torino;2209.37;2026-09-07
+Max Orsi;max@example.com;"Reggio; Emilia";772,10;2026-01-16
+Ada Neri;ada@example.com;Roma;1199.86;2026-05-21
+  LEA POLI ;LEA@EXAMPLE.ORG;"Reggio; Emilia";2.443,35;27/02/2026
+Eva Sala;eva.sala@example.com;"Reggio; Emilia";827.48;2026-04-25
+Eva Sala;eva.sala@example.com;Torino;78,99;2026-10-03
+  IVO RE ;;Torino;2220.26;2026-07-10
+Ada Neri;ada@example.com;Torino;2.222,17;22/01/2026
+Bo Li;bo@example.org;Roma;2431.18;2026-08-02
+  MAX ORSI ;MAX@EXAMPLE.COM;"Reggio; Emilia";1.042,82;2026-02-14
+Max Orsi;max@example.com;Roma;521.32;2026-11-25
+Eva Sala;eva.sala@example.com;Torino;229,44;10/06/2026
+  IVO RE ;IVO@EXAMPLE.NET;Torino;1988.15;2026-03-04
+Max Orsi;max@example.com;Roma;265,88;2026-01-01
+Ivo Re;ivo@example.net;Torino;466.77;2026-09-22
+  IVO RE ;IVO@EXAMPLE.NET;Torino;1.334,96;07/12/2026
+Ivo Re;ivo@example.net;Roma;1688.46;2026-02-13
+Ivo Re;;Roma;2,23;2026-10-09
+  ADA NERI ;ADA@EXAMPLE.COM;"Reggio; Emilia";553.36;2026-07-06
+Max Orsi;max@example.com;Torino;1.513,46;04/01/2026
+Bo Li;bo@example.org;"Reggio; Emilia";1158.47;2026-01-09
+  EVA SALA ;EVA.SALA@EXAMPLE.COM;Torino;2.177,55;2026-07-10
+Ada Neri;ada@example.com;"Reggio; Emilia";237.23;2026-10-07
+Bo Li;bo@example.org;Roma;41,65;20/06/2026
+  LEA POLI ;LEA@EXAMPLE.ORG;Roma;1189.05;2026-10-05
+Lea Poli;lea@example.org;Torino;356,82;2026-07-28
+Max Orsi;max@example.com;"Reggio; Emilia";405.05;2026-04-10
+  BO LI ;BO@EXAMPLE.ORG;"Reggio; Emilia";1.902,56;07/03/2026
+Max Orsi;not-an-address;Roma;516.34;2026-07-22
+Lea Poli;lea@example.org;Torino;206,77;2026-01-14
+  ADA NERI ;ADA@EXAMPLE.COM;Torino;102.44;2026-05-17
+Max Orsi;max@example.com;Roma;1.848,01;13/05/2026
+Lea Poli;lea@example.org;Torino;1288.12;2026-09-10
+  MAX ORSI ;MAX@EXAMPLE.COM;Roma;181,29;2026-04-05
+Lea Poli;lea@example.org;"Reggio; Emilia";1714.13;2026-10-28
+Ada Neri;ada@example.com;"Reggio; Emilia";735,57;07/04/2026
+  ADA NERI ;ADA@EXAMPLE.COM;Roma;182.28;2026-07-09
+Bo Li;bo@example.org;Roma;159,48;2026-03-02
+Eva Sala;eva.sala@example.com;Torino;1392.99;2026-03-19
+  EVA SALA ;;"Reggio; Emilia";2.336,54;15/06/2026
+Max Orsi;max@example.com;Torino;1812.99;2026-10-17
+Lea Poli;lea@example.org;Roma;92,96;2026-08-01
+  MAX ORSI ;MAX@EXAMPLE.COM;"Reggio; Emilia";818.37;2026-01-02
+Max Orsi;max@example.com;"Reggio; Emilia";197,17;16/02/2026
+Eva Sala;eva.sala@example.com;Torino;836.98;2026-02-05
+  IVO RE ;IVO@EXAMPLE.NET;Torino;1.432,55;2026-12-12
+Max Orsi;max@example.com;Roma;1933.39;2026-03-23
+Eva Sala;eva.sala@example.com;Torino;223,63;22/08/2026
+  IVO RE ;IVO@EXAMPLE.NET;Roma;2476.26;2026-01-26
+Lea Poli;lea@example.org;Roma;39,09;2026-11-20
+Ivo Re;not-an-address;Torino;33.62;2026-02-20

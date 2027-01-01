@@ -7,8 +7,9 @@ are first copied into this repository.
 ## llama.cpp (https://github.com/ggml-org/llama.cpp)
 
 The IQ4_NL values (`KVALUES_IQ4NL`, ggml's `kvalues_iq4nl` in
-`ggml/src/ggml-common.h`), the IQ3_XXS grid (`IQ3XXS_GRID`, its `iq3xxs_grid`)
-and the block layouts decoded in
+`ggml/src/ggml-common.h`), the grids of the IQ2 and IQ3 types in
+`crates/splash-gguf/src/grids.rs` (its `iq2xxs_grid`, `iq2xs_grid`,
+`iq2s_grid`, `iq3xxs_grid` and `iq3s_grid`) and the block layouts decoded in
 `crates/splash-gguf/src/dequant.rs` follow ggml's `dequantize_row_*`
 (`ggml/src/ggml-quants.c`).
 
@@ -20,6 +21,11 @@ IQ2 and IQ3 grids in `kernels/src/metal/abi/QuantTables.h` are ggml's
 (`ggml/src/ggml-common.h`), and the GGUF decoding in
 `kernels/src/metal/kernels/common/quant_formats.h` and the GGUF kernels built
 on it follow ggml's Metal `dequantize.h` and `mul_mm.metal`.
+
+NemoChonk's resize of a picture (`crates/splash-image/src/cubic.rs`) follows
+`resize_bicubic_opencv` of `tools/mtmd/mtmd-image.cpp` at `e805ea6e`, and its
+vision tower (`crates/splash-model/src/vision/nemochonk/`) the graph of
+`tools/mtmd/models/pixtral.cpp` there.
 
 ```text
 MIT License

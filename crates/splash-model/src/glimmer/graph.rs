@@ -5,17 +5,18 @@
 //! NOTICE). Changes: a prompt goes a lane at a time; the submission splits the
 //! graph.
 
-use splash_gguf::GgufFile;
 use splash_metal::{Buffer, CommandGraph, Device};
 
 use super::Dimensions;
 use super::kv::{KvStates, KvStep, LayerKind};
 use super::layer::{Layer, LayerScratch, Projection, Reader};
-use super::weights::{EmbeddingWeights, HeadWeights, LayerWeights, TokenRows, WeightLoader};
+use super::weights::{
+    EmbeddingWeights, HeadWeights, LayerWeights, Source, TokenRows, WeightLoader,
+};
 use crate::Result;
 use crate::ops::{
     Block, LinearOps, LogitFinish, MAX_BLOCK_ROWS, RowsAt, StreamRows, Target, copy_stream_rows,
-    embed_q4_k, embed_q4_k_f32, finish_logits, norm_tokens, replace_stream_rows,
+    embed_rows, embed_rows_f32, finish_logits, norm_tokens, replace_stream_rows,
 };
 use crate::scratch::Rows;
 use crate::selection::RowMode;
@@ -68,16 +69,17 @@ impl Scratch {
 }
 
 impl<'a> Model<'a> {
-    pub fn load(device: &Device, file: &'a GgufFile) -> Result<Self> {
-        let dims = Dimensions::from_metadata(&file.header().metadata)?;
-        let loader = WeightLoader::new(device, file, &dims);
+    pub fn load(device: &Device, source: impl Into<Source<'a>>) -> Result<Self> {
+        let source = source.into();
+        let dims = Dimensions::from_metadata(source.metadata())?;
+        let loader = WeightLoader::new(device, source, &dims);
         Ok(Self {
             layers: (0..dims.layers)
                 .map(|layer| loader.layer(layer))
                 .collect::<Result<_>>()?,
             head: loader.head()?,
             mode: RowMode::default(),
-            embedding: EmbeddingWeights::open(device, file, &dims)?,
+            embedding: EmbeddingWeights::open(device, source, &dims)?,
             cores: device.capabilities().gpu_cores,
             dims,
         })
@@ -124,14 +126,14 @@ impl<'a> Model<'a> {
     pub fn embed(&self, graph: &mut CommandGraph, step: &Step, scratch: &Scratch) -> Result<()> {
         let stream = scratch.layers.stream(&self.dims, step.block.rows());
         let tokens = &step.tokens;
-        embed_q4_k_f32(
+        let hidden = self.dims.hidden;
+        embed_rows_f32(
             graph,
             &tokens.places,
             &tokens.table,
             stream.buffer,
             stream.rows,
-            tokens.count,
-            self.dims.hidden,
+            hidden,
         );
         for picture in &step.pictures {
             self.embed_picture(graph, picture, stream.buffer);
@@ -165,20 +167,9 @@ impl<'a> Model<'a> {
         tokens: &[u32],
         output: &Buffer,
     ) -> Result<()> {
-        let TokenRows {
-            table,
-            places,
-            count,
-        } = &self.embedding.rows(device, tokens)?;
-        embed_q4_k(
-            graph,
-            places,
-            table,
-            output,
-            *count,
-            *count,
-            self.dims.hidden,
-        );
+        let TokenRows { table, places } = &self.embedding.rows(device, tokens)?;
+        let hidden = self.dims.hidden;
+        embed_rows(graph, places, table, output, table.count, hidden);
         Ok(())
     }
 

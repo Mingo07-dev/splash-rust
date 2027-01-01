@@ -6,7 +6,7 @@ Kept by people and agents together. One line per item; delete an item when it is
 
 Things the user asked to keep for later.
 
-- [ ] 2026-12-30 — CI: its first run failed on a test of `crates/splash/tests` that opens the GPU, and a hosted Mac's virtual GPU has no residency sets (`newResidencySet` fails); those tests moved to the job that may fail: push that and see that the run passes. Going on without residency where it is missing would let such GPUs run more of the tests
+- [ ] 2026-12-31 — CI passes since `e75581c`, but its `gpu` job stays red: a hosted Mac's virtual GPU has no residency sets (`newResidencySet` fails). Going on without residency where it is missing might let more of the tests run there
 - [ ] 2026-12-30 — M6's GGUF is a local mix, not published, so nobody else can run Qwen4 as we do: publish it or try a published file (a single GGUF, n-gram table in IQ4_NL)
 - [ ] 2026-12-20 — P10: evaluate faster M1 kernels and training-free activation sparsity (TEAL-like: calibrated per-tensor thresholds, sparse matvec skipping near-zero activations), one or both; they stack. Glimmer first (dense, bandwidth-bound: PR #186 got ~22 tok/s vs ~23 bound without draft)
 
@@ -21,3 +21,4 @@ Missing or left-over work noticed by agents, outside the task they were doing.
 - [ ] 2026-12-29 — Glimmer's quality, seed 2, postponed: stopped at about 14 of 180 answers per server (about 11 h of GPU each left); `quality.py ask … --seeds 1 2` goes on from them, then `compare glimmer-ours glimmer-m1 --seeds 1 2`
 - [ ] 2026-12-29 — Glimmer, optional, postponed: spares beside the chain (6d, +3 to 6 % simulated); decoded pictures kept between turns; time to the first token after a picture measured again with the faster encoder and tile
 - [ ] 2026-12-29 — `splash serve`: a few slow clients can hold the 1 GiB for request bodies (503 for the others); left while it listens on loopback only
+- [ ] 2027-01-01 — Qwen4 pictures: a nearly black 16-bit grey picture is clipped to 96 % white before the model sees it, as splash-m1's preparation does and ours copies (`grey16` of the picture oracle): decide whether to part from upstream there

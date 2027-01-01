@@ -33,7 +33,7 @@ fn find(cases: &[Case]) {
     let file = common::nemo();
     let device = Device::new().unwrap();
     let chat = Chat {
-        file: &file,
+        metadata: &file.header().metadata,
         set: "nemo/long",
         variables: json!({"reasoning_effort": "low"}),
         answer: "[THINK][/THINK]",

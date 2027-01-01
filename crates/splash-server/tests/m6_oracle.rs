@@ -6,15 +6,16 @@
 //! SPLASH_RUST_M6_GGUF=<path> cargo test -p splash-server --test m6_oracle -- --ignored
 
 mod common;
+#[path = "common/gguf.rs"]
+mod gguf;
 
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use common::{FakeEngine, config, post, start};
 use serde_json::{Value, json};
 use splash_server::{Chat, ChatFormat, Log};
-use splash_tokenizer::{ChatTemplate, Tokenizer};
 
 /// The reference file written by the oracle script.
 fn expected() -> Value {
@@ -29,17 +30,10 @@ fn expected() -> Value {
     serde_json::from_str(&text).expect("expected.json must be valid JSON")
 }
 
-/// The tokenizer and chat template of the GGUF file named by `SPLASH_RUST_M6_GGUF`.
+/// The chats of the model that `SPLASH_RUST_M6_GGUF` names.
 fn model() -> Chat {
-    let path = std::env::var_os("SPLASH_RUST_M6_GGUF")
-        .unwrap_or_else(|| panic!("SPLASH_RUST_M6_GGUF must point to a Qwen4 GGUF file"));
-    let file = splash_gguf::GgufFile::open(PathBuf::from(path)).expect("the GGUF file must open");
-    let metadata = &file.header().metadata;
-    Chat::new(
-        ChatFormat::Qwen4,
-        Tokenizer::from_metadata(metadata).expect("the metadata must build a tokenizer"),
-        ChatTemplate::from_metadata(metadata).expect("the template must compile"),
-    )
+    let (tokenizer, template) = gguf::model("SPLASH_RUST_M6_GGUF");
+    Chat::new(ChatFormat::Qwen4, tokenizer, template)
 }
 
 fn answer(address: SocketAddr, path: &str, body: &Value) -> Value {

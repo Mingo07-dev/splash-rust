@@ -7,6 +7,8 @@
 
 mod common;
 
+use std::collections::BTreeSet;
+
 use common::nemo::{HIDDEN, Nemo, rows_of};
 use common::{relative_error, sample, stored};
 use splash_metal::Buffer;
@@ -79,9 +81,9 @@ fn run(
     }
 }
 
-fn check_routes(nemo: &Nemo, hidden: &[f32], outcome: &Outcome) {
-    let router = nemo.tensor(LAYER, "ffn_gate_inp.weight", HIDDEN);
-    let bias = nemo.tensor(LAYER, "exp_probs_b.bias", EXPERTS);
+fn check_routes(nemo: &Nemo, layer: u32, hidden: &[f32], outcome: &Outcome) {
+    let router = nemo.tensor(layer, "ffn_gate_inp.weight", HIDDEN);
+    let bias = nemo.tensor(layer, "exp_probs_b.bias", EXPERTS);
     let scores = project(hidden, &router, HIDDEN);
     for (row, scores) in scores.chunks(EXPERTS).enumerate() {
         let scores: Vec<f32> = scores.iter().map(|s| s.0).collect();
@@ -95,9 +97,9 @@ fn check_routes(nemo: &Nemo, hidden: &[f32], outcome: &Outcome) {
     }
 }
 
-fn check_experts(nemo: &Nemo, latent: &[f32], outcome: &Outcome) -> f32 {
+fn check_experts(nemo: &Nemo, layer: u32, latent: &[f32], outcome: &Outcome) -> f32 {
     let part = |name: &str, columns: usize, rows: usize, expert: usize| {
-        let name = format!("blk.{LAYER}.{name}.weight");
+        let name = format!("blk.{layer}.{name}.weight");
         stored(
             &nemo.file,
             &name,
@@ -122,8 +124,8 @@ fn check_experts(nemo: &Nemo, latent: &[f32], outcome: &Outcome) -> f32 {
     worst
 }
 
-fn check_sums(nemo: &Nemo, outcome: &Outcome) -> f32 {
-    let norm = nemo.tensor(LAYER, "ffn_routed_norm.weight", LATENT);
+fn check_sums(nemo: &Nemo, layer: u32, outcome: &Outcome) -> f32 {
+    let norm = nemo.tensor(layer, "ffn_routed_norm.weight", LATENT);
     let rows = outcome.experts.chunks(TOP).zip(outcome.weights.chunks(TOP));
     let want: Vec<f32> = rows
         .flat_map(|(experts, weights)| {
@@ -139,24 +141,40 @@ fn check_sums(nemo: &Nemo, outcome: &Outcome) -> f32 {
     relative_error(&outcome.output, &want, LATENT)
 }
 
+/// Layers of experts whose types no layer before them has.
+fn layers_of_every_type(nemo: &Nemo) -> Vec<u32> {
+    let mut seen = BTreeSet::new();
+    let types = |layer: u32| {
+        let names = ["up", "down"].map(|part| format!("blk.{layer}.ffn_{part}_exps.weight"));
+        let types = names.map(|name| nemo.file.tensor(&name).map(|tensor| tensor.dtype.name()));
+        types[0].is_some().then_some(types)
+    };
+    (0..NEMO_95B.layers)
+        .filter(|&layer| types(layer).is_some_and(|types| seen.insert(types)))
+        .collect()
+}
+
 #[test]
 #[ignore = "needs the NemoChonk GGUF (SPLASH_RUST_NEMO_GGUF)"]
 fn every_row_count_takes_its_experts() {
     let nemo = Nemo::open();
-    let weights = experts_of(&nemo, LAYER);
     // Tiles of 8 rows up to 51 rows, of 32 after.
     let steps = [1, 3, 8, 51, 100];
     let scratch = LatentMoeScratch::new(&nemo.device, &NEMO_95B, 100).unwrap();
     let hidden = sample(100, HIDDEN, 1.0);
     let latent = sample(100, LATENT, 1.0);
-    for rows in steps {
-        let inputs = [&hidden[..rows * HIDDEN], &latent[..rows * LATENT]];
-        let outcome = run(&nemo, &weights, rows, inputs, &scratch);
-        check_routes(&nemo, inputs[0], &outcome);
-        let experts = check_experts(&nemo, inputs[1], &outcome);
-        let sums = check_sums(&nemo, &outcome);
-        println!("{rows} rows: experts {experts:e}, sums {sums:e}");
-        assert!(experts <= EXPERT_ERROR && sums <= 2.0 * ROW_ERROR);
+    for layer in layers_of_every_type(&nemo) {
+        let weights = experts_of(&nemo, layer);
+        let formats = [&weights.experts.up, &weights.experts.down].map(|part| part.format.name);
+        for rows in steps {
+            let inputs = [&hidden[..rows * HIDDEN], &latent[..rows * LATENT]];
+            let outcome = run(&nemo, &weights, rows, inputs, &scratch);
+            check_routes(&nemo, layer, inputs[0], &outcome);
+            let experts = check_experts(&nemo, layer, inputs[1], &outcome);
+            let sums = check_sums(&nemo, layer, &outcome);
+            println!("layer {layer} {formats:?}, {rows} rows: experts {experts:e}, sums {sums:e}");
+            assert!(experts <= EXPERT_ERROR && sums <= 2.0 * ROW_ERROR);
+        }
     }
 }
 

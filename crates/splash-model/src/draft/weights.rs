@@ -1,7 +1,6 @@
 //! Loads a draft's safetensors into GPU buffers: projections in 4 bits, rounded
-//! to affine groups or as they were packed, everything else in bf16 as stored.
+//! to affine groups or as they are stored, everything else in bf16 as stored.
 
-use std::ops::Range;
 use std::path::Path;
 
 use splash_gguf::TensorType;
@@ -9,17 +8,14 @@ use splash_metal::Device;
 
 use super::DraftDimensions;
 use super::dimensions::StoredProjections;
+use crate::Result;
 use crate::affine::quantize_affine4;
 use crate::fractional::{FRACTIONAL_GROUP, FractionalWeights, q4_k_blocks};
+use crate::nvfp4;
 use crate::ops::CONV_STAGES;
-use crate::planes::{Floats, MlpWeights, Planes};
-use crate::quant::{AFFINE4, QuantFormat, TILE_ROWS, UNIFORM_Q4_K};
-use crate::safetensors::{Dtype, SafetensorsFile};
-use crate::{ModelError, Result};
-
-/// Rows of a projection made at a time: the system's allocator keeps the memory
-/// of a whole one for the process after it is freed.
-const RUN: u32 = 8 * TILE_ROWS;
+use crate::planes::{Floats, MlpWeights, Planes, RowRange};
+use crate::quant::{AFFINE4, NVFP4, UNIFORM_Q4_K};
+use crate::safetensors::{Dtype, Safetensors};
 
 pub struct DraftWeights {
     /// Projects a row's captured target layers to one hidden row.
@@ -60,9 +56,9 @@ pub struct SelectorWeights {
 }
 
 impl DraftWeights {
-    /// The weights of `model.safetensors` in `folder`.
+    /// The weights in `folder`.
     pub fn load(device: &Device, folder: &Path, dims: &DraftDimensions) -> Result<Self> {
-        let file = SafetensorsFile::open(folder.join("model.safetensors"))?;
+        let file = Safetensors::open(folder)?;
         let loader = Loader {
             device,
             file: &file,
@@ -74,7 +70,7 @@ impl DraftWeights {
 
 struct Loader<'a> {
     device: &'a Device,
-    file: &'a SafetensorsFile,
+    file: &'a Safetensors,
     dims: &'a DraftDimensions,
 }
 
@@ -150,24 +146,31 @@ impl Loader<'_> {
         match self.dims.projections {
             StoredProjections::Bf16 => self.rounded(parts, columns),
             StoredProjections::FractionalQ4 => self.packed(parts, columns),
+            StoredProjections::Nvfp4 => {
+                Planes::of_runs(self.device, &NVFP4, &whole(parts), columns, |run| {
+                    nvfp4::module_blocks(self.file, run, columns)
+                })
+            }
         }
     }
 
     /// Projections stored in bf16.
     fn rounded(&self, parts: &[(&str, u32)], columns: u32) -> Result<Planes> {
-        self.planes(&AFFINE4, parts, columns, |stem, rows, run| {
-            let weights = self.bf16(&format!("{stem}.weight"), &[rows, columns])?;
-            quantize_affine4(rows_of(weights, rows, run))
+        Planes::of_runs(self.device, &AFFINE4, &whole(parts), columns, |run| {
+            let name = format!("{}.weight", run.tensor);
+            let weights = self.bf16(&name, &[run.tensor_rows, columns])?;
+            quantize_affine4(run.of(weights))
         })
     }
 
     /// Projections stored in fractional_q4.
     fn packed(&self, parts: &[(&str, u32)], columns: u32) -> Result<Planes> {
         let groups = columns / FRACTIONAL_GROUP as u32;
-        self.planes(&UNIFORM_Q4_K, parts, columns, |stem, rows, run| {
+        Planes::of_runs(self.device, &UNIFORM_Q4_K, &whole(parts), columns, |run| {
             let part = |name: &str, columns, dtype| {
-                let stored = self.bytes(&format!("{stem}.weight_{name}"), &[rows, columns], dtype);
-                stored.map(|bytes| rows_of(bytes, rows, run.clone()))
+                let name = format!("{}.weight_{name}", run.tensor);
+                let stored = self.file.bytes(&name, &[run.tensor_rows, columns], dtype);
+                stored.map(|bytes| run.of(bytes))
             };
             q4_k_blocks(FractionalWeights {
                 codes: part("packed", columns / 2, Dtype::U8)?,
@@ -175,29 +178,6 @@ impl Loader<'_> {
                 offsets: part("offset", groups, Dtype::F16)?,
             })
         })
-    }
-
-    /// The rows of `parts`, each part's as `native` makes them by its name, all
-    /// its rows and the run wanted of them.
-    fn planes(
-        &self,
-        format: &'static QuantFormat,
-        parts: &[(&str, u32)],
-        columns: u32,
-        native: impl Fn(&str, u32, Range<u32>) -> Result<Vec<u8>>,
-    ) -> Result<Planes> {
-        let rows = parts.iter().map(|&(_, rows)| rows).sum();
-        let planes = Planes::empty(self.device, format, rows, columns)?;
-        let mut filled = 0;
-        for &(stem, rows) in parts {
-            for first in (0..rows).step_by(RUN as usize) {
-                let run = first..rows.min(first + RUN);
-                let place = planes.rows_in(filled + run.start..filled + run.end)?;
-                place.fill(self.device, &native(stem, rows, run)?)?;
-            }
-            filled += rows;
-        }
-        Ok(planes)
     }
 
     fn floats(&self, name: &str, shape: &[u32]) -> Result<Floats> {
@@ -212,25 +192,14 @@ impl Loader<'_> {
     }
 
     fn bf16(&self, name: &str, shape: &[u32]) -> Result<&[u8]> {
-        self.bytes(name, shape, Dtype::Bf16)
-    }
-
-    fn bytes(&self, name: &str, shape: &[u32], dtype: Dtype) -> Result<&[u8]> {
-        let shape: Vec<usize> = shape.iter().map(|&n| n as usize).collect();
-        let tensor = self.file.tensor(name, &shape)?;
-        if tensor.dtype != dtype {
-            return Err(ModelError::TensorType {
-                name: name.to_owned(),
-                dtype: tensor.dtype.name(),
-                wanted: dtype.name(),
-            });
-        }
-        Ok(tensor.bytes)
+        self.file.bytes(name, shape, Dtype::Bf16)
     }
 }
 
-/// The bytes of the rows `run` of the `rows` in `bytes`.
-fn rows_of(bytes: &[u8], rows: u32, run: Range<u32>) -> &[u8] {
-    let row_bytes = bytes.len() / rows as usize;
-    &bytes[run.start as usize * row_bytes..run.end as usize * row_bytes]
+/// Whole modules, named with their rows.
+fn whole<'a>(modules: &[(&'a str, u32)]) -> Vec<RowRange<'a>> {
+    let modules = modules.iter();
+    modules
+        .map(|&(name, rows)| RowRange::whole(name, rows))
+        .collect()
 }

@@ -16,8 +16,10 @@ mod latent_moe;
 mod linear;
 mod logits;
 mod moe;
+mod nemo_vision;
 mod ngram;
 mod normalization;
+mod qwen_vision;
 mod rope;
 mod sampling;
 mod selector;
@@ -43,7 +45,7 @@ pub use draft::{
     CONV_GROUP, CONV_STAGES, CONV_TAPS, ConvStage, DRAFT_HEAD, DRAFT_ROWS, DRAFT_WINDOW,
     DraftAttention, DraftAttentionScratch, DraftHeads, DraftRing, HeadNorms, Rotation, draft_conv,
 };
-pub use embedding::{embed_iq4_nl, embed_q4_k, embed_q4_k_f32};
+pub use embedding::{StoredRows, embed_rows, embed_rows_f32};
 pub use gdn::{GdnPrefillScratch, PACKED_STRIDE, gdn_decode, gdn_prefill};
 pub use gdp::{GDP_DECODE_ROWS, GdpScratch, gdp, gdp_decode};
 pub use hyper::{FusedScratch, HyperMix, HyperOps, HyperScratch};
@@ -57,8 +59,15 @@ pub use linear::{
 };
 pub use logits::{LogitFinish, finish_logits};
 pub use moe::{MoePlan, MoeScratch, moe_combine, moe_experts, moe_route};
+pub use nemo_vision::{
+    TURN_PAIRS, break_rows, clear_heads, gate_rows, raster_merge, raster_patch_rows,
+    raster_turn_heads,
+};
 pub use ngram::{ngram_commit, ngram_convolution, ngram_gate};
 pub use normalization::{NormEpsilon, layer_norm, layer_norm_stream, rms_norm, rms_norm_with};
+pub use qwen_vision::{
+    QUERY_COLUMNS, plane_rows, split_heads, square_patch_positions, square_patch_rows,
+};
 pub use rope::{DRAFT_PAIRS, TARGET_PAIRS, draft_rope_tables, target_rope_tables};
 pub use sampling::{
     Drawn, Guesses, LaneRows, MAX_LANES, PENALTY_COUNT, PENALTY_PROMPT, SamplingScratch, select,

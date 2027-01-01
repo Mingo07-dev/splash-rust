@@ -55,9 +55,9 @@ impl Nemo {
         self.device.buffer_with(&vec![0x7FC0u16; count]).unwrap()
     }
 
-    /// `rows` hidden rows through `planes`, in a buffer of whole lanes:
+    /// `rows` hidden rows through the `segments` of a projection, in a buffer of whole lanes:
     /// up to eight each to the bits it has alone.
-    pub fn project(&self, planes: &Planes, input: &[f32], rows: usize) -> Buffer {
+    pub fn project(&self, segments: &[Planes], input: &[f32], rows: usize) -> Buffer {
         let ops = LinearOps {
             cores: self.device.capabilities().gpu_cores,
             mode: if rows <= 8 {
@@ -66,20 +66,21 @@ impl Nemo {
                 RowMode::Shared
             },
         };
+        let segments: Vec<_> = segments.iter().collect();
+        let columns = segments[0].columns as usize;
+        let outputs = segments.iter().map(|s| s.rows).sum();
         let lanes = rows.next_multiple_of(64);
         let mut input = input.to_vec();
-        input.resize(lanes * planes.columns as usize, 0.0);
+        input.resize(lanes * columns, 0.0);
         let input = self.bf16(&input);
-        let output = self.room(lanes * planes.rows as usize);
-        let size = ops
-            .scratch_size(&[planes], planes.rows, rows as u32)
-            .unwrap();
+        let output = self.room(lanes * outputs as usize);
+        let size = ops.scratch_size(&segments, outputs, rows as u32).unwrap();
         let scratch = LinearScratch::new(&self.device, size).unwrap();
-        let target = Target::bf16(&output, planes.rows);
+        let target = Target::bf16(&output, outputs);
         self.run(|g| {
             ops.project(
                 g,
-                &[planes],
+                &segments,
                 Input::Rows(&input),
                 target,
                 rows as u32,

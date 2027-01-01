@@ -65,7 +65,7 @@ fn lanes_after(device: &Device, capacity: &Capacity, committed: &[u32]) -> KvSta
         for first in (0..tokens).step_by(MAX_PROMPT_ROWS as usize) {
             let rows = MAX_PROMPT_ROWS.min(tokens - first);
             let block = Block::prompt(device, rows).unwrap();
-            let step = states.prefill(device, lane, block).unwrap();
+            let step = states.prefill(device, lane, block, &[]).unwrap();
             states.keep_prefill(&step);
         }
     }
@@ -76,7 +76,7 @@ fn lanes_after(device: &Device, capacity: &Capacity, committed: &[u32]) -> KvSta
 fn prompt_step(device: &Device, capacity: &Capacity, first: u32, rows: u32) -> KvStep {
     let mut states = lanes_after(device, capacity, &[0, first, 0]);
     let block = Block::prompt(device, rows).unwrap();
-    states.prefill(device, LANE, block).unwrap()
+    states.prefill(device, LANE, block, &[]).unwrap()
 }
 
 /// Puts one key a block in a lane's index, from its first block on.

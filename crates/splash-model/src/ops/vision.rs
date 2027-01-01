@@ -13,15 +13,17 @@ use splash_metal::{Buffer, CommandGraph, Dispatch, Grid, PipelineKey, Size3};
 
 use super::{GROUP_THREADS, RowsAt, dispatch};
 use crate::vision::PatchGrid;
-use crate::vision::dimensions::MUSE_GLIMMER;
 use crate::{ModelError, Result};
-
-const HEAD: u32 = MUSE_GLIMMER.head;
 
 /// Rows a threadgroup of the attention computes.
 const ATTENTION_ROWS: u32 = 64;
 /// Rows of keys and values that it reads at once.
 const KEY_ROWS: u32 = 32;
+/// What the values of a query and of a key are padded to a multiple of.
+const HEAD_STEP: u32 = 16;
+/// Values of a head whose kernel takes fp32 queries and keys: NemoChonk's, some
+/// rows of which bf16 ones move far from the model's.
+const WIDE_HEAD: u32 = 128;
 /// What the kernel's loads need of the start of its buffers.
 const ATTENTION_ALIGNMENT: usize = 16;
 
@@ -114,7 +116,7 @@ pub fn merge_patches(graph: &mut CommandGraph, grid: PatchGrid, rows: &Buffer, m
         PipelineKey::new("muse_glimmer_vision_merge"),
         vec![rows.clone(), merged.clone()],
         &FrameParams::picture(grid),
-        Size3::linear(grid.tokens()),
+        Size3::linear(grid.squares()),
         GROUP_THREADS,
     ));
 }
@@ -130,9 +132,15 @@ struct AttentionParams {
     row_strides: [u32; 4],
 }
 
-/// The bf16 rows of an attention.
+/// The rows of an attention in heads of `head` values, bf16 but for the queries
+/// and keys of the heads of [`WIDE_HEAD`], which are fp32. Queries and keys have
+/// zeros after them up to a multiple of 16.
 #[derive(Clone, Copy, Debug)]
 pub struct HeadRows<'a> {
+    pub head: u32,
+    /// From a head's values to the next one's, of queries, keys, values and
+    /// output.
+    pub head_strides: [u32; 4],
     pub queries: RowsAt<'a>,
     /// With those after them up to a multiple of 32, as the values: they must
     /// be finite.
@@ -149,19 +157,32 @@ pub fn attend_heads(
     heads: Range<u32>,
 ) -> Result<()> {
     let ends = [at.queries, at.keys, at.values, at.output];
-    let needed = [rows, rows.next_multiple_of(KEY_ROWS)];
-    let needed = [needed[0], needed[1], needed[1], needed[0]];
+    let read = rows.next_multiple_of(KEY_ROWS);
+    let padded = at.head.next_multiple_of(HEAD_STEP);
+    let query_key = if at.head == WIDE_HEAD {
+        size_of::<f32>()
+    } else {
+        size_of::<u16>()
+    };
+    let sizes = [query_key, query_key, size_of::<u16>(), size_of::<u16>()];
+    let extents = [
+        [rows, padded],
+        [read, padded],
+        [read, at.head],
+        [rows, at.head],
+    ];
     let mut buffers = Vec::with_capacity(ends.len());
-    for (end, rows) in ends.iter().zip(needed) {
-        buffers.push(from_head(end, rows, &heads)?);
+    for (i, end) in ends.iter().enumerate() {
+        let part = from_head(end, at.head_strides[i], extents[i], sizes[i], &heads)?;
+        buffers.push(part);
     }
     graph.push(dispatch(
-        PipelineKey::new(format!("dense_attention_mma_{HEAD}")),
+        PipelineKey::new(format!("dense_attention_mma_{}", at.head)),
         buffers,
         &AttentionParams {
             rows,
-            scale: (HEAD as f32).sqrt().recip(),
-            head_strides: [HEAD; 4],
+            scale: (at.head as f32).sqrt().recip(),
+            head_strides: at.head_strides,
             row_strides: ends.map(|end| end.stride),
         },
         Size3::new(rows.div_ceil(ATTENTION_ROWS), heads.len() as u32, 1),
@@ -170,17 +191,26 @@ pub fn attend_heads(
     Ok(())
 }
 
-/// `at` from the first of its `heads` on; an error where it has fewer than
-/// `rows` rows of them.
-fn from_head(at: &RowsAt<'_>, rows: u32, heads: &Range<u32>) -> Result<Buffer> {
-    let values = |rows: u32, heads: u32| {
-        rows as usize * at.stride as usize + (at.column + heads * HEAD) as usize
+/// `at` from the first of its `heads` on, each `head_stride` values after the
+/// one before, of `size` bytes; an error where it has fewer than `rows` rows of
+/// `width` values of the last.
+fn from_head(
+    at: &RowsAt<'_>,
+    head_stride: u32,
+    [rows, width]: [u32; 2],
+    size: usize,
+    heads: &Range<u32>,
+) -> Result<Buffer> {
+    let place = |row: u32, head: u32| {
+        row as usize * at.stride as usize
+            + at.column as usize
+            + head as usize * head_stride as usize
     };
-    let first = values(at.row, heads.start) * size_of::<u16>();
-    let end = values(at.row + rows - 1, heads.end) * size_of::<u16>();
-    let refused = || ModelError::Unsupported(format!("heads {heads:?} of {rows} rows"));
+    let first = place(at.row, heads.start) * size;
+    let end = (place(at.row + rows - 1, heads.end - 1) + width as usize) * size;
     if end > at.buffer.len() || !first.is_multiple_of(ATTENTION_ALIGNMENT) {
-        return Err(refused());
+        let refused = format!("heads {heads:?} of {rows} rows");
+        return Err(ModelError::Unsupported(refused));
     }
     Ok(at.buffer.view(first, at.buffer.len() - first)?)
 }

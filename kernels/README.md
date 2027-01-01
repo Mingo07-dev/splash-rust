@@ -8,11 +8,14 @@
   rerun it only when deliberately syncing to a new pin.
 - Muse Glimmer's vision tower has upstream's kernels too, those of 1.9.1-m1.1: the
   script copies `abi/Vision.h` and `shared/{muse_glimmer_vision,vision_mma}.metal`
-  from there, and `shared/gguf_linear.metal` is 1.8.2-m1's with the dense kernels
-  of Q4_1 added. The text models use nothing that differs in them.
+  from there (Qwen4's uses `shared/vision.metal`, 1.8.2-m1's), and
+  `shared/gguf_linear.metal` is 1.8.2-m1's with the dense kernels of Q4_1 added. The
+  text models use nothing that differs in them.
 - The MMA tile of prompts and experts (`common/gguf_mma_tile.h`) is 1.9.1-m1.1's too:
   the same sums with fewer registers, so more threadgroups at once.
   `shared/gguf_linear_mma.metal` is that pin's, on the parameters of the ABI here.
+- NemoChonk's vision tower has its own kernels in `shared/nemo_vision.metal` (new
+  file) and an attention of 128 values a head in `shared/vision_mma.metal`.
 - `shared/gguf_dense_mma.metal` (new file) runs the quantized dense layers of the
   vision tower on the MMA tile of prompts, faster on an M1 Max than upstream's.
 - `crates/splash-metal/build.rs` compiles every `.metal` file of the three phase

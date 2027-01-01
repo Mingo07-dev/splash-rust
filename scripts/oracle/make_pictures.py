@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Draw the pictures of Muse Glimmer's image oracle, and the files that are refused.
+"""Draw the pictures of the image oracles, and the files that are refused.
 
 Run with the Python of the splash-m1 1.9.1-m1.1 release, whose Pillow writes the JPEG,
 WebP and GIF files. Shapes, digits and letters are drawn here (no font file); every seed
@@ -393,6 +393,7 @@ def png_variants() -> list[tuple[str, str, bytes]]:
     colour_of = {0: 3, 2: 9, 3: 1}
     for name, colour, depth, key in [("grey", 0, 8, struct.pack(">H", 91)),
                                      ("grey1", 0, 1, struct.pack(">H", 1)),
+                                     ("grey4", 0, 4, struct.pack(">H", 5)),
                                      ("grey16", 0, 16, struct.pack(">H", 2570)),
                                      ("rgb", 2, 8, struct.pack(">HHH", 0, 91, 182)),
                                      ("rgb16", 2, 16, struct.pack(">HHH", 0, 0, 0)),

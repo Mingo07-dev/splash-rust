@@ -56,13 +56,13 @@ impl Request {
         let mut conversation = chat.read(body)?;
         let urls = std::mem::take(&mut conversation.pictures);
         sent.check_text(&urls)?;
-        let sizes = pictures::measure(state, &urls, client)?;
+        let grids = pictures::measure(state, &urls, client)?;
         let rendered = chat.render(body, conversation)?;
         let tools = fields::callable_tools(body)?;
-        let prompt = chat.widen(chat.ids(&rendered), &sizes)?;
+        let prompt = chat.widen(chat.ids(&rendered), &grids)?;
         let context = state.engine.context_length();
         let max_tokens = fields::chat_budget(body, prompt.ids.len(), context)?;
-        let (pictures, held) = pictures::prepare(state, &urls, &sizes, &prompt.offsets, client)?;
+        let (pictures, held) = pictures::prepare(state, &urls, &grids, &prompt.offsets, client)?;
         let on = match rendered.opening {
             Opening::Reasoning => Some(true),
             Opening::Answer => Some(false),

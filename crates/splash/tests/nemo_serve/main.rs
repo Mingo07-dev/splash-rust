@@ -1,20 +1,29 @@
 //! `splash serve` on NemoChonk without a draft, from LLMBar's command line to
-//! its SIGTERM.
+//! its SIGTERM; and with one and a projector, asked about pictures.
 //!
-//! Run: `SPLASH_RUST_NEMO_GGUF=<path> cargo test -p splash --release --test
-//! nemo_serve -- --ignored --nocapture`, with `decode/streams.json` and
-//! `long/ids.u32` of `scripts/oracle/dump_nemo.py` in `testdata/oracle/nemo/`.
+//! Run: `SPLASH_RUST_NEMO_GGUF=<path> SPLASH_RUST_NEMO_DRAFT=<folder>
+//! SPLASH_RUST_NEMO_MMPROJ=<path> cargo test -p splash --release --test
+//! nemo_serve -- --ignored --nocapture --test-threads=1`, with the files of
+//! `scripts/oracle/dump_nemo.py` (`tokens`, `decode` and `pictures`) and of
+//! `scripts/oracle/dump_vision.py pixels --family nemochonk` in
+//! `testdata/oracle/nemo/`.
 
 // GPU tests need an Apple-silicon Mac; elsewhere they are not built.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
 
 #[path = "../common/client.rs"]
 mod client;
+mod pictures;
+#[path = "../common/pictures.rs"]
+mod seen;
+#[path = "../../../splash-server/tests/common/vision.rs"]
+mod vision;
 
 use std::net::TcpStream;
 use std::time::{Duration, Instant};
 
-use client::{Served, Streamed, await_that, numbers, read_until};
+use client::{Served, Streamed, await_that, read_until};
+use seen::{done, leaves, path, room};
 use serde_json::{Value, json};
 
 const CHAT: &str = "/v1/chat/completions";
@@ -42,11 +51,21 @@ fn long_prompt() -> Vec<u32> {
     ids.iter().map(|&id| u32::from_le_bytes(id)).collect()
 }
 
+#[test]
+#[ignore = "needs NemoChonk's GGUF, its draft and its projector (SPLASH_RUST_NEMO_GGUF, SPLASH_RUST_NEMO_DRAFT, SPLASH_RUST_NEMO_MMPROJ)"]
+fn a_server_with_a_projector_answers_about_pictures() {
+    let _room = room();
+    let model = path("SPLASH_RUST_NEMO_GGUF");
+    let draft = path("SPLASH_RUST_NEMO_DRAFT");
+    pictures::are_seen(&model, &draft, &path("SPLASH_RUST_NEMO_MMPROJ"));
+}
+
 /// In one test, for the server takes long to load.
 #[test]
 #[ignore = "needs NemoChonk's GGUF (SPLASH_RUST_NEMO_GGUF)"]
 fn a_server_does_what_llmbar_and_its_clients_need() {
-    let model = std::env::var("SPLASH_RUST_NEMO_GGUF").expect("set SPLASH_RUST_NEMO_GGUF");
+    let _room = room();
+    let model = path("SPLASH_RUST_NEMO_GGUF");
     let streams = serde_json::from_slice(&oracle("decode/streams.json")).expect("JSON");
     let long = long_prompt();
 
@@ -214,19 +233,6 @@ fn a_client_that_leaves_frees_the_engine(served: &Served, long: &[u32]) {
     }
 }
 
-/// The next client is answered within `patience` of the end of `stream`.
-fn leaves(served: &Served, stream: TcpStream, patience: Duration) {
-    let cancelled = served.count("Cancelled ·");
-    drop(stream);
-    let start = Instant::now();
-    let body = json!({"prompt": "One, two,", "temperature": 0, "max_tokens": 16});
-    served.post(TEXT, &body);
-    let time = start.elapsed();
-    println!("the next answered after {:.1} s", time.as_secs_f64());
-    assert_eq!(served.count("Cancelled ·"), cancelled + 1);
-    assert!(time < patience, "it went on");
-}
-
 /// Asks for what follows a long prompt, which the engine then begins to read.
 fn begin_long(served: &Served, long: &[u32], stream: bool) -> TcpStream {
     let started = served.count("Started ·");
@@ -244,12 +250,6 @@ fn ends_when_asked(served: &mut Served, long: &[u32]) {
     println!("ended after {:.2} s", start.elapsed().as_secs_f64());
     assert!(status.success(), "{status}");
     assert!(start.elapsed() < LLMBAR_KILLS_AFTER, "too slow an end");
-}
-
-/// The numbers of each answer that came to its end.
-fn done(lines: &[String]) -> Vec<[u32; 3]> {
-    let done = lines.iter().filter(|line| line.starts_with("Done · "));
-    done.map(|line| numbers(line)).collect()
 }
 
 /// The lines LLMBar looks for, each with the numbers it takes from it.

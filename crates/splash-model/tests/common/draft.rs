@@ -7,7 +7,7 @@ use splash_model::draft::{Draft, DraftScratch};
 use splash_model::ops::{CANDIDATES, Lattice};
 use splash_model::target::DraftTarget;
 
-use super::ORACLE;
+use super::oracle;
 use super::rows::run;
 
 /// The tokens before each of the oracle's proposals.
@@ -29,7 +29,7 @@ impl Upstream {
     /// After `start` tokens, from the oracle's `folder`.
     pub fn read(folder: &str, start: usize) -> Self {
         let read = |name: &str| {
-            let path = format!("{ORACLE}/{folder}draft/start_{start}.{name}");
+            let path = format!("{}/{folder}draft/start_{start}.{name}", oracle());
             std::fs::read(&path).unwrap_or_else(|e| panic!("{path}: {e}"))
         };
         let json: Value = serde_json::from_slice(&read("json")).unwrap();
@@ -92,7 +92,10 @@ pub fn assert_agrees(label: &str, got: &Lattice, want: &Lattice, bound: f32) {
                 worst_edge = worst_edge.max(difference.abs());
             }
         }
-        assert_eq!(ours[0], theirs[0], "{label}: best of position {position}");
+        assert_eq!(
+            ours[0], theirs[0],
+            "{label}: best of position {position}, logits off by at most {worst} up to it"
+        );
     }
     println!(
         "{label}: {shared} of {} candidates shared, logits off by at most {worst}, \

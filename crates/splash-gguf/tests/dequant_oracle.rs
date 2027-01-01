@@ -6,7 +6,9 @@
 //! 2. `.venv-oracle/bin/python -I scripts/oracle/dump_dequant.py --gguf "$SPLASH_RUST_M6_GGUF"`,
 //!    for Muse Glimmer with `--out testdata/oracle/glimmer/dequant`, for its projector with
 //!    `--blocks 16 --out testdata/oracle/glimmer/vision/dequant`, for NemoChonk with
-//!    `--blocks 200 --out testdata/oracle/nemo/dequant`
+//!    `--blocks 200 --out testdata/oracle/nemo/dequant`, for its file of mixed types with
+//!    `--blocks 100 --out testdata/oracle/gsq/nemo/dequant`, for a Qwen4 in two parts
+//!    each with `--out testdata/oracle/unsloth/dequant/<1 or 2>`
 //! 3. `SPLASH_RUST_M6_GGUF=<path> cargo test -p splash-gguf --test dequant_oracle -- --ignored`
 
 use std::collections::BTreeMap;
@@ -50,6 +52,27 @@ fn nemochonk_matches_gguf_py_bit_for_bit() {
         "SPLASH_RUST_NEMO_GGUF",
         "nemo/dequant",
         &["F32", "Q8_0", "IQ3_XXS"],
+    );
+}
+
+#[test]
+#[ignore = "needs the published NemoChonk GGUF of mixed types (SPLASH_RUST_NEMO_GSQ_GGUF) and the gguf-py oracle output"]
+fn nemochonk_of_mixed_types_matches_gguf_py_bit_for_bit() {
+    let types = [
+        "F32", "BF16", "Q8_0", "Q4_K", "IQ4_XS", "IQ3_S", "IQ3_XXS", "IQ2_S", "IQ2_XS", "IQ2_XXS",
+    ];
+    check("SPLASH_RUST_NEMO_GSQ_GGUF", "gsq/nemo/dequant", &types);
+}
+
+#[test]
+#[ignore = "needs unsloth's Qwen4 GGUF, its first part (SPLASH_RUST_QWEN4_SPLIT_GGUF), and the gguf-py oracle output"]
+fn split_qwen4_matches_gguf_py_bit_for_bit() {
+    let types = ["F32", "F16", "BF16", "Q8_0", "Q4_K", "Q5_K", "Q6_K"];
+    check("SPLASH_RUST_QWEN4_SPLIT_GGUF", "unsloth/dequant/1", &types);
+    check(
+        "SPLASH_RUST_QWEN4_SPLIT_GGUF",
+        "unsloth/dequant/2",
+        &["IQ4_NL"],
     );
 }
 

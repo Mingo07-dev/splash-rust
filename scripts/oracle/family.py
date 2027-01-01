@@ -2,7 +2,9 @@
 
 M6 is asked through LLMBar, whose model must be up, and keeps splash-m1 1.8.2-m1's tool. Muse
 Glimmer has no place in LLMBar: ``serve`` starts splash-m1 1.9.1-m1.1 for it with a home of
-its own and stops it at the end. Its files are named by three variables:
+its own and stops it at the end. So it does for Qwen4 files but M6's texts (``qwen4``), with
+``SPLASH_RUST_M6_GGUF``, ``SPLASH_RUST_DRAFT`` and ``SPLASH_RUST_M6_MMPROJ``. Glimmer's files
+are named by three variables:
 ``SPLASH_RUST_GLIMMER_GGUF``, ``SPLASH_RUST_GLIMMER_DRAFT`` (a folder) and
 ``SPLASH_RUST_M1_191``, the folder that holds the unpacked 1.9.1-m1.1 release (its ``home``
 is made there); a fourth, ``SPLASH_RUST_GLIMMER_MMPROJ``, names the vision projector, for the
@@ -27,9 +29,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-ORACLE = ROOT / "testdata" / "oracle"
+# Of another file of a family than the usual one, a folder of their own.
+ORACLE = Path(os.environ.get("SPLASH_RUST_ORACLE") or ROOT / "testdata" / "oracle").absolute()
 SUPPORT = Path("Library") / "Application Support"
 SETTINGS = Path.home() / SUPPORT / "LLMBar" / "settings.json"
+PIN_182 = "1.8.2-m1"
 RELEASE_191 = "splash-1.9.1-m1.1-arm64-macos26"
 START_TIMEOUT_S = 600
 STOP_TIMEOUT_S = 60
@@ -54,6 +58,9 @@ class Family:
     # What a reasoning answer begins with: its text, then the tag that ends it, which the
     # server leaves out of a completion's text.
     reasoning_header: tuple[str, str] | None = None
+    # What names its draft and its vision projector, if ``serve`` starts splash-m1 for it.
+    draft_variable: str = ""
+    mmproj_variable: str = ""
 
     def written(self, text: str) -> str:
         """``text`` of a completion with the header's tag back where the model wrote it."""
@@ -71,7 +78,7 @@ class Family:
 
     @property
     def metallib(self) -> Path:
-        if self.name == "m6":
+        if self.pin == PIN_182:
             engine = Path.home() / SUPPORT / "Splash-M1" / "current" / "engine"
         else:
             engine = _folder_191() / RELEASE_191 / "engine"
@@ -86,7 +93,7 @@ class Family:
 
 
 FAMILIES = {
-    "m6": Family("m6", ORACLE, "1.8.2-m1", 8080, "local/qwen4-m6", "SPLASH_RUST_M6_GGUF", 20),
+    "m6": Family("m6", ORACLE, PIN_182, 8080, "local/qwen4-m6", "SPLASH_RUST_M6_GGUF", 20),
     "glimmer": Family(
         "glimmer",
         ORACLE / "glimmer",
@@ -98,6 +105,21 @@ FAMILIES = {
         # Its template writes the day's date otherwise.
         {"current_date": "2026-12-27"},
         (" to=self", "<|message|>"),
+        "SPLASH_RUST_GLIMMER_DRAFT",
+        "SPLASH_RUST_GLIMMER_MMPROJ",
+    ),
+    # Any file of the family; M6's texts are ``m6``'s. Served by 1.9.1-m1.1, but its logits are
+    # 1.8.2-m1's, which our kernels follow: 1.9.1 rounds this graph otherwise.
+    "qwen4": Family(
+        "qwen4",
+        ORACLE / "qwen4",
+        PIN_182,
+        8096,
+        "local/qwen4",
+        "SPLASH_RUST_M6_GGUF",
+        20,
+        draft_variable="SPLASH_RUST_DRAFT",
+        mmproj_variable="SPLASH_RUST_M6_MMPROJ",
     ),
     "nemochonk": Family(
         "nemochonk", ORACLE / "nemo", None, 8095, "local/nemochonk", "SPLASH_RUST_NEMO_GGUF", 0
@@ -162,7 +184,7 @@ def require_no_model() -> None:
 def serve(family: Family, args: argparse.Namespace, pictures: bool = False) -> Iterator[str]:
     """The API key of the family's server, which runs while the block does.
 
-    With ``pictures``, Muse Glimmer's takes them too."""
+    With ``pictures``, splash-m1's takes them too."""
     if family.name == "m6":
         yield json.loads(SETTINGS.read_text())["apiKey"]
         return
@@ -176,8 +198,8 @@ def serve(family: Family, args: argparse.Namespace, pictures: bool = False) -> I
         folder = _folder_191()
         release = folder / RELEASE_191
         launcher = [release / "python" / "bin" / "python3", "-u", release / "install" / "launcher.py"]
-        eyes = ["--mmproj", _variable("SPLASH_RUST_GLIMMER_MMPROJ")] if pictures else ["--language-only"]
-        parts = ["--draft-model", _variable("SPLASH_RUST_GLIMMER_DRAFT"), *eyes]
+        eyes = ["--mmproj", _variable(family.mmproj_variable)] if pictures else ["--language-only"]
+        parts = ["--draft-model", _variable(family.draft_variable), *eyes]
     home = folder / "home"
     home.mkdir(exist_ok=True)
     command = [

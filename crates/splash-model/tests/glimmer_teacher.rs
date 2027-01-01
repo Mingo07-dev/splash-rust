@@ -15,7 +15,7 @@ mod common;
 use common::glimmer::{Glimmer, HIDDEN};
 use common::rows::run;
 use common::teacher::{Forced, ROWS, Run, TEXTS};
-use common::{ORACLE, ids_of};
+use common::{ids_of, oracle};
 use splash_model::glimmer::graph::Model;
 use splash_model::selection::RowMode;
 use splash_model::target::{TargetModel, TargetScratch};
@@ -111,7 +111,7 @@ fn captured_streams_are_the_oracles_bits() {
         let step = model.prompt(device, &mut states, 0, &ids[..start], &[]);
         let step = step.unwrap();
         run(device, |g| model.decode(g, &step, &scratch).unwrap());
-        let path = format!("{ORACLE}/glimmer/draft/start_{start}.captures.bf16");
+        let path = format!("{}/glimmer/draft/start_{start}.captures.bf16", oracle());
         let want = std::fs::read(path).expect("upstream's captured rows");
         assert_eq!(want.len(), start * CAPTURED.len() * HIDDEN * 2);
         let rows = scratch.captured().unwrap().view(0, want.len()).unwrap();

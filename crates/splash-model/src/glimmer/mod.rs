@@ -1,5 +1,6 @@
 //! The Muse Glimmer 1.5 family (`muse-glimmer`), its text model.
 
+pub mod checkpoint;
 pub mod dimensions;
 pub mod graph;
 pub mod kv;

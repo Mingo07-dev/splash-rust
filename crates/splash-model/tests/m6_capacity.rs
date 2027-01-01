@@ -36,7 +36,7 @@ fn logits_after(
     let scratch = model.scratch(device, 1, prompt as u32, capacity).unwrap();
     let mut states = States::new(device, &model.dims, 1, capacity).unwrap();
     let (prompt, rest) = ids.split_at(prompt);
-    let step = model.prompt(device, &mut states, 0, prompt).unwrap();
+    let step = model.prompt(device, &mut states, 0, prompt, &[]).unwrap();
     m6.run(|g| model.decode(g, &step, &scratch).unwrap());
     states.keep_prompt(&step);
     let rows = [rest, more].concat();

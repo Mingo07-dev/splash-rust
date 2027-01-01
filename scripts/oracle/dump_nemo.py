@@ -16,6 +16,9 @@ gitignored ``testdata/oracle/nemo/``:
             with no other model in memory; about 5 minutes.
 ``long``    the same for the rows before each END of ``--ends`` in the long text
             (``long/teacher/``), those tokens forced one by one.
+``pictures`` the prompts of the conversations with pictures (``vision/prompts.json``), after
+            ``dump_vision.py pixels --family nemochonk``. No model in memory: the engine takes
+            no pictures, but Mistral's tokenizer writes their tokens.
 
 The files have the fields that ``dump_teacher_logits.py`` writes for the other families.
 """
@@ -36,13 +39,18 @@ from types import SimpleNamespace
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from dump_vision import conversations, file_url, named_pictures, picture_part
 from family import ORACLE, ROOT, require_no_model
 
 HERE = Path(__file__).resolve().parent
 OUTPUT = ORACLE / "nemo"
 TOOL = OUTPUT / "bin" / "nemo-logits"
 HAYSTACK = ORACLE / "long" / "haystack.txt"
+VISION = OUTPUT / "vision"
 BOS = 1
+IMG, IMG_BREAK, IMG_END = 10, 12, 13
+# The answer to the first question of a conversation that goes on.
+SAID = "5"
 # The rows of a window are a multiple of this, as in the other families' files.
 CYCLE_ROWS = 8
 
@@ -214,9 +222,67 @@ def long(args: argparse.Namespace) -> None:
         _teacher(OUTPUT / "long" / "teacher", "long", job["prompt"], result)
 
 
+def _spans(ids: list[int], names: list[str]) -> list[dict]:
+    """Where the tokens of the pictures ``names`` stand, without the one that ends each."""
+    spans, start = [], None
+    for place, token in enumerate(ids):
+        if start is None and token == IMG:
+            start = place
+        elif start is not None and token == IMG_END:
+            spans.append({"picture": names[len(spans)], "offset": start, "tokens": place - start})
+            start = None
+        elif start is not None and token not in (IMG, IMG_BREAK):
+            raise SystemExit(f"error: {token} among the tokens of a picture")
+    if len(spans) != len(names):
+        raise SystemExit(f"error: {len(spans)} of the pictures {names} in the prompt")
+    return spans
+
+
+def pictures(_: argparse.Namespace) -> None:
+    import numpy
+    from mistral_common.tokens.tokenizers import image
+    from PIL import ImageOps
+
+    # Turned as its file says, which Mistral's tokenizer does since d5f71d06, after this version.
+    read = image.image_from_chunk
+    image.image_from_chunk = lambda chunk: ImageOps.exif_transpose(read(chunk))
+    # The prompt alone is wanted, and the engine's Python has no OpenCV for the pixels.
+    image.transform_image = lambda _, size: numpy.zeros((3, *size[::-1]), numpy.float32)
+    tekken = _tekken()
+    known = json.loads((VISION / "cases.json").read_text())["pictures"]
+    urls = {case["name"]: file_url(VISION / case["file"]) for case in known}
+
+    def with_urls(message: dict) -> dict:
+        if not isinstance(message["content"], list):
+            return message
+        parts = [picture_part(urls[part["picture"]]) if "picture" in part else part
+                 for part in message["content"]]
+        return {**message, "content": parts}
+
+    prompts = []
+
+    def add(case: dict) -> None:
+        messages = [with_urls(message) for message in case["messages"]]
+        text, ids = _render(tekken, {**case, "messages": messages, "enable_thinking": False})
+        spans = _spans(ids, named_pictures(case))
+        prompts.append({**case, "prompt": text, "ids": ids, "spans": spans})
+
+    for case in conversations(json.loads((VISION / "pictures.json").read_text())):
+        later = case.pop("later", [])
+        add(case)
+        for turn, question in enumerate(later, start=2):
+            more = [{"role": "assistant", "content": SAID}, {"role": "user", "content": question}]
+            add({"name": f"{case['name']}_{turn}", "messages": [*case["messages"], *more]})
+    _write(VISION / "prompts.json", prompts, indent=1)
+    print(f"{len(prompts)} prompts")
+
+
+PARTS = {"tokens": tokens, "decode": decode, "long": long, "pictures": pictures}
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("part", choices=("tokens", "decode", "long"))
+    parser.add_argument("part", choices=PARTS)
     parser.add_argument("--max-tokens", type=int, default=257)
     parser.add_argument("--context", type=int, default=8192)
     parser.add_argument("--rows", type=int, default=256)
@@ -226,7 +292,7 @@ def main() -> None:
     args = parser.parse_args()
     if args.rows < CYCLE_ROWS or args.rows % CYCLE_ROWS or min(args.ends) <= args.rows:
         parser.error(f"--rows must be a multiple of {CYCLE_ROWS}, below every end")
-    {"tokens": tokens, "decode": decode, "long": long}[args.part](args)
+    PARTS[args.part](args)
 
 
 if __name__ == "__main__":

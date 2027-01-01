@@ -133,12 +133,23 @@ impl Draft {
         file: &GgufFile,
         target: &impl DraftTarget,
     ) -> Result<Self> {
+        let heads = target.narrower_heads(device, file)?;
+        Self::with_heads(device, folder, target, heads)
+    }
+
+    /// The draft in `folder`, which must have been made for `target`, over the
+    /// `heads` of parts of its vocabulary, the smallest first, and that of all.
+    pub fn with_heads(
+        device: &Device,
+        folder: &Path,
+        target: &impl DraftTarget,
+        mut heads: Vec<DraftHead>,
+    ) -> Result<Self> {
         let dims = DraftDimensions::read(folder, target.sizes())?;
         let weights = DraftWeights::load(device, folder, &dims)?;
         let queries = dims.heads * dims.head;
         let cores = device.capabilities().gpu_cores;
         let layers = weights.layers.iter();
-        let mut heads = target.narrower_heads(device, file)?;
         heads.push(DraftHead::whole(device, target.vocabulary_head())?);
         let frequencies = target.inverse_frequencies(dims.rope_theta, dims.head / 2);
         Ok(Self {
@@ -466,7 +477,7 @@ impl Draft {
 /// The mode whose tiles are the fastest for projections stored so.
 fn fastest_mode(projections: StoredProjections) -> RowMode {
     match projections {
-        StoredProjections::Bf16 => RowMode::Shared,
+        StoredProjections::Bf16 | StoredProjections::Nvfp4 => RowMode::Shared,
         // The wide tile takes them.
         StoredProjections::FractionalQ4 => RowMode::Independent,
     }

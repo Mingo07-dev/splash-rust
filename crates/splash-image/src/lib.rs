@@ -1,12 +1,12 @@
-//! The pictures of a request, prepared as Muse Glimmer's processor prepares
-//! them: upright, in RGB, resized with Lanczos into the grid of 28-pixel tokens
-//! nearest their shape. Translated from `server/images.py` of paperniuk/splash
+//! The pictures of a request, prepared as the processor of the model's family
+//! prepares them: upright, in RGB, resized into a grid of tokens. Translated from `server/images.py` of paperniuk/splash
 //! 1.9.1-m1.1 (Apache-2.0; see NOTICE); the decoding is that of its Pillow.
 //!
 //! Every file here is untrusted: its format, size and cost are read by this
 //! crate before any decoder sees it, and no decoder gets more of a file than
 //! the chunks its pixels need.
 
+mod cubic;
 mod data_url;
 mod digest;
 mod error;
@@ -17,54 +17,42 @@ mod jpeg;
 mod orientation;
 mod picture;
 mod png;
+mod processor;
 mod resize;
 mod webp;
 mod zlib;
 
 pub use data_url::decode_data_url;
 pub use error::ImageError;
+pub use processor::{Budget, Processor};
 
 use error::{MAX_JPEG_SOURCE_PIXELS, MAX_SOURCE_PIXELS};
+use imageio::Opacity;
 use picture::Rgb;
 
 /// Past this many pixels Pillow refuses a file before upstream looks at it.
 const DECOMPRESSION_BOMB: u64 = 178_956_970;
-
-/// The most image tokens a picture may take.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Budget {
-    tokens: u32,
-}
-
-impl Budget {
-    /// The pixel caps upstream accepts for `--max-image-pixels`.
-    pub const MAX_PIXELS: std::ops::RangeInclusive<u32> = 65_536..=4_194_304;
-
-    /// The budget of a pixel cap, counted as upstream does in 16-pixel patches.
-    pub fn from_max_pixels(max_pixels: u32) -> Option<Self> {
-        Self::MAX_PIXELS.contains(&max_pixels).then_some(Self {
-            tokens: max_pixels / 256 / 4,
-        })
-    }
-}
-
-impl Default for Budget {
-    fn default() -> Self {
-        Self { tokens: 4096 }
-    }
-}
 
 /// The patches of a prepared picture, both even.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Grid {
     pub height: u32,
     pub width: u32,
+    /// Whether a token ends each row of the picture's tokens but the last.
+    pub breaks: bool,
 }
 
 impl Grid {
-    /// The image tokens of the prompt the picture takes.
+    /// The tokens of the prompt the picture takes, with those that end a row.
     pub fn tokens(self) -> u32 {
-        self.height / 2 * (self.width / 2)
+        let (rows, columns) = (self.height / 2, self.width / 2);
+        rows * columns + if self.breaks { rows - 1 } else { 0 }
+    }
+
+    /// Whether the picture's token `at` is one that ends a row.
+    pub fn is_break(self, at: u32) -> bool {
+        let columns = self.width / 2;
+        self.breaks && at % (columns + 1) == columns
     }
 }
 
@@ -72,7 +60,8 @@ impl Grid {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreparedImage {
     pub grid: Grid,
-    /// 14 pixels a patch each way, rows top to bottom, three bytes a pixel.
+    /// Half a token a patch each way, rows top to bottom. A pixel is three
+    /// bytes; NemoChonk's three little-endian fp32 values on the bytes' scale.
     pub pixels: Vec<u8>,
     /// The first 16 bytes of the SHA-256 of the grid and the pixels.
     pub digest: [u8; 16],
@@ -87,6 +76,7 @@ enum Source<'a> {
 
 /// A picture whose headers have been read and whose cost is bounded.
 pub struct Picture<'a> {
+    processor: Processor,
     source: Source<'a>,
     /// Width and height as stored.
     size: (u32, u32),
@@ -97,7 +87,11 @@ pub struct Picture<'a> {
 
 impl<'a> Picture<'a> {
     /// Reads the headers of a file: no pixel is decoded.
-    pub fn open(payload: &'a [u8], budget: Budget) -> Result<Self, ImageError> {
+    pub fn open(
+        payload: &'a [u8],
+        processor: Processor,
+        budget: Budget,
+    ) -> Result<Self, ImageError> {
         let unprocessable = ImageError::Unprocessable;
         let (source, format) = if payload.starts_with(&[0xff, 0xd8]) {
             let jpeg = jpeg::Jpeg::parse(payload).map_err(|_| unprocessable)?;
@@ -133,8 +127,8 @@ impl<'a> Picture<'a> {
             return Err(ImageError::SourcePixels { pixels, format });
         }
         // Upstream sizes the picture as stored and turned before it decodes.
-        grid::nearest_grid(height, width, budget.tokens)?;
-        grid::nearest_grid(width, height, budget.tokens)?;
+        let tokens = |swapped| processor.tokens((height, width), swapped, budget);
+        let (stored, turned) = (tokens(false)?, tokens(true)?);
         let orientation = match &source {
             Source::Jpeg(jpeg) => jpeg.orientation(),
             // Corrupt image data cancels the tag. It is looked for here only
@@ -146,16 +140,16 @@ impl<'a> Picture<'a> {
             Source::Gif(_) => 1,
             Source::Webp(webp) => webp.orientation(),
         };
-        let (width, height) = if picture::swaps_sides(orientation) {
-            (height, width)
-        } else {
-            (width, height)
-        };
         Ok(Self {
+            processor,
             source,
             size,
             orientation,
-            tokens: grid::nearest_grid(height, width, budget.tokens)?,
+            tokens: if picture::swaps_sides(orientation) {
+                turned
+            } else {
+                stored
+            },
         })
     }
 
@@ -165,6 +159,7 @@ impl<'a> Picture<'a> {
         Grid {
             height: rows * 2,
             width: columns * 2,
+            breaks: self.processor.breaks_rows(),
         }
     }
 
@@ -174,28 +169,51 @@ impl<'a> Picture<'a> {
         let orientation = if corrupt { 1 } else { self.orientation };
         let upright = picture::upright(stored, orientation);
         let (rows, columns) = self.tokens;
-        let side = grid::TOKEN_SIDE as usize;
-        let resized = resize::lanczos(upright, columns as usize * side, rows as usize * side);
+        let side = self.processor.token_side() as usize;
+        let (width, height) = (columns as usize * side, rows as usize * side);
+        let pixels = self.processor.resized(upright, width, height);
         let grid = self.grid();
         Ok(PreparedImage {
             grid,
-            digest: digest::digest(grid.height, grid.width, &resized.data),
-            pixels: resized.data,
+            digest: digest::digest(grid.height, grid.width, &pixels),
+            pixels,
         })
     }
 
-    /// The pixels as stored, in RGB, and whether the image data was corrupt
+    /// The pixels as stored, in RGB, on white if the processor wants what is
+    /// transparent so, and whether the image data was corrupt
     /// and yet is taken.
     fn decode(&self) -> Option<(Rgb, bool)> {
         let (width, height) = (self.size.0 as usize, self.size.1 as usize);
+        let white = self.processor.shows_white();
         let picture = match &self.source {
             Source::Jpeg(jpeg) => jpeg.decode().ok(),
             Source::Png(png) => {
-                let (file, corrupt) = png.rebuilt().ok()?;
-                return Some((imageio::decode(&file, width, height)?, corrupt));
+                let (file, corrupt) = png.rebuilt(white).ok()?;
+                let opacity = if white { png.opacity() } else { Opacity::Full };
+                return Some((imageio::decode(&file, width, height, opacity)?, corrupt));
             }
-            Source::Gif(gif) => on_canvas(&gif.rebuilt().ok()?, self.size, gif.frame(), gif.fill()),
-            Source::Webp(webp) => on_canvas(&webp.rebuilt().ok()?, self.size, webp.frame(), [0; 3]),
+            Source::Gif(gif) => on_canvas(
+                &gif.rebuilt(white).ok()?,
+                self.size,
+                gif.frame(),
+                gif.fill(white),
+                Opacity::Full,
+            ),
+            Source::Webp(webp) => {
+                let (opacity, fill) = if white && webp.has_alpha() {
+                    (Opacity::Stored, [255; 3])
+                } else {
+                    (Opacity::Full, [0; 3])
+                };
+                on_canvas(
+                    &webp.rebuilt().ok()?,
+                    self.size,
+                    webp.frame(),
+                    fill,
+                    opacity,
+                )
+            }
         };
         Some((picture?, false))
     }
@@ -208,10 +226,11 @@ fn on_canvas(
     canvas: (u32, u32),
     frame: (u32, u32, u32, u32),
     fill: [u8; 3],
+    opacity: Opacity,
 ) -> Option<Rgb> {
     let (width, height) = (canvas.0 as usize, canvas.1 as usize);
     let (left, top) = (frame.0 as usize, frame.1 as usize);
-    let picture = imageio::decode(file, frame.2 as usize, frame.3 as usize)?;
+    let picture = imageio::decode(file, frame.2 as usize, frame.3 as usize, opacity)?;
     if (picture.width, picture.height) == (width, height) {
         return Some(picture);
     }
@@ -229,8 +248,12 @@ fn on_canvas(
 }
 
 /// The picture of a file, decoded and resized within `budget`.
-pub fn prepare(payload: &[u8], budget: Budget) -> Result<PreparedImage, ImageError> {
-    Picture::open(payload, budget)?.prepare()
+pub fn prepare(
+    payload: &[u8],
+    processor: Processor,
+    budget: Budget,
+) -> Result<PreparedImage, ImageError> {
+    Picture::open(payload, processor, budget)?.prepare()
 }
 
 #[cfg(test)]
@@ -259,10 +282,15 @@ mod tests {
         file
     }
 
-    /// The pixels of a file as stored.
-    fn stored(file: &[u8]) -> Vec<u8> {
-        let picture = Picture::open(file, Budget::default()).unwrap();
+    /// The pixels of a file before any resize.
+    fn decoded(file: &[u8], processor: Processor) -> Vec<u8> {
+        let picture = Picture::open(file, processor, Budget::default()).unwrap();
         picture.decode().unwrap().0.data
+    }
+
+    /// Those Muse Glimmer takes: as stored.
+    fn stored(file: &[u8]) -> Vec<u8> {
+        decoded(file, Processor::Glimmer)
     }
 
     /// A GIF of a `screen` by 1 canvas whose frame holds `indices` at `left`,
@@ -315,6 +343,30 @@ mod tests {
     }
 
     #[test]
+    fn qwen_sees_white_through_a_transparent_pixel() {
+        let on_white = |file: &[u8]| decoded(file, Processor::Qwen4);
+        let keyed = gif_row(3, 0, &[1, 2], Some(1));
+        assert_eq!(on_white(&keyed), [255, 255, 255, 0, 0, 255, 255, 255, 255]);
+        let grey = png_row(2, 8, 0, &[7, 9], &[(b"tRNS", &[0, 7])]);
+        assert_eq!(on_white(&grey), [255, 255, 255, 9, 9, 9]);
+        let colours = [0; 6];
+        let palette = [(b"PLTE", colours.as_slice()), (b"tRNS", &[0])];
+        let indexed = png_row(2, 8, 3, &[0, 1], &palette);
+        assert_eq!(on_white(&indexed), [255, 255, 255, 0, 0, 0]);
+        let half = png_row(2, 8, 4, &[10, 128, 10, 255], &[]);
+        assert_eq!(on_white(&half), [132, 132, 132, 10, 10, 10]);
+    }
+
+    #[test]
+    fn a_key_before_the_header_is_no_key() {
+        let mut file = png_row(1, 8, 2, &[1, 2, 3], &[]);
+        let mut chunk = Vec::new();
+        push_chunk(&mut chunk, b"tRNS", &[0, 1]);
+        file.splice(8..8, chunk);
+        assert_eq!(decoded(&file, Processor::Qwen4), [1, 2, 3]);
+    }
+
+    #[test]
     fn a_frame_smaller_than_its_canvas_lies_on_the_colour_pillow_fills_it_with() {
         let transparent = gif_row(3, 1, &[2], Some(3));
         assert_eq!(
@@ -329,9 +381,27 @@ mod tests {
     const TURNED: &[u8] = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0";
     const XMP: &[u8] = b"<x:xmpmeta tiff:Orientation=\"6\"/>";
 
+    #[test]
+    fn a_token_ends_each_row_of_nemochonks_but_the_last() {
+        let row = [0; 56];
+        let turned = png_row(56, 8, 0, &row, &[(b"eXIf", TURNED)]);
+        let prepared = prepare(&turned, Processor::NemoChonk, Budget::default()).unwrap();
+        let grid = prepared.grid;
+        assert_eq!((grid.height, grid.width, grid.tokens()), (4, 2, 3));
+        let breaks: Vec<u32> = (0..grid.tokens()).filter(|&at| grid.is_break(at)).collect();
+        assert_eq!(breaks, [1]);
+        assert_eq!(
+            prepared.pixels.len(),
+            Processor::NemoChonk.pixel_bytes(grid)
+        );
+        assert!(!grid_of(&turned).is_break(1));
+    }
+
     /// The grid of a file's header, in tokens.
     fn grid_of(file: &[u8]) -> Grid {
-        Picture::open(file, Budget::default()).unwrap().grid()
+        Picture::open(file, Processor::Glimmer, Budget::default())
+            .unwrap()
+            .grid()
     }
 
     #[test]
@@ -340,13 +410,14 @@ mod tests {
         let tall = Grid {
             height: 4,
             width: 2,
+            breaks: false,
         };
         let exif = png_row(56, 8, 0, &row, &[(b"eXIf", TURNED)]);
         assert_eq!(grid_of(&exif), tall);
         let text = [b"XML:com.adobe.xmp\0".as_slice(), XMP].concat();
         let xmp = png_row(56, 8, 0, &row, &[(b"tEXt", &text)]);
         assert_eq!(grid_of(&xmp), tall);
-        let prepared = prepare(&exif, Budget::default()).unwrap();
+        let prepared = prepare(&exif, Processor::Glimmer, Budget::default()).unwrap();
         assert_eq!(prepared.grid, tall);
         assert_eq!(prepared.pixels.len(), 56 * 28 * 3);
     }
@@ -358,6 +429,7 @@ mod tests {
         let tall = Grid {
             height: 4,
             width: 2,
+            breaks: false,
         };
         for (flag, kind, data) in [(0x08, b"EXIF", TURNED), (0x04, b"XMP ", XMP)] {
             let mut chunks = b"WEBPVP8X\x0a\0\0\0".to_vec();
@@ -401,7 +473,7 @@ mod tests {
             let mut chunk = Vec::new();
             push_chunk(&mut chunk, b"IHDR", &header);
             file[8..8 + chunk.len()].copy_from_slice(&chunk);
-            Picture::open(&file, Budget::default()).err()
+            Picture::open(&file, Processor::Glimmer, Budget::default()).err()
         };
         let over = ImageError::SourcePixels {
             pixels: 36_000_000,

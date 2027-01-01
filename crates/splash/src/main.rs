@@ -25,7 +25,8 @@ fn usage() -> &'static str {
      generate          Continue a text, on the GPU\n  \
      serve             Answer an OpenAI client over HTTP, as Splash does\n\n\
      Options of generate:\n  \
-     --model <path>    GGUF file of the model\n  \
+     --model <path>    GGUF file of the model (of a split one the first part), or\n                          \
+     the folder of Muse Glimmer's in NVFP4 safetensors\n  \
      --draft <folder>  Its DFlash2 draft: tokens come sooner\n  \
      --prompt <text>   Text to continue, as it is (no chat template)\n  \
      --prompt-file <path>  File of the text instead\n  \
@@ -43,7 +44,7 @@ fn usage() -> &'static str {
      --frequency-penalty <x>   Of each time they are in it (default 0)\n  \
      --seed <n>        Of the random numbers (default: a random one)\n\n\
      Options of serve:\n  \
-     --model-dir <path>      GGUF file of the model\n  \
+     --model-dir <path>      The model, as --model of generate\n  \
      --draft-model <folder>  Its DFlash2 draft: tokens come sooner\n  \
      --served-model-name <name>  What clients call it (default: that of --model)\n  \
      --model <name>          Its name where no other is given\n  \
@@ -52,8 +53,8 @@ fn usage() -> &'static str {
      --host <address>        Where to listen (default 127.0.0.1)\n  \
      --port <n>              On which port\n  \
      --api-key <key>         What clients must send (default: nothing)\n  \
-     --mmproj <path>         GGUF file of Muse Glimmer's vision projector: pictures\n                          \
-     are seen (ignored for the other models)\n  \
+     --mmproj <path>         GGUF file of the model's vision projector: pictures\n                          \
+     are seen\n  \
      --max-image-pixels <n>  Most pixels of a picture, 65536 to 4194304 (default): a\n                          \
      larger one is made smaller\n  \
      --language-only         No pictures, whatever --mmproj says\n  \

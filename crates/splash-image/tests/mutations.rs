@@ -6,7 +6,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use splash_image::{Budget, prepare};
+use splash_image::{Budget, Processor, prepare};
 
 /// The most this crate may hold at once on these files.
 const BOUND: usize = 512 << 20;
@@ -117,7 +117,8 @@ fn mutated_files_are_answered_within_the_bounds() {
             let other = &seeds[random.below(seeds.len())];
             mutate(&mut file, other, &mut random);
             let start = Instant::now();
-            accepted += usize::from(prepare(&file, Budget::default()).is_ok());
+            let processor = [Processor::Glimmer, Processor::Qwen4][round % 2];
+            accepted += usize::from(prepare(&file, processor, Budget::default()).is_ok());
             let taken = start.elapsed();
             slowest = slowest.max(taken);
             assert!(

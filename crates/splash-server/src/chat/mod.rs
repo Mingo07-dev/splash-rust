@@ -10,7 +10,7 @@ mod pictures;
 mod quote;
 
 use serde_json::{Map, Value};
-use splash_image::Budget;
+use splash_image::{Budget, Grid, ImageError, Picture};
 use splash_tokenizer::{ChatTemplate, ChatTemplateError, Tokenizer};
 
 use crate::error::ApiError;
@@ -90,9 +90,21 @@ impl Chat {
         })
     }
 
-    /// What a picture may take, if any are seen.
-    pub(crate) fn picture_budget(&self) -> Option<Budget> {
-        self.pads.as_ref().map(Pads::budget)
+    pub(crate) fn sees_pictures(&self) -> bool {
+        self.pads.is_some()
+    }
+
+    /// The picture in `file`, as the model takes it; only one that sees is
+    /// asked for any.
+    pub(crate) fn open_picture<'a>(&self, file: &'a [u8]) -> Result<Picture<'a>, ImageError> {
+        let pads = self.pads.as_ref().ok_or(ImageError::Unprocessable)?;
+        pads.open(file)
+    }
+
+    /// The bytes of the pixels of pictures of these grids.
+    pub(crate) fn pixel_bytes(&self, grids: &[Grid]) -> usize {
+        let pads = self.pads.as_ref();
+        pads.map_or(0, |pads| pads.pixel_bytes(grids))
     }
 
     pub(crate) fn format(&self) -> ChatFormat {
@@ -116,9 +128,9 @@ impl Chat {
     }
 
     /// Widens the pad of each picture in a prompt to as many as it takes.
-    pub(crate) fn widen(&self, ids: Vec<u32>, tokens: &[u32]) -> Result<Widened, ApiError> {
+    pub(crate) fn widen(&self, ids: Vec<u32>, grids: &[Grid]) -> Result<Widened, ApiError> {
         match &self.pads {
-            Some(pads) => pads.widen(&ids, tokens),
+            Some(pads) => pads.widen(&ids, grids),
             None => Ok(Widened {
                 ids,
                 offsets: Vec::new(),

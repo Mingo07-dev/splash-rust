@@ -408,6 +408,7 @@ mod tests {
             grid: Grid {
                 height: 2,
                 width: 2,
+                breaks: false,
             },
             pixels: Vec::new(),
             digest: [0; 16],
