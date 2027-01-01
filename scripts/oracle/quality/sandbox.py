@@ -35,6 +35,8 @@ def run(command: list[str], folder: Path, seconds: float) -> Ran:
         "PATH": f"{Path(sys.executable).parent}:/usr/bin:/bin",
         "HOME": str(folder),
         "TMPDIR": str(folder),
+        # Where zsh writes a here-document, otherwise in /tmp.
+        "TMPPREFIX": str(folder / ".zsh"),
         "LANG": "en_US.UTF-8",
         "PYTHONDONTWRITEBYTECODE": "1",
     }

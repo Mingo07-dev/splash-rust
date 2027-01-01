@@ -52,6 +52,7 @@ class Sandbox(Folder):
 
     def test_it_runs_and_writes_in_its_folder(self):
         self.assertEqual(self.shell("echo hi > a && cat a && python3 -c 'print(1+1)'"), sandbox.Ran(0, "hi\n2\n"))
+        self.assertEqual(self.shell("cat <<E\nhere\nE\nls -A"), sandbox.Ran(0, "here\na\n"))
 
     def test_it_keeps_out_of_everything_else(self):
         outside = self.folder.parent / f"{self.folder.name}-outside"
