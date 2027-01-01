@@ -8,6 +8,7 @@ use splash_engine::decode::{Sequence, generate};
 use splash_gguf::Metadata;
 use splash_metal::Device;
 use splash_model::draft::Draft;
+use splash_model::sampling::Sampling;
 use splash_model::target::TargetModel;
 use splash_tokenizer::{ChatTemplate, RenderOptions, Tokenizer};
 
@@ -19,8 +20,8 @@ const FACT: &str = "The access code of the lighthouse at Porto Vento is 748215."
 const QUESTION: &str = "What is the access code of the lighthouse at Porto Vento? \
                         Answer with the code only.";
 
-/// Tokens of a prompt and its answer, and where in the haystack the fact is, in
-/// percent.
+/// Tokens of a prompt and its answer, and after how many of them the fact is, in
+/// percent. Prompts with the fact after equally many begin alike.
 pub type Case = (usize, usize);
 
 /// How a family is asked, without thinking.
@@ -36,9 +37,9 @@ pub struct Chat<'a> {
     pub frame: usize,
 }
 
-/// `text` with the fact as a paragraph of its own, `depth` percent into it.
-fn hide(text: &str, depth: usize) -> String {
-    let from = text.floor_char_boundary(text.len() * depth / 100);
+/// `text` with the fact as a paragraph of its own, `after` that many bytes.
+fn hide(text: &str, after: usize) -> String {
+    let from = text.floor_char_boundary(after);
     let paragraph = text[from..].find("\n\n").expect("a paragraph ends") + from;
     let (before, after) = text.split_at(paragraph);
     format!("{before}\n\n{FACT}{after}")
@@ -67,7 +68,8 @@ impl Chat<'_> {
             let room = context - ANSWER;
             let haystack = tokenizer.decode(&ids[..room - self.frame], true);
             assert!(!haystack.contains(CODE), "the haystack has the code");
-            let prompt = self.ask(&template, &hide(&haystack, depth));
+            let before = tokenizer.decode(&ids[..context * depth / 100], true);
+            let prompt = self.ask(&template, &hide(&haystack, before.len()));
             let prompt = tokenizer.encode(&prompt, true);
             assert!(prompt.len() <= room, "{} tokens", prompt.len());
             assert!(prompt.len() > room - self.frame, "{} tokens", prompt.len());
@@ -102,15 +104,19 @@ impl Chat<'_> {
         println!("the model: {:.2} GB allocated", allocated());
         let draft = load_draft(&model);
         println!("and its draft, if any: {:.2} GB", allocated());
+        let most = cases.iter().map(|&(context, _)| context).max().unwrap();
+        let mut sequence = Sequence::new(device, &model, most as u32).unwrap();
+        if let Some(draft) = &draft {
+            sequence = sequence.with_draft(draft).unwrap();
+        }
+        println!("and {most} tokens of room: {:.2} GB", allocated());
         let mut answers = Vec::new();
         for ((context, depth), prompt) in cases.iter().zip(&prompts) {
-            let mut sequence = Sequence::new(device, &model, *context as u32).unwrap();
-            if let Some(draft) = &draft {
-                sequence = sequence.with_draft(draft).unwrap();
-            }
-            println!("and {context} tokens of room: {:.2} GB", allocated());
             let answer = tokenizer.decode(&answer(&mut sequence, prompt), true);
-            println!("depth {depth} %: {answer:?}");
+            println!(
+                "{context} tokens, {depth} %: {answer:?}, {:.2} GB",
+                allocated()
+            );
             answers.push(answer);
         }
         for ((context, depth), answer) in cases.iter().zip(&answers) {
@@ -124,6 +130,7 @@ impl Chat<'_> {
 
 fn answer<M: TargetModel>(sequence: &mut Sequence<'_, M>, prompt: &[u32]) -> Vec<u32> {
     let (mut tokens, mut first) = (Vec::new(), None);
+    let kept = sequence.resume(prompt, Sampling::GREEDY, 0).unwrap();
     let start = Instant::now();
     let feed = |tokens: &[u32]| sequence.feed(tokens);
     let emit = |token| {
@@ -131,14 +138,14 @@ fn answer<M: TargetModel>(sequence: &mut Sequence<'_, M>, prompt: &[u32]) -> Vec
         tokens.push(token);
         ControlFlow::Continue(())
     };
-    generate(prompt, ANSWER, M::STOP_TOKENS, feed, emit).unwrap();
+    generate(&prompt[kept..], ANSWER, M::STOP_TOKENS, feed, emit).unwrap();
     // A stop token is not emitted, but takes its step.
     let read = first.map_or_else(|| start.elapsed(), |first| first - start);
     let later = first.map_or(0.0, |first| first.elapsed().as_secs_f64());
     println!(
-        "{} tokens read in {read:.0?}, {:.0} a second; {} answered, the later ones in {later:.2} s",
-        prompt.len(),
-        prompt.len() as f64 / read.as_secs_f64(),
+        "{} tokens read after {kept} in {read:.0?}, {:.0} a second; {} answered, the later ones in {later:.2} s",
+        prompt.len() - kept,
+        (prompt.len() - kept) as f64 / read.as_secs_f64(),
         tokens.len(),
     );
     tokens

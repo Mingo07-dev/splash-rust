@@ -94,6 +94,7 @@ fn a_context_longer_than_the_models_is_refused() {
     for (family, asked, most) in [
         ("qwen4exp", "524289", "524288"),
         ("muse-glimmer", "131073", "131072"),
+        ("nemochonk", "131073", "131072"),
     ] {
         let path = model_without_tensors(family, &format!("long-context-{family}"));
         let failure = fail_to_serve(&path, &["--max-context", asked]);
