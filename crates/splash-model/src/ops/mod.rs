@@ -45,7 +45,7 @@ pub use draft::{
     CONV_GROUP, CONV_STAGES, CONV_TAPS, ConvStage, DRAFT_HEAD, DRAFT_ROWS, DRAFT_WINDOW,
     DraftAttention, DraftAttentionScratch, DraftHeads, DraftRing, HeadNorms, Rotation, draft_conv,
 };
-pub use embedding::{embed_iq4_nl, embed_q4_k, embed_q4_k_f32};
+pub use embedding::{StoredRows, embed_rows, embed_rows_f32};
 pub use gdn::{GdnPrefillScratch, PACKED_STRIDE, gdn_decode, gdn_prefill};
 pub use gdp::{GDP_DECODE_ROWS, GdpScratch, gdp, gdp_decode};
 pub use hyper::{FusedScratch, HyperMix, HyperOps, HyperScratch};

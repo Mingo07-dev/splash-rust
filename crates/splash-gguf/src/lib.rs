@@ -3,6 +3,7 @@
 pub mod dequant;
 pub mod error;
 pub mod file;
+mod grids;
 pub mod header;
 mod reader;
 pub mod tensor;

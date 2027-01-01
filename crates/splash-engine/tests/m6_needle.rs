@@ -24,7 +24,7 @@ fn a_fact_is_found_in_a_long_haystack() {
     let file = common::m6();
     let device = Device::new().unwrap();
     let chat = Chat {
-        file: &file,
+        metadata: &file.header().metadata,
         set: "long",
         variables: json!({"enable_thinking": false}),
         answer: "",

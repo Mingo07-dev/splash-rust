@@ -5,13 +5,13 @@ use std::time::Instant;
 
 use serde_json::{Value, json};
 use splash_engine::decode::{Sequence, generate};
-use splash_gguf::GgufFile;
+use splash_gguf::Metadata;
 use splash_metal::Device;
 use splash_model::draft::Draft;
 use splash_model::target::TargetModel;
 use splash_tokenizer::{ChatTemplate, RenderOptions, Tokenizer};
 
-use super::{FOLDER, long_ids};
+use super::{folder, long_ids};
 
 const ANSWER: usize = 32;
 const CODE: &str = "748215";
@@ -25,7 +25,7 @@ pub type Case = (usize, usize);
 
 /// How a family is asked, without thinking.
 pub struct Chat<'a> {
-    pub file: &'a GgufFile,
+    pub metadata: &'a Metadata,
     /// Of the oracle's ids, where the prompts are left too.
     pub set: &'a str,
     /// The template's variables.
@@ -60,8 +60,8 @@ impl Chat<'_> {
     /// The prompts of `cases`, which it leaves in `needle.json`, for splash-m1
     /// to answer.
     fn prompts(&self, tokenizer: &Tokenizer, cases: &[Case]) -> Vec<Vec<u32>> {
-        let template = ChatTemplate::from_metadata(&self.file.header().metadata).unwrap();
-        let folder = format!("{FOLDER}/{}", self.set);
+        let template = ChatTemplate::from_metadata(self.metadata).unwrap();
+        let folder = format!("{}/{}", folder(), self.set);
         let ids = long_ids(self.set);
         let prompt = |&(context, depth): &Case| {
             let room = context - ANSWER;
@@ -95,7 +95,7 @@ impl Chat<'_> {
         load_draft: impl FnOnce(&M) -> Option<Draft>,
         cases: &[Case],
     ) {
-        let tokenizer = Tokenizer::from_metadata(&self.file.header().metadata).unwrap();
+        let tokenizer = Tokenizer::from_metadata(self.metadata).unwrap();
         let prompts = self.prompts(&tokenizer, cases);
         let allocated = || device.allocated_size() as f64 / 1e9;
         let model = load();

@@ -34,8 +34,17 @@ impl PreTokenizer {
         }
     }
 
+    /// The name, in GGUF metadata, of the pre-tokenizer whose regex a
+    /// `tokenizer.json` holds.
+    pub fn name_of(pattern: &str) -> Option<&'static str> {
+        // The regex here of NemoChonk's is not the model's own.
+        let named = ["qwen4", "inkling2"].into_iter();
+        let mut named = named.filter(|name| Self::named(name).map(Self::pattern) == Some(pattern));
+        named.next()
+    }
+
     /// The regex that splits text into pieces (HF `Split`, `isolated`).
-    fn pattern(self) -> &'static str {
+    pub fn pattern(self) -> &'static str {
         match self {
             Self::Qwen4 => QWEN4_PATTERN,
             Self::Inkling2 => INKLING2_PATTERN,
@@ -128,6 +137,15 @@ mod tests {
     fn pieces(pre: PreTokenizer, text: &str) -> Vec<&str> {
         let splitter = Splitter::new(pre).expect("the pattern must compile");
         splitter.split(text)
+    }
+
+    #[test]
+    fn a_regex_names_its_pre_tokenizer() {
+        for name in ["qwen4", "inkling2"] {
+            let pattern = PreTokenizer::named(name).unwrap().pattern();
+            assert_eq!(PreTokenizer::name_of(pattern), Some(name));
+        }
+        assert_eq!(PreTokenizer::name_of(r"\s+"), None);
     }
 
     #[test]

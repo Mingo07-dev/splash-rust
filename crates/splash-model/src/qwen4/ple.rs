@@ -7,12 +7,14 @@
 //! two cells a lane.
 
 use splash_gguf::header::Metadata;
-use splash_gguf::{GgufFile, TensorType, prefetch};
+use splash_gguf::{GgufFile, prefetch};
 use splash_metal::{Buffer, CommandGraph, Device, Storage};
 
 use super::Dimensions;
 use crate::metadata::mismatch;
-use crate::ops::{Block, MAX_BLOCK_ROWS, MAX_LANES, Tree, ngram_commit, path_rows};
+use crate::ops::{Block, MAX_BLOCK_ROWS, MAX_LANES, StoredRows, Tree, ngram_commit, path_rows};
+use crate::planes::unloadable;
+use crate::quant::QuantFormat;
 use crate::{ModelError, Result};
 
 /// Which rows of the table a token takes: one a head, by the hashes of the
@@ -125,6 +127,7 @@ fn on_path(tokens: &[u32], path: u32) -> Vec<u32> {
 #[derive(Clone, Debug)]
 pub struct PleTable<'a> {
     pub hash: PleHash,
+    format: &'static QuantFormat,
     bytes: &'a [u8],
     row_bytes: usize,
 }
@@ -135,13 +138,8 @@ impl<'a> PleTable<'a> {
         let tensor = file
             .tensor(name)
             .ok_or_else(|| ModelError::MissingTensor(name.into()))?;
-        if tensor.dtype != TensorType::IQ4_NL {
-            return Err(ModelError::TensorType {
-                name: name.into(),
-                dtype: tensor.dtype.name(),
-                wanted: "table rows",
-            });
-        }
+        let format =
+            QuantFormat::of(tensor.dtype).ok_or_else(|| unloadable(&tensor, "table rows"))?;
         let width = u64::from(dims.ple_head);
         let rows = match tensor.dims {
             [columns, rows, rest @ ..] if *columns == width && rest.iter().all(|&d| d == 1) => {
@@ -153,6 +151,7 @@ impl<'a> PleTable<'a> {
         };
         Ok(Self {
             hash: PleHash::from_metadata(&file.header().metadata, dims, rows)?,
+            format,
             row_bytes: tensor.bytes.len() / rows as usize,
             bytes: tensor.bytes,
         })
@@ -184,7 +183,7 @@ pub struct PleStep {
     pub block: Block,
     pub lanes: Vec<PleLaneStep>,
     /// The table rows of every row's heads, as stored, and their places.
-    pub table_rows: Buffer,
+    pub table_rows: StoredRows,
     pub slots: Buffer,
     /// The rows' normalized gated values, which accepting reads.
     pub convolution_input: Buffer,
@@ -360,7 +359,11 @@ impl PleStates {
         let slots: Vec<u32> = (0..rows.len() as u32).collect();
         Ok(PleStep {
             block,
-            table_rows: device.buffer_with(&table.gather(&rows))?,
+            table_rows: StoredRows {
+                format: table.format,
+                buffer: device.buffer_with(&table.gather(&rows))?,
+                count: rows.len() as u32,
+            },
             slots: device.buffer_with(&slots)?,
             convolution_input: inputs,
             lanes: steps,
@@ -481,6 +484,7 @@ mod tests {
                     offsets: vec![0; 16],
                     ..hash()
                 },
+                format: QuantFormat::of(splash_gguf::TensorType::IQ4_NL).unwrap(),
                 bytes,
                 row_bytes: 72,
             }

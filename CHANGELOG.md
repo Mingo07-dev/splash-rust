@@ -3,6 +3,14 @@
 ## Unreleased
 
 - `splash serve --mmproj` takes pictures with Qwen4-35B-A3B and NemoChonk Nano too.
+- Split GGUF files are read: give the first part.
+- Published files that now run as they are: unsloth's Qwen4-35B-A3B UD-Q4_K_XL (two
+  parts), ISTA-DASLab's NemoChonk Nano GSQ-RCO IQ3_XXS, whose tensors are of many types,
+  and Meta's Muse Glimmer NVFP4 (a safetensors folder) with its NVFP4 draft.
+
+Known limits: on an M1, Muse Glimmer's NVFP4 is slower than its INT4 file (23 tok/s
+against 32 with a draft), and NemoChonk's GSQ-RCO a little slower than the LiberShift file
+(49 against 52).
 
 ## 0.1.0
 

@@ -9,10 +9,10 @@ use std::str::FromStr;
 use std::time::Instant;
 
 use splash_engine::decode::{Finish, Sequence, generate};
-use splash_gguf::GgufFile;
 use splash_metal::Device;
 use splash_model::ModelError;
 use splash_model::draft::Draft;
+use splash_model::model_file::ModelFile;
 use splash_model::sampling::Sampling;
 use splash_model::target::TargetModel;
 use splash_tokenizer::Tokenizer;
@@ -166,7 +166,7 @@ impl Pending {
 
 /// Continues the text with the model asked for, whatever its family.
 pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
-    let file = GgufFile::open(&options.model)?;
+    let file = ModelFile::open(&options.model)?;
     match Family::of(&file)? {
         Family::Qwen4 => go_on(options, &file, load::qwen4),
         Family::Glimmer => go_on(options, &file, load::glimmer),
@@ -177,10 +177,10 @@ pub fn run(options: &Options) -> Result<(), Box<dyn Error>> {
 /// Writes the text to stdout as it comes, and how fast it came to stderr.
 fn go_on<'a, M: TargetModel>(
     options: &Options,
-    file: &'a GgufFile,
-    load: impl FnOnce(&Device, &'a GgufFile, Option<&str>) -> Result<(M, Option<Draft>), ModelError>,
+    file: &'a ModelFile,
+    load: impl FnOnce(&Device, &'a ModelFile, Option<&str>) -> Result<(M, Option<Draft>), ModelError>,
 ) -> Result<(), Box<dyn Error>> {
-    let metadata = &file.header().metadata;
+    let metadata = file.metadata();
     let tokenizer = Tokenizer::from_metadata(metadata)?;
     let prompt = tokenizer.encode_raw(&options.prompt.read()?);
     if prompt.is_empty() {

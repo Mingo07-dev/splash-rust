@@ -4,14 +4,16 @@
 //! runtime/model/GgufImage.cpp and GgufPreparation.cpp (Apache-2.0; see
 //! NOTICE). Changes: only the fused tensors M6 Cyber stores.
 
-use splash_gguf::{GgufFile, TensorType};
-use splash_metal::{Buffer, Device};
+use splash_gguf::GgufFile;
+use splash_metal::Device;
 
 use super::Dimensions;
 use crate::Result;
+use crate::ops::StoredRows;
 use crate::planes::{
     FloatAs, Floats, MlpWeights, Order, Planes, RowRange, TensorLoader, unloadable,
 };
+use crate::quant::QuantFormat;
 
 /// One hyper-connection mix.
 #[derive(Clone, Debug)]
@@ -102,16 +104,18 @@ impl<'a> WeightLoader<'a> {
         Self { tensors, dims }
     }
 
-    /// The token embedding's rows as stored, which `gguf_embed_iq4nl` gathers.
-    pub fn embedding(&self) -> Result<Buffer> {
-        let name = "token_embd.weight";
+    /// The token embedding's rows.
+    pub fn embedding(&self) -> Result<StoredRows> {
+        let count = self.dims.vocabulary;
         let tensor = self
             .tensors
-            .tensor(name, self.dims.vocabulary, self.dims.hidden)?;
-        if tensor.dtype != TensorType::IQ4_NL {
-            return Err(unloadable(&tensor, "embedding rows"));
-        }
-        Ok(self.tensors.device.buffer_with(tensor.bytes)?)
+            .tensor("token_embd.weight", count, self.dims.hidden)?;
+        Ok(StoredRows {
+            format: QuantFormat::of(tensor.dtype)
+                .ok_or_else(|| unloadable(&tensor, "embedding rows"))?,
+            buffer: self.tensors.device.buffer_with(tensor.bytes)?,
+            count,
+        })
     }
 
     pub fn head(&self) -> Result<HeadWeights> {

@@ -15,7 +15,7 @@ use splash_model::sampling::Sampling;
 use splash_model::target::{PictureRows, TargetModel, TargetScratch, TargetStates};
 use splash_model::vision::{PatchGrid, VisionTower};
 
-use super::{FOLDER, ids, shared};
+use super::{folder, ids, shared};
 
 /// Tokens after a prompt, at least: the draft's are compared past short answers.
 const COUNT: usize = 48;
@@ -62,7 +62,7 @@ pub struct Oracle {
 
 impl Oracle {
     pub fn read(family: &str) -> Self {
-        let folder = format!("{FOLDER}/{family}/vision");
+        let folder = format!("{}/{family}/vision", folder());
         let found = |name: &str| {
             let text = std::fs::read_to_string(format!("{folder}/{name}.json")).ok()?;
             Some(serde_json::from_str(&text).unwrap())

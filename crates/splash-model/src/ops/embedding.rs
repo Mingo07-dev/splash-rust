@@ -1,12 +1,13 @@
 //! The token embedding.
 //!
 //! Translated in part from paperniuk/splash 1.8.2-m1 (9fbac1ee),
-//! runtime/ops/Embedding.cpp (Apache-2.0; see NOTICE). Changes: only IQ4_NL
-//! and Q4_K rows.
+//! runtime/ops/Embedding.cpp (Apache-2.0; see NOTICE). Changes: only
+//! whole tables, not rotated ones.
 
 use splash_metal::{Buffer, CommandGraph, PipelineKey, Size3};
 
 use super::{GROUP_THREADS, dispatch};
+use crate::quant::QuantFormat;
 
 /// `GgufEmbedParams`.
 #[repr(C)]
@@ -17,52 +18,41 @@ struct EmbedParams {
     hidden: u32,
 }
 
-/// Gathers the row of each of `rows` u32 tokens from IQ4_NL `weights` as
-/// stored into bf16 `output`.
-pub fn embed_iq4_nl(
-    graph: &mut CommandGraph,
-    tokens: &Buffer,
-    weights: &Buffer,
-    output: &Buffer,
-    rows: u32,
-    vocabulary: u32,
-    hidden: u32,
-) {
-    let sizes = [rows, vocabulary, hidden];
-    gather(graph, "gguf_embed_iq4nl", [tokens, weights, output], sizes);
+/// `count` rows of a table as the file stores them, in the blocks of `format`.
+#[derive(Clone, Debug)]
+pub struct StoredRows {
+    pub format: &'static QuantFormat,
+    pub buffer: Buffer,
+    pub count: u32,
 }
 
-/// [`embed_iq4_nl`] from Q4_K `weights`.
-pub fn embed_q4_k(
+/// Gathers the row of each of `rows` u32 tokens from the `hidden` wide `table`
+/// into bf16 `output`.
+pub fn embed_rows(
     graph: &mut CommandGraph,
     tokens: &Buffer,
-    weights: &Buffer,
+    table: &StoredRows,
     output: &Buffer,
     rows: u32,
-    vocabulary: u32,
     hidden: u32,
 ) {
-    let sizes = [rows, vocabulary, hidden];
-    gather(graph, "gguf_embed_q4k", [tokens, weights, output], sizes);
+    let kernel = format!("gguf_embed_{}", table.format.name);
+    let buffers = [tokens, &table.buffer, output];
+    gather(graph, &kernel, buffers, [rows, table.count, hidden]);
 }
 
-/// [`embed_q4_k`] into fp32 `output`, where the rows are exact.
-pub fn embed_q4_k_f32(
+/// [`embed_rows`] into fp32 `output`, where the rows are exact.
+pub fn embed_rows_f32(
     graph: &mut CommandGraph,
     tokens: &Buffer,
-    weights: &Buffer,
+    table: &StoredRows,
     output: &Buffer,
     rows: u32,
-    vocabulary: u32,
     hidden: u32,
 ) {
-    let sizes = [rows, vocabulary, hidden];
-    gather(
-        graph,
-        "gguf_embed_f32_q4k",
-        [tokens, weights, output],
-        sizes,
-    );
+    let kernel = format!("gguf_embed_f32_{}", table.format.name);
+    let buffers = [tokens, &table.buffer, output];
+    gather(graph, &kernel, buffers, [rows, table.count, hidden]);
 }
 
 fn gather(graph: &mut CommandGraph, kernel: &str, buffers: [&Buffer; 3], sizes: [u32; 3]) {

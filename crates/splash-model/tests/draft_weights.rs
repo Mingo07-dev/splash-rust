@@ -1,5 +1,5 @@
 //! A draft's weights in the GPU's tiles, against those of its file on the CPU:
-//! M6's, stored in bf16, and Muse Glimmer's, most of them packed.
+//! M6's, stored in bf16, and Muse Glimmer's, most of them packed or in NVFP4.
 //!
 //! Run: `SPLASH_RUST_DRAFT=<folder> SPLASH_RUST_GLIMMER_DRAFT=<folder> cargo test
 //! -p splash-model --release --test draft_weights -- --ignored --nocapture`
@@ -11,6 +11,7 @@ mod common;
 
 use std::path::PathBuf;
 
+use common::nvfp4::nvfp4_row;
 use common::*;
 use splash_gguf::{TensorType, dequantize_to_vec};
 use splash_metal::Device;
@@ -24,13 +25,13 @@ use splash_model::glimmer::dimensions::GLIMMER_30B;
 use splash_model::ops::CONV_STAGES;
 use splash_model::planes::{Floats, Planes};
 use splash_model::qwen4::dimensions::QWEN4_35B;
-use splash_model::safetensors::SafetensorsFile;
+use splash_model::safetensors::Safetensors;
 use splash_model::selection::RowMode;
 use splash_model::target::TargetSizes;
 
 /// A tensor's rows on the CPU, as the kernels are to multiply them.
 struct Rows<'a> {
-    file: &'a SafetensorsFile,
+    file: &'a Safetensors,
     stem: &'a str,
     rows: usize,
     columns: usize,
@@ -45,6 +46,9 @@ impl Rows<'_> {
                 dequantize_affine4(&quantize_affine4(stored).unwrap())
             }
             StoredProjections::FractionalQ4 => self.packed_row(row),
+            StoredProjections::Nvfp4 => {
+                nvfp4_row(self.file, self.stem, [self.rows, self.columns], row)
+            }
         }
     }
 
@@ -86,7 +90,7 @@ impl Rows<'_> {
 
 struct Checked<'a> {
     device: &'a Device,
-    file: &'a SafetensorsFile,
+    file: &'a Safetensors,
 }
 
 impl Checked<'_> {
@@ -154,7 +158,7 @@ fn check_draft(variable: &str, target: TargetSizes) {
     let start = std::time::Instant::now();
     let weights = DraftWeights::load(device, &folder, &dims).unwrap();
     println!("loaded in {:.2?}", start.elapsed());
-    let file = &SafetensorsFile::open(folder.join("model.safetensors")).unwrap();
+    let file = &Safetensors::open(&folder).unwrap();
     let checked = Checked { device, file };
     let projection =
         |stems: &[(&str, u32)], planes| checked.planes(dims.projections, stems, planes);

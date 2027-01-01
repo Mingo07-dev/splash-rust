@@ -2,7 +2,7 @@
 
 M6 is asked through LLMBar, whose model must be up, and keeps splash-m1 1.8.2-m1's tool. Muse
 Glimmer has no place in LLMBar: ``serve`` starts splash-m1 1.9.1-m1.1 for it with a home of
-its own and stops it at the end. So it does for the pictures of M6 (``qwen4``), with
+its own and stops it at the end. So it does for Qwen4 files but M6's texts (``qwen4``), with
 ``SPLASH_RUST_M6_GGUF``, ``SPLASH_RUST_DRAFT`` and ``SPLASH_RUST_M6_MMPROJ``. Glimmer's files
 are named by three variables:
 ``SPLASH_RUST_GLIMMER_GGUF``, ``SPLASH_RUST_GLIMMER_DRAFT`` (a folder) and
@@ -29,9 +29,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-ORACLE = ROOT / "testdata" / "oracle"
+# Of another file of a family than the usual one, a folder of their own.
+ORACLE = Path(os.environ.get("SPLASH_RUST_ORACLE") or ROOT / "testdata" / "oracle").absolute()
 SUPPORT = Path("Library") / "Application Support"
 SETTINGS = Path.home() / SUPPORT / "LLMBar" / "settings.json"
+PIN_182 = "1.8.2-m1"
 RELEASE_191 = "splash-1.9.1-m1.1-arm64-macos26"
 START_TIMEOUT_S = 600
 STOP_TIMEOUT_S = 60
@@ -76,7 +78,7 @@ class Family:
 
     @property
     def metallib(self) -> Path:
-        if self.name == "m6":
+        if self.pin == PIN_182:
             engine = Path.home() / SUPPORT / "Splash-M1" / "current" / "engine"
         else:
             engine = _folder_191() / RELEASE_191 / "engine"
@@ -91,7 +93,7 @@ class Family:
 
 
 FAMILIES = {
-    "m6": Family("m6", ORACLE, "1.8.2-m1", 8080, "local/qwen4-m6", "SPLASH_RUST_M6_GGUF", 20),
+    "m6": Family("m6", ORACLE, PIN_182, 8080, "local/qwen4-m6", "SPLASH_RUST_M6_GGUF", 20),
     "glimmer": Family(
         "glimmer",
         ORACLE / "glimmer",
@@ -106,11 +108,12 @@ FAMILIES = {
         "SPLASH_RUST_GLIMMER_DRAFT",
         "SPLASH_RUST_GLIMMER_MMPROJ",
     ),
-    # M6 as the engine of the pictures runs it; its texts' references are ``m6``'s.
+    # Any file of the family; M6's texts are ``m6``'s. Served by 1.9.1-m1.1, but its logits are
+    # 1.8.2-m1's, which our kernels follow: 1.9.1 rounds this graph otherwise.
     "qwen4": Family(
         "qwen4",
         ORACLE / "qwen4",
-        None,
+        PIN_182,
         8096,
         "local/qwen4",
         "SPLASH_RUST_M6_GGUF",

@@ -20,7 +20,7 @@ use common::glimmer::{Glimmer, HIDDEN};
 use common::rows::run;
 use common::steps::{DRAFT_ROWS, chunks, differing, logits_after, logits_row};
 use common::vision::projector_path;
-use common::{ORACLE, ids_of};
+use common::{ids_of, oracle};
 use serde_json::Value;
 use splash_gguf::GgufFile;
 use splash_metal::{Buffer, CommandGraph, Device};
@@ -63,7 +63,7 @@ struct Picture {
 
 /// The value called `name` in a file of `scripts/oracle/dump_vision.py`.
 fn named(file: &str, list: &str, name: &str) -> Value {
-    let text = std::fs::read_to_string(format!("{ORACLE}/glimmer/vision/{file}.json"));
+    let text = std::fs::read_to_string(format!("{}/glimmer/vision/{file}.json", oracle()));
     let value: Value = serde_json::from_str(&text.expect(file)).unwrap();
     let list = value.pointer(list).unwrap().as_array().unwrap();
     list.iter().find(|v| v["name"] == name).expect(name).clone()
@@ -75,7 +75,7 @@ impl Picture {
         let case = named("cases", "/pictures", name);
         let [height, width] = serde_json::from_value(case["grid"].clone()).unwrap();
         let grid = PatchGrid::new(height, width).unwrap();
-        let pixels = std::fs::read(format!("{ORACLE}/glimmer/vision/pixels/{name}.bin"));
+        let pixels = std::fs::read(format!("{}/glimmer/vision/pixels/{name}.bin", oracle()));
         let file = GgufFile::open(projector_path()).expect("the projector opens");
         let tower = VisionTower::load(device, &file).unwrap();
         let encoded = tower.encode_reported(device, &pixels.unwrap(), grid);

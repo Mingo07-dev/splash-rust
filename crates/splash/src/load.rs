@@ -8,6 +8,7 @@ use splash_metal::Device;
 use splash_model::draft::Draft;
 use splash_model::glimmer::dimensions::ARCHITECTURE as GLIMMER;
 use splash_model::glimmer::graph::Model as Glimmer;
+use splash_model::model_file::ModelFile;
 use splash_model::nemochonk::dimensions::ARCHITECTURE as NEMO_CHONK;
 use splash_model::nemochonk::graph::Model as NemoChonk;
 use splash_model::qwen4::dimensions::ARCHITECTURE as QWEN4;
@@ -26,8 +27,8 @@ pub enum Family {
 
 impl Family {
     /// That of the model in `file`.
-    pub fn of(file: &GgufFile) -> Result<Self> {
-        let refused = match file.header().metadata.get_str("general.architecture")? {
+    pub fn of(file: &ModelFile) -> Result<Self> {
+        let refused = match file.metadata().get_str("general.architecture")? {
             Some(QWEN4) => return Ok(Self::Qwen4),
             Some(GLIMMER) => return Ok(Self::Glimmer),
             Some(NEMO_CHONK) => return Ok(Self::NemoChonk),
@@ -44,9 +45,10 @@ impl Family {
 /// then changes no token, or how likely each is if they are drawn.
 pub fn qwen4<'a>(
     device: &Device,
-    file: &'a GgufFile,
+    file: &'a ModelFile,
     draft: Option<&str>,
 ) -> Result<(Model<'a>, Option<Draft>)> {
+    let file = file.gguf()?;
     let mut model = Model::load(device, file)?;
     model.mode = RowMode::Independent;
     let draft = draft_of(device, file, &model, draft)?;
@@ -56,21 +58,24 @@ pub fn qwen4<'a>(
 /// The same of the Muse Glimmer model in `file`.
 pub fn glimmer<'a>(
     device: &Device,
-    file: &'a GgufFile,
+    file: &'a ModelFile,
     draft: Option<&str>,
 ) -> Result<(Glimmer<'a>, Option<Draft>)> {
     let mut model = Glimmer::load(device, file)?;
     model.mode = RowMode::Independent;
-    let draft = draft_of(device, file, &model, draft)?;
+    // Its head has no narrower parts.
+    let load = |folder| Draft::with_heads(device, Path::new(folder), &model, Vec::new());
+    let draft = draft.map(load).transpose()?;
     Ok((model, draft))
 }
 
 /// The same of the NemoChonk model in `file`.
 pub fn nemo_chonk<'a>(
     device: &Device,
-    file: &'a GgufFile,
+    file: &'a ModelFile,
     draft: Option<&str>,
 ) -> Result<(NemoChonk<'a>, Option<Draft>)> {
+    let file = file.gguf()?;
     let mut model = NemoChonk::load(device, file)?;
     model.mode = RowMode::Independent;
     let draft = draft_of(device, file, &model, draft)?;

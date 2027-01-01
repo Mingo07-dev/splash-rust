@@ -9,7 +9,7 @@ use splash_model::ops::{MAX_PROMPT_ROWS, Tree};
 use splash_model::reference::argmax;
 use splash_model::target::{TargetModel, TargetScratch, TargetStates};
 
-use super::ORACLE;
+use super::oracle;
 use super::rows::run;
 
 /// The most rows of a prompt, which takes one step.
@@ -54,7 +54,7 @@ struct Teacher {
 impl Teacher {
     /// A text of the oracle's `set`.
     fn read(set: &str, name: &str) -> Self {
-        let path = format!("{ORACLE}/{set}/teacher/{name}.json");
+        let path = format!("{}/{set}/teacher/{name}.json", oracle());
         let text = std::fs::read_to_string(path).expect(name);
         let value: Value = serde_json::from_str(&text).unwrap();
         let id = |v: &Value| v.as_u64().unwrap() as u32;

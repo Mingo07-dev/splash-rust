@@ -22,10 +22,12 @@ pub struct TensorInfo {
     pub dtype: TensorType,
     /// Dimensions as stored in the file, fastest-varying first (ggml order).
     pub dims: Vec<u64>,
-    /// Offset of the data, relative to [`TensorIndex::data_offset`].
+    /// Offset of the data, relative to the data section of its part.
     pub offset: u64,
     /// Size of the data in bytes.
     pub n_bytes: u64,
+    /// The part of a split file that holds the data; 0 of a whole one.
+    pub part: usize,
 }
 
 impl TensorInfo {
@@ -40,7 +42,7 @@ impl TensorInfo {
 /// The tensor-info table of a GGUF file, in file order, with name lookup.
 #[derive(Debug, Clone, PartialEq)]
 pub struct TensorIndex {
-    /// Absolute file offset of the tensor data section.
+    /// Absolute file offset of the tensor data section, in the first part.
     data_offset: u64,
     /// Tensor infos, in file order.
     tensors: Vec<TensorInfo>,
@@ -49,9 +51,22 @@ pub struct TensorIndex {
 }
 
 impl TensorIndex {
-    /// Absolute file offset of the tensor data section.
+    /// Absolute file offset of the tensor data section, in the first part of a
+    /// split file.
     pub fn data_offset(&self) -> u64 {
         self.data_offset
+    }
+
+    /// Takes the tensors of a split file's next `part` after its own.
+    pub(crate) fn append(&mut self, other: TensorIndex, part: usize) -> Result<()> {
+        for tensor in other.tensors {
+            let index = self.tensors.len();
+            if self.by_name.insert(tensor.name.clone(), index).is_some() {
+                return Err(GgufError::DuplicateTensor(tensor.name));
+            }
+            self.tensors.push(TensorInfo { part, ..tensor });
+        }
+        Ok(())
     }
 
     /// Returns the tensor named `name`.
@@ -154,6 +169,7 @@ fn read_entry(reader: &mut Reader<'_>) -> Result<TensorInfo> {
         dims,
         offset,
         n_bytes,
+        part: 0,
     })
 }
 

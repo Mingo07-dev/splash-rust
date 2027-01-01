@@ -48,7 +48,7 @@ impl<'a> Chain<'a> {
     fn new(glimmer: &'a Glimmer, model: &'a Model, layers: usize) -> Self {
         let head_norm = |layer: usize, name: &str| {
             let name = format!("blk.{layer}.{name}.weight");
-            stored(&glimmer.file, &name, 1, (0..128).map(paired))
+            stored(glimmer.gguf(), &name, 1, (0..128).map(paired))
         };
         let attention = |layer| {
             let attention = GlimmerAttention {
@@ -70,7 +70,7 @@ impl<'a> Chain<'a> {
     }
 
     fn row(&self, name: &str, row: usize) -> Vec<f32> {
-        stored(&self.glimmer.file, name, HIDDEN, once(row))
+        stored(self.glimmer.gguf(), name, HIDDEN, once(row))
     }
 
     fn norm(&self, layer: usize, name: &str) -> Vec<f32> {

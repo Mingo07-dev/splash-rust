@@ -18,7 +18,7 @@ use super::state::{GdnPrefill, GdnStates, GdnStep};
 use super::weights::{HeadWeights, HyperWeights, LayerWeights, MixerWeights, WeightLoader};
 use crate::ops::{
     Block, HyperOps, Input, InputTable, LinearOps, LinearScratch, MAX_BLOCK_ROWS, MoeScratch,
-    RowsAt, Target, Tree, copy_rows, embed_iq4_nl,
+    RowsAt, StoredRows, Target, Tree, copy_rows, embed_rows,
 };
 use crate::scratch::{Rows, linear_scratch};
 use crate::selection::RowMode;
@@ -37,7 +37,7 @@ pub struct Model<'a> {
     pub head: HeadWeights,
     /// Of the steps, their scratch and their graphs alike.
     pub mode: RowMode,
-    embedding: Buffer,
+    embedding: StoredRows,
     table: PleTable<'a>,
     cores: u32,
 }
@@ -407,9 +407,8 @@ impl<'a> Model<'a> {
         output: &Buffer,
         rows: u32,
     ) {
-        let (weights, dims) = (&self.embedding, &self.dims);
-        let (vocabulary, hidden) = (dims.vocabulary, dims.hidden);
-        embed_iq4_nl(graph, tokens, weights, output, rows, vocabulary, hidden);
+        let hidden = self.dims.hidden;
+        embed_rows(graph, tokens, &self.embedding, output, rows, hidden);
     }
 
     /// Runs a layer after the one before it. Where [`Self::defers_combine`],

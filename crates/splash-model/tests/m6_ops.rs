@@ -13,7 +13,7 @@ use splash_metal::{Buffer, CommandGraph, Device, Storage};
 use splash_model::float::bf16_round;
 use splash_model::ops::{
     HyperMix, HyperOps, HyperScratch, Input, LinearOps, LinearScratch, PACKED_STRIDE, TARGET_PAIRS,
-    Target, embed_iq4_nl, float_projection, rms_norm, target_rope_tables,
+    Target, embed_rows, float_projection, rms_norm, target_rope_tables,
 };
 use splash_model::planes::{Floats, Planes};
 use splash_model::qwen4::Dimensions;
@@ -77,7 +77,7 @@ fn embedding_rows_are_the_stored_rows_in_bf16() {
     let output = m6.bf16(tokens.len() * HIDDEN);
     let ids = m6.device.buffer_with(&tokens).unwrap();
     let rows = tokens.len() as u32;
-    m6.run(|g| embed_iq4_nl(g, &ids, &weights, &output, rows, QWEN4_35B.vocabulary, 2048));
+    m6.run(|g| embed_rows(g, &ids, &weights, &output, rows, 2048));
     let stored = m6.stored(
         "token_embd.weight",
         HIDDEN,

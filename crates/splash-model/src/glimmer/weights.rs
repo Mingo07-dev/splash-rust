@@ -7,14 +7,19 @@
 //! embedding's rows are copied from the mapped file as steps need them, never
 //! the table.
 
-use splash_gguf::{GgufFile, TensorType, prefetch};
-use splash_metal::{Buffer, Device, Storage};
+use splash_gguf::{GgufFile, Metadata, prefetch};
+use splash_metal::{Buffer, Device};
 
 use super::Dimensions;
+use super::checkpoint::Checkpoint;
 use crate::Result;
+use crate::model_file::ModelFile;
+use crate::nvfp4::{Nvfp4Weights, nvfp4_blocks};
+use crate::ops::StoredRows;
 use crate::planes::{
     Floats, MlpWeights, Order, Planes, RowRange, TensorLoader, tensor_of, unloadable,
 };
+use crate::quant::{NVFP4, QuantFormat};
 
 #[derive(Clone, Debug)]
 pub struct AttentionWeights {
@@ -38,11 +43,64 @@ pub struct LayerWeights {
     pub mlp_post_norm: Floats,
 }
 
+/// The final norm's `weights`, times the logits' multiplier.
+pub(super) fn scaled_norm(device: &Device, dims: &Dimensions, weights: Vec<f32>) -> Result<Floats> {
+    let scaled = |weight: f32| (f64::from(weight) * dims.logit_multiplier) as f32;
+    let weights: Vec<f32> = weights.into_iter().map(scaled).collect();
+    Floats::row(device, &weights)
+}
+
+/// Where a model's weights are.
+#[derive(Clone, Copy)]
+pub enum Source<'a> {
+    Gguf(&'a GgufFile),
+    Checkpoint(&'a Checkpoint),
+}
+
+impl<'a> From<&'a GgufFile> for Source<'a> {
+    fn from(file: &'a GgufFile) -> Self {
+        Self::Gguf(file)
+    }
+}
+
+impl<'a> From<&'a Checkpoint> for Source<'a> {
+    fn from(checkpoint: &'a Checkpoint) -> Self {
+        Self::Checkpoint(checkpoint)
+    }
+}
+
+impl<'a> From<&'a ModelFile> for Source<'a> {
+    fn from(file: &'a ModelFile) -> Self {
+        match file {
+            ModelFile::Gguf(file) => Self::Gguf(file),
+            ModelFile::Checkpoint(checkpoint) => Self::Checkpoint(checkpoint),
+        }
+    }
+}
+
+impl<'a> Source<'a> {
+    pub(super) fn metadata(self) -> &'a Metadata {
+        match self {
+            Self::Gguf(file) => &file.header().metadata,
+            Self::Checkpoint(checkpoint) => &checkpoint.metadata,
+        }
+    }
+}
+
+/// The embedding table, about 750 MB, left in the mapped file.
+#[derive(Clone, Debug)]
+enum Table<'a> {
+    Blocks {
+        format: &'static QuantFormat,
+        rows: &'a [u8],
+    },
+    Nvfp4(Nvfp4Weights<'a>),
+}
+
 #[derive(Clone, Debug)]
 pub struct EmbeddingWeights<'a> {
-    /// The table, 756 MB, left in the mapped file.
-    table: &'a [u8],
-    row_bytes: usize,
+    table: Table<'a>,
+    vocabulary: usize,
     /// The norm its rows pass before the first layer: ones, as it has no
     /// weights.
     pub norm: Floats,
@@ -51,42 +109,65 @@ pub struct EmbeddingWeights<'a> {
 /// The embedding table's rows of some tokens.
 #[derive(Clone, Debug)]
 pub struct TokenRows {
-    /// Q4_K rows as stored, one a token.
-    pub table: Buffer,
+    /// One a token.
+    pub table: StoredRows,
     /// Which of them is each token's: u32.
     pub places: Buffer,
-    pub count: u32,
 }
 
 impl<'a> EmbeddingWeights<'a> {
-    pub fn open(device: &Device, file: &'a GgufFile, dims: &Dimensions) -> Result<Self> {
-        let tensor = tensor_of(file, "token_embd.weight", dims.vocabulary, dims.hidden)?;
-        if tensor.dtype != TensorType::Q4_K {
-            return Err(unloadable(&tensor, "embedding rows"));
-        }
+    pub fn open(device: &Device, source: impl Into<Source<'a>>, dims: &Dimensions) -> Result<Self> {
+        let table = match source.into() {
+            Source::Gguf(file) => {
+                let tensor = tensor_of(file, "token_embd.weight", dims.vocabulary, dims.hidden)?;
+                Table::Blocks {
+                    format: QuantFormat::of(tensor.dtype)
+                        .ok_or_else(|| unloadable(&tensor, "embedding rows"))?,
+                    rows: tensor.bytes,
+                }
+            }
+            Source::Checkpoint(checkpoint) => Table::Nvfp4(checkpoint.embedding(dims)?),
+        };
         Ok(Self {
-            table: tensor.bytes,
-            row_bytes: tensor.bytes.len() / dims.vocabulary as usize,
+            table,
+            vocabulary: dims.vocabulary as usize,
             norm: Floats::row(device, &vec![1.0; dims.hidden as usize])?,
         })
     }
 
-    /// The rows of `tokens`, all of the vocabulary. Some may still be on the
-    /// disk, so all are asked for before the first is read.
+    /// The rows of `tokens`, all of the vocabulary.
     pub fn rows(&self, device: &Device, tokens: &[u32]) -> Result<TokenRows> {
-        let row_bytes = self.row_bytes;
-        let row = |&token: &u32| &self.table[token as usize * row_bytes..][..row_bytes];
-        tokens.iter().map(row).for_each(prefetch);
-        let table = device.buffer(tokens.len() * row_bytes, Storage::Shared)?;
-        for (place, row) in tokens.iter().map(row).enumerate() {
-            table.view(place * row_bytes, row_bytes)?.write(row)?;
-        }
         let count = tokens.len() as u32;
+        let (format, buffer) = match &self.table {
+            Table::Blocks { format, rows } => {
+                (*format, device.buffer_with(&self.gather(rows, tokens))?)
+            }
+            Table::Nvfp4(weights) => {
+                let blocks = nvfp4_blocks(Nvfp4Weights {
+                    codes: &self.gather(weights.codes, tokens),
+                    scales: &self.gather(weights.scales, tokens),
+                    tensor_scale: weights.tensor_scale,
+                })?;
+                (&NVFP4, device.buffer_with(&blocks)?)
+            }
+        };
         Ok(TokenRows {
-            table,
+            table: StoredRows {
+                format,
+                buffer,
+                count,
+            },
             places: device.buffer_with(&(0..count).collect::<Vec<_>>())?,
-            count,
         })
+    }
+
+    /// The rows of `tokens` in a `table` of the vocabulary's. Some may still be
+    /// on the disk, so all are asked for before the first is read.
+    fn gather(&self, table: &[u8], tokens: &[u32]) -> Vec<u8> {
+        let row_bytes = table.len() / self.vocabulary;
+        let row = |&token: &u32| &table[token as usize * row_bytes..][..row_bytes];
+        tokens.iter().map(row).for_each(prefetch);
+        tokens.iter().flat_map(row).copied().collect()
     }
 }
 
@@ -98,31 +179,62 @@ pub struct HeadWeights {
 }
 
 pub struct WeightLoader<'a> {
-    tensors: TensorLoader<'a>,
+    device: &'a Device,
+    source: Source<'a>,
     dims: &'a Dimensions,
 }
 
 impl<'a> WeightLoader<'a> {
-    pub fn new(device: &'a Device, file: &'a GgufFile, dims: &'a Dimensions) -> Self {
+    pub fn new(device: &'a Device, source: impl Into<Source<'a>>, dims: &'a Dimensions) -> Self {
+        let source = source.into();
+        Self {
+            device,
+            source,
+            dims,
+        }
+    }
+
+    pub fn head(&self) -> Result<HeadWeights> {
+        let (device, dims) = (self.device, self.dims);
+        match self.source {
+            Source::Gguf(file) => GgufLoader::new(device, file, dims).head(),
+            Source::Checkpoint(checkpoint) => checkpoint.head(device, dims),
+        }
+    }
+
+    pub fn layer(&self, layer: u32) -> Result<LayerWeights> {
+        let (device, dims) = (self.device, self.dims);
+        match self.source {
+            Source::Gguf(file) => GgufLoader::new(device, file, dims).layer(layer),
+            Source::Checkpoint(checkpoint) => checkpoint.layer(device, dims, layer),
+        }
+    }
+}
+
+struct GgufLoader<'a> {
+    tensors: TensorLoader<'a>,
+    dims: &'a Dimensions,
+}
+
+impl<'a> GgufLoader<'a> {
+    fn new(device: &'a Device, file: &'a GgufFile, dims: &'a Dimensions) -> Self {
         let tensors = TensorLoader { device, file };
         Self { tensors, dims }
     }
 
-    pub fn head(&self) -> Result<HeadWeights> {
+    fn head(&self) -> Result<HeadWeights> {
         let d = self.dims;
         let norm = RowRange::whole("output_norm.weight", 1);
-        let scaled = |weight: f32| (f64::from(weight) * d.logit_multiplier) as f32;
         let norm = self.tensors.values(&norm, d.hidden)?;
-        let norm: Vec<f32> = norm.into_iter().map(scaled).collect();
         Ok(HeadWeights {
-            norm: Floats::row(self.tensors.device, &norm)?,
+            norm: scaled_norm(self.tensors.device, d, norm)?,
             output: self
                 .tensors
                 .planes("output.weight", d.vocabulary, d.hidden)?,
         })
     }
 
-    pub fn layer(&self, layer: u32) -> Result<LayerWeights> {
+    fn layer(&self, layer: u32) -> Result<LayerWeights> {
         let d = self.dims;
         let name = |tensor: &str| format!("blk.{layer}.{tensor}.weight");
         let norm = |tensor: &str| self.tensors.norm(&name(tensor), d.hidden);

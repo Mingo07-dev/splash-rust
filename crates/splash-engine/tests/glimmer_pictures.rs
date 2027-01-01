@@ -24,7 +24,7 @@ fn pictures_are_answers_the_oracle_and_gone_on_from() {
     let file = common::glimmer();
     let device = Device::new().unwrap();
     let model = common::load_glimmer(&device, &file);
-    let draft = common::glimmer_draft(&device, &file, &model);
+    let draft = common::glimmer_draft(&device, &model);
     let tower = Tower::load(&device, "SPLASH_RUST_GLIMMER_MMPROJ");
     answers_the_oracle("glimmer", &[], &device, &model, &draft, &tower);
     let long = &common::streams("glimmer/long")

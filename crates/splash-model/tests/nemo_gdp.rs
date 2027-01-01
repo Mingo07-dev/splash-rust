@@ -8,6 +8,8 @@
 
 mod common;
 
+use std::slice::from_ref;
+
 use common::nemo::{HIDDEN, Nemo, rows_of};
 use common::relative_error;
 use splash_metal::CommandGraph;
@@ -52,7 +54,7 @@ fn check(nemo: &Nemo, layer: u32, index: usize, steps: &[u32]) {
         let input = &inputs[first * HIDDEN..][..count * HIDDEN];
         first += count;
         let qkvg = nemo.project(&weights.qkvg, input, count);
-        let beta_alpha = nemo.project(&weights.beta_alpha, input, count);
+        let beta_alpha = nemo.project(from_ref(&weights.beta_alpha), input, count);
         let output = nemo.room(count * OUTPUT);
         let step = state.step(rows);
         nemo.run(|g| {

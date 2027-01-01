@@ -37,8 +37,9 @@ pub struct WriteWeights {
 
 #[derive(Clone, Debug)]
 pub struct GdpWeights {
-    /// The queries, the keys and the values of each write, then the gate.
-    pub qkvg: Planes,
+    /// The queries, the keys and the values of each write, then the gate, in
+    /// segments of one type each.
+    pub qkvg: Vec<Planes>,
     /// The beta of each write, then the alpha; then outputs that are zero.
     pub beta_alpha: Planes,
     /// Each channel's taps, the oldest row's first.
@@ -65,8 +66,9 @@ pub struct LayerNorm {
 
 #[derive(Clone, Debug)]
 pub struct SparseAttentionWeights {
-    /// The queries of all heads, then their one key, then their one value.
-    pub qkv: Planes,
+    /// The queries of all heads, then their one key, then their one value, in
+    /// segments of one type each.
+    pub qkv: Vec<Planes>,
     pub output: Planes,
     pub indexer_query_norm: LayerNorm,
     pub indexer_query: Planes,
@@ -80,6 +82,11 @@ pub struct SparseAttentionWeights {
 pub enum MixerWeights {
     Gdp(GdpWeights),
     SparseAttention(SparseAttentionWeights),
+}
+
+/// Outputs of a projection's `segments`.
+pub(crate) fn outputs(segments: &[Planes]) -> u32 {
+    segments.iter().map(|segment| segment.rows).sum()
 }
 
 /// Two projections with an activation between them.
@@ -249,15 +256,25 @@ impl LayerLoader<'_, '_> {
         self.loader.tensors.planes(&name, rows, columns)
     }
 
-    /// Projections of a hidden row, each of some outputs, as one.
-    fn fused(&self, parts: &[(&str, u32)]) -> Result<Planes> {
+    /// Projections of a hidden row, each of some outputs, one after another.
+    fn fused(&self, parts: &[(&str, u32)]) -> Result<Vec<Planes>> {
         let names: Vec<_> = parts.iter().map(|(name, _)| self.weight(name)).collect();
         let parts = names.iter().zip(parts);
         let ranges: Vec<_> = parts
             .map(|(name, &(_, rows))| RowRange::whole(name, rows))
             .collect();
-        let tensors = self.loader.tensors;
-        tensors.padded_plane_parts(&ranges, self.dims().hidden)
+        self.loader.tensors.plane_runs(&ranges, self.dims().hidden)
+    }
+
+    /// The betas of each write and the alphas, padded to whole tiles.
+    fn beta_alpha(&self) -> Result<Planes> {
+        let d = self.dims();
+        let [beta, alpha] = ["ssm_beta", "ssm_alpha"].map(|name| self.weight(name));
+        let ranges = [
+            RowRange::whole(&beta, d.gdp_writes * d.gdp_heads),
+            RowRange::whole(&alpha, d.gdp_heads),
+        ];
+        self.loader.tensors.padded_plane_parts(&ranges, d.hidden)
     }
 
     fn read(&self, streams: &str, norm: &str) -> Result<ReadWeights> {
@@ -282,10 +299,7 @@ impl LayerLoader<'_, '_> {
                 ("attn_v", writes * values),
                 ("attn_gate", values),
             ])?,
-            beta_alpha: self.fused(&[
-                ("ssm_beta", writes * d.gdp_heads),
-                ("ssm_alpha", d.gdp_heads),
-            ])?,
+            beta_alpha: self.beta_alpha()?,
             convolution: self.row("ssm_conv1d.weight", d.conv_taps * d.gdp_mixed())?,
             a: self.row("ssm_a.weight", d.gdp_heads)?,
             dt_bias: self.row("ssm_dt.bias", d.gdp_heads)?,

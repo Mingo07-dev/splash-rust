@@ -8,6 +8,8 @@
 
 mod common;
 
+use std::slice::from_ref;
+
 use common::nemo::{HIDDEN, Nemo, rows_of};
 use common::relative_error;
 use splash_metal::Buffer;
@@ -56,7 +58,7 @@ impl Attention<'_> {
         let step = state.step(rows).unwrap();
         let at = (&step, INDEX);
         let packed = nemo.project(&weights.qkv, input, count);
-        let index = nemo.project(&weights.indexer_key, input, count);
+        let index = nemo.project(from_ref(&weights.indexer_key), input, count);
         nemo.run(|g| store_keys(g, &NEMO_95B, weights, at, [&packed, &index]));
         let mut left = Step {
             packed: rows_of(&packed, count, PACKED),
@@ -80,7 +82,7 @@ impl Attention<'_> {
                 float_projection(g, &weights.indexer_weights, &input, target, rows).unwrap();
             });
             let normalized = rows_of(&normalized, count, HIDDEN);
-            let queries = nemo.project(&weights.indexer_query, &normalized, count);
+            let queries = nemo.project(from_ref(&weights.indexer_query), &normalized, count);
             let read = [&queries, &head_weights];
             nemo.run(|g| select_keys(g, &NEMO_95B, at, read, &self.scratch).unwrap());
             left.queries = rows_of(&queries, count, QUERIES);

@@ -12,7 +12,7 @@ use super::Dimensions;
 use super::graph::Step;
 use super::weights::{
     DenseWeights, FeedForwardWeights, GdpWeights, HeadWeights, LayerWeights, MixerWeights,
-    MoeWeights, SparseAttentionWeights,
+    MoeWeights, SparseAttentionWeights, outputs,
 };
 use crate::Result;
 use crate::ops::{
@@ -84,7 +84,12 @@ impl LayerScratch {
         tokens: u32,
     ) -> Result<Self> {
         let Layer { dims, linear, .. } = layers[0];
-        let planes = layers.iter().flat_map(Layer::planes).chain([&head.output]);
+        let joint = layers.iter().map(|layer| {
+            let segments = layer.joint();
+            (linear, segments.iter().collect(), outputs(segments))
+        });
+        let single = layers.iter().flat_map(Layer::planes).chain([&head.output]);
+        let single = single.map(|p| (linear, vec![p], p.rows));
         let experts = layers.iter().filter_map(Layer::experts);
         let routed = experts.flat_map(|experts| [&experts.latent_down, &experts.latent_up]);
         let held = Rows { device, rows };
@@ -94,8 +99,8 @@ impl LayerScratch {
             streams: held.f32(dims.streams * dims.hidden)?,
             normalized: held.bf16(dims.hidden)?,
             before_mixer: held.bf16(dims.hidden)?,
-            packed: held.bf16(widest(&|layer| layer.mixer_planes()[0].rows))?,
-            side: held.bf16(widest(&|layer| layer.mixer_planes()[1].rows))?,
+            packed: held.bf16(widest(&|layer| outputs(layer.joint())))?,
+            side: held.bf16(widest(&|layer| layer.mixer_planes()[0].rows))?,
             indexer_input: held.bf16(dims.hidden)?,
             indexer_queries: held.bf16(dims.indexer_width())?,
             indexer_weights: held.f32(INDEXER_WEIGHTS)?,
@@ -108,7 +113,7 @@ impl LayerScratch {
             gdp: GdpScratch::new(device, dims, rows)?,
             attention: SparseScratch::new(device, dims, rows, tokens)?,
             moe: LatentMoeScratch::new(device, dims, rows)?,
-            linear: linear_scratch(device, planes.map(|p| (linear, vec![p], p.rows)), rows)?,
+            linear: linear_scratch(device, joint.chain(single), rows)?,
             routed_linear: linear_scratch(device, routed.map(|p| (linear, vec![p], p.rows)), rows)?,
             captures: None,
         })
@@ -278,7 +283,7 @@ impl<'a> Layer<'a> {
         let [packed, side] = kept
             .as_ref()
             .map_or([packed, side], <[Buffer; 2]>::each_ref);
-        self.project(graph, &weights.qkvg, [normalized, packed], rows, scratch)?;
+        self.project_joint(graph, &weights.qkvg, [normalized, packed], rows, scratch)?;
         self.project(
             graph,
             &weights.beta_alpha,
@@ -315,7 +320,7 @@ impl<'a> Layer<'a> {
             update,
             ..
         } = scratch;
-        self.project(graph, &weights.qkv, [normalized, packed], rows, scratch)?;
+        self.project_joint(graph, &weights.qkv, [normalized, packed], rows, scratch)?;
         self.project(
             graph,
             &weights.indexer_key,
@@ -386,7 +391,7 @@ impl<'a> Layer<'a> {
             scratch: &scratch.moe,
         };
         let project = |graph: &mut CommandGraph, planes, rows_of| {
-            self.project_with(graph, planes, rows_of, rows, &scratch.routed_linear)
+            self.project_with(graph, &[planes], rows_of, rows, &scratch.routed_linear)
         };
         moe.route(graph, before_mixer)?;
         project(graph, &weights.latent_down, [before_mixer, latent])?;
@@ -422,35 +427,56 @@ impl<'a> Layer<'a> {
         rows: u32,
         scratch: &LayerScratch,
     ) -> Result<()> {
-        self.project_with(graph, planes, rows_of, rows, &scratch.linear)
+        self.project_with(graph, &[planes], rows_of, rows, &scratch.linear)
+    }
+
+    fn project_joint(
+        &self,
+        graph: &mut CommandGraph,
+        segments: &[Planes],
+        rows_of: [&Buffer; 2],
+        rows: u32,
+        scratch: &LayerScratch,
+    ) -> Result<()> {
+        let segments: Vec<_> = segments.iter().collect();
+        self.project_with(graph, &segments, rows_of, rows, &scratch.linear)
     }
 
     fn project_with(
         &self,
         graph: &mut CommandGraph,
-        planes: &Planes,
+        segments: &[&Planes],
         [input, output]: [&Buffer; 2],
         rows: u32,
         scratch: &LinearScratch,
     ) -> Result<()> {
-        let target = Target::bf16(output, planes.rows);
+        let target = Target::bf16(output, segments.iter().map(|s| s.rows).sum());
         let input = Input::Rows(input);
         self.linear
-            .project(graph, &[planes], input, target, rows, scratch)
+            .project(graph, segments, input, target, rows, scratch)
     }
 
-    /// The mixer's wide projection, its small one, its output and, of an
-    /// attention, the indexer's.
+    /// The segments of the mixer's wide projection.
+    fn joint(&self) -> &'a [Planes] {
+        match &self.weights.mixer {
+            MixerWeights::Gdp(w) => &w.qkvg,
+            MixerWeights::SparseAttention(w) => &w.qkv,
+        }
+    }
+
+    /// The mixer's small projection, its output and, of an attention, the
+    /// indexer's.
     fn mixer_planes(&self) -> Vec<&'a Planes> {
         match &self.weights.mixer {
-            MixerWeights::Gdp(w) => vec![&w.qkvg, &w.beta_alpha, &w.output],
+            MixerWeights::Gdp(w) => vec![&w.beta_alpha, &w.output],
             MixerWeights::SparseAttention(w) => {
-                vec![&w.qkv, &w.indexer_key, &w.output, &w.indexer_query]
+                vec![&w.indexer_key, &w.output, &w.indexer_query]
             }
         }
     }
 
-    /// Every projection but those of the routed experts.
+    /// Every projection but the [`Self::joint`] one and those of the routed
+    /// experts.
     fn planes(&self) -> Vec<&'a Planes> {
         let mut planes = self.mixer_planes();
         match self

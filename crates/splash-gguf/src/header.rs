@@ -144,6 +144,17 @@ pub struct Metadata {
 }
 
 impl Metadata {
+    /// What a model's other files state, under the keys a GGUF has it.
+    ///
+    /// Returns [`GgufError::DuplicateKey`] for a key given twice.
+    pub fn from_entries(entries: impl IntoIterator<Item = (String, Value)>) -> Result<Self> {
+        let mut metadata = Self::default();
+        for (key, value) in entries {
+            metadata.push(key, value)?;
+        }
+        Ok(metadata)
+    }
+
     /// Returns the value stored under `key`.
     pub fn get(&self, key: &str) -> Option<&Value> {
         self.entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
@@ -356,6 +367,14 @@ mod tests {
     /// Writes one metadata key with its value type.
     fn key<'w>(writer: &'w mut Writer, name: &str, value_type: ValueType) -> &'w mut Writer {
         writer.string(name).u32(value_type as u32)
+    }
+
+    #[test]
+    fn entries_of_no_file_are_metadata_but_not_twice_the_same() {
+        let entry = |key: &str| (key.to_owned(), Value::U32(3));
+        let metadata = Metadata::from_entries([entry("a"), entry("b")]).unwrap();
+        assert_eq!(metadata.get("b"), Some(&Value::U32(3)));
+        assert!(Metadata::from_entries([entry("a"), entry("a")]).is_err());
     }
 
     /// v3 header with `tensor_count` 7 and one key per value type.
