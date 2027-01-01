@@ -1,5 +1,8 @@
 //! Muse Glimmer's attention on constructed rows and pages, which needs no
 //! model, against the CPU attention.
+//!
+//! After histories of up to 512K tokens: `cargo test -p splash-model --release
+//! --test dense_attention -- --ignored --nocapture`
 
 // GPU tests need an Apple-silicon Mac; elsewhere they are not built.
 #![cfg(all(target_os = "macos", target_arch = "aarch64"))]
@@ -11,7 +14,7 @@ use common::{read_bf16, relative_error, to_bf16};
 use splash_metal::{Buffer, Device};
 use splash_model::float::bf16_round;
 use splash_model::glimmer::kv::LayerKind::{Full, Sliding};
-use splash_model::glimmer::kv::{KvStates, KvStep, LayerKind};
+use splash_model::glimmer::kv::{KvStates, KvStep, LayerKind, MOST_TOKENS};
 use splash_model::ops::{
     Block, DENSE_ATTENTION_PACKED, DenseAttentionScratch, ProjectionInput, Tree, dense_attention,
 };
@@ -25,6 +28,13 @@ const PAGE: usize = 32;
 /// Layers in no regular order, of which the tests run the last of each kind.
 const KINDS: [LayerKind; 5] = [Sliding, Sliding, Full, Sliding, Full];
 const LAYERS: [u32; 2] = [3, 4];
+/// As many full layers as the model has, whose pages then take two extents in
+/// the longest lanes.
+const LONG_KINDS: [LayerKind; 14] = {
+    let mut kinds = [Full; 14];
+    kinds[0] = Sliding;
+    kinds
+};
 /// Error of a head's row, relative to its norm.
 const KEY_ERROR: f32 = 1e-2;
 const HIDDEN_ERROR: f32 = 1e-2;
@@ -33,6 +43,9 @@ const HIDDEN_ERROR: f32 = 1e-2;
 /// layers.
 struct Fixture {
     device: Device,
+    kinds: &'static [LayerKind],
+    /// Those whose pages have the tokens.
+    layers: &'static [u32],
     states: KvStates,
     histories: Vec<AttentionHistory>,
     norms: [Vec<f32>; 2],
@@ -44,13 +57,23 @@ struct Fixture {
 impl Fixture {
     /// Lanes of as many tokens as `histories` says, with room for `rows` more.
     fn new(histories: &[usize], rows: usize) -> Self {
+        Self::of(&KINDS, &LAYERS, histories, rows)
+    }
+
+    /// The same of `layers` among those of `kinds`.
+    fn of(
+        kinds: &'static [LayerKind],
+        layers: &'static [u32],
+        histories: &[usize],
+        rows: usize,
+    ) -> Self {
         let device = Device::new().unwrap();
         let most = *histories.iter().max().unwrap();
         let tokens = (most + rows) as u32;
         let frequency = |pair: usize| 500_000f64.powf(-(pair as f64) / 64.0) as f32;
         let inverse_frequencies: Vec<f32> = (0..64).map(frequency).collect();
         let lanes = histories.len();
-        let states = KvStates::new(&device, &KINDS, &inverse_frequencies, lanes, tokens);
+        let states = KvStates::new(&device, kinds, &inverse_frequencies, lanes, tokens);
         // Queries as large as the model's make some scores stand out.
         let norms = [(11, 2.0), (12, 1.0)].map(|(seed, middle)| {
             let around = noise(HEAD, seed, 0.5);
@@ -64,6 +87,8 @@ impl Fixture {
             states: states.unwrap(),
             histories: Vec::new(),
             device,
+            kinds,
+            layers,
         };
         for (lane, &tokens) in histories.iter().enumerate() {
             fixture.fill(lane, tokens);
@@ -95,7 +120,7 @@ impl Fixture {
                     page_rows[1][value_at] = to_bf16(&value[column..=column])[0];
                 }
             }
-            for layer in LAYERS {
+            for &layer in self.layers {
                 let buffers = self.states.page(lane, layer, page as u32).unwrap();
                 buffers[0].write(&page_rows[0]).unwrap();
                 buffers[1].write(&page_rows[1]).unwrap();
@@ -114,7 +139,7 @@ impl Fixture {
 
     fn reference(&self, layer: u32) -> GlimmerAttention {
         GlimmerAttention {
-            kind: KINDS[layer as usize],
+            kind: self.kinds[layer as usize],
             query_norm: self.norms[0].clone(),
             key_norm: self.norms[1].clone(),
             inverse_frequencies: self.inverse_frequencies.clone(),
@@ -258,6 +283,26 @@ fn rows_read_what_the_cpu_reads_where_the_window_begins_to_slide() {
 #[test]
 fn rows_read_what_the_cpu_reads_after_5000_tokens() {
     check_history(5000);
+}
+
+/// Past the end of the pages' first extent, and to the most tokens of a lane.
+#[test]
+#[ignore = "takes a minute in a release build, and 4 GB"]
+fn rows_read_what_the_cpu_reads_after_long_histories() {
+    const LAST: u32 = LONG_KINDS.len() as u32 - 1;
+    for tokens in [261_120, MOST_TOKENS as usize - 2048] {
+        let mut fixture = Fixture::of(&LONG_KINDS, &[LAST], &[tokens], 2048);
+        for (rows, prompt) in [(1, false), (8, false), (2048, true)] {
+            let Fixture { device, states, .. } = &mut fixture;
+            let step = if prompt {
+                states.prefill(device, 0, Block::prompt(device, rows).unwrap())
+            } else {
+                states.step(device, &[0], Block::chains(device, &[rows]).unwrap())
+            };
+            let errors = check(&fixture, &step.unwrap(), LAST, rows as usize, 1000);
+            println!("{rows} rows after {tokens} tokens: errors {errors:?} of keys and rows");
+        }
+    }
 }
 
 #[test]

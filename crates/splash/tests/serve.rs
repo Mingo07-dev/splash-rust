@@ -93,7 +93,7 @@ fn a_projector_that_cannot_serve_is_an_error() {
 fn a_context_longer_than_the_models_is_refused() {
     for (family, asked, most) in [
         ("qwen4exp", "524289", "524288"),
-        ("muse-glimmer", "131073", "131072"),
+        ("muse-glimmer", "524289", "524288"),
         ("nemochonk", "131073", "131072"),
     ] {
         let path = model_without_tensors(family, &format!("long-context-{family}"));

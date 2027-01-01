@@ -3,6 +3,9 @@
 ## Unreleased
 
 - `splash serve --mmproj` takes pictures with Qwen4-35B-A3B and NemoChonk Nano too.
+- Up to 524,288 tokens of context with Muse Glimmer too (131,072 before). Its logits are
+  those of Splash's M1 fork to 163,840 tokens, past which there is nothing to compare them
+  with; past that, a fact was found in 256K and in 512K tokens.
 - Split GGUF files are read: give the first part.
 - Published files that now run as they are: unsloth's Qwen4-35B-A3B UD-Q4_K_XL (two
   parts), ISTA-DASLab's NemoChonk Nano GSQ-RCO IQ3_XXS, whose tensors are of many types,

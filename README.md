@@ -17,7 +17,7 @@ with either.
   greedy output.
 - `splash serve`: chat and text completions, whole or streamed, tool calls, reasoning, and
   pictures.
-- Long context: 524,288 tokens with Qwen4, 131,072 with the other two.
+- Long context: 524,288 tokens with Qwen4 and Muse Glimmer, 131,072 with NemoChonk.
 - A prompt that goes on from the one before it is not read again from the start.
 
 Each family is checked against the engine it was ported from (Splash's M1 fork;
@@ -41,7 +41,9 @@ prompts; "reference" is the engine each family is checked against, on the same p
 Longer prompts are slower: with 8K tokens of prompt, 47, 28 and 35 tok/s. On 12 longer
 prompts like real use (4K to 16K tokens: code, agents, documents, chat) Splash's M1 fork
 1.9.1-m1.1 is still ahead with Qwen4, 92 tok/s against 89. Prompts of 8K tokens are read
-at about 750 tok/s with Qwen4 and 118 with Muse Glimmer.
+at about 750 tok/s with Qwen4 and 118 with Muse Glimmer. Muse Glimmer slows down with
+length: 69 tok/s over 256K tokens and 37 over those from 172K to 512K, so a prompt of 512K
+takes an estimated three hours; with that context and its draft it takes 26 GB.
 
 ## Which model?
 
@@ -160,6 +162,10 @@ them at a clearer choice. NemoChonk's were compared with no other engine, as non
 - No other engine here reads NemoChonk's GSQ-RCO file or Muse Glimmer's NVFP4 draft: the
   first was checked layer by layer against a CPU reference, the second by its weights and
   by the same greedy output with and without it.
+- Past 163,840 tokens Muse Glimmer (INT4 file) was checked only by its attention against
+  a CPU reference and by a fact found in 256K and in 512K tokens: its engine's logits are
+  not at hand for longer prompts. NemoChonk is kept to 131,072 tokens because past them
+  its best tokens parted from its engine's more often than the check allows.
 
 ## Help wanted
 

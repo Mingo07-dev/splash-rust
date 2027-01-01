@@ -27,7 +27,7 @@ use crate::{ModelError, Result};
 const PAGE_BYTES: usize = PAGE_TOKENS as usize * 2 * 128 * 2;
 /// The most tokens of a lane. The model's own window is longer, but nothing
 /// past these is checked.
-pub const MOST_TOKENS: u32 = 1 << 17;
+pub const MOST_TOKENS: u32 = 1 << 19;
 
 /// Tokens before a row that a sliding layer's kernels let it see.
 pub const WINDOW: u32 = 2047;
@@ -545,8 +545,9 @@ mod tests {
         // The last of 39 layers starts after 76 regions of 16 KiB pages.
         assert_eq!(extents_of(39, 3424), (1, 3424));
         assert_eq!(extents_of(39, 3425), (2, 1728));
-        assert_eq!(extents_of(39, pages), (2, 2048));
-        assert_eq!(extents_of(13, pages), (1, 4096));
+        assert_eq!(extents_of(39, 4096), (2, 2048));
+        assert_eq!(extents_of(13, 4096), (1, 4096));
+        assert_eq!(extents_of(13, pages), (2, 8192));
         assert_eq!(extents_of(1, 3), (1, 32));
     }
 

@@ -378,7 +378,10 @@ mod tests {
         use LayerKind::{Full, Sliding};
         assert_eq!([1, 16_384].map(|t| tile_splits(Full, t, 1)), [32; 2]);
         assert_eq!(tile_splits(Full, 16_385, 1), 33);
-        assert_eq!([65_536, 131_072].map(|t| tile_splits(Full, t, 1)), [128; 2]);
+        assert_eq!(
+            [65_536, MOST_TOKENS].map(|t| tile_splits(Full, t, 1)),
+            [128; 2]
+        );
         assert_eq!(tile_splits(Sliding, 131_072, 1), 32);
         for kind in [Full, Sliding] {
             let of_tiles = |tiles| tile_splits(kind, 131_072, tiles);
@@ -392,6 +395,7 @@ mod tests {
         assert_eq!([0, 2048, 2049].map(|c| full(c, 2048)), [256, 256, 128]);
         assert_eq!([0, 2049, 129_024].map(|c| full(c, 100)), [13, 13, 8]);
         assert_eq!(full(129_024, 2048), 8);
+        assert_eq!([262_144, MOST_TOKENS - 2048].map(|c| full(c, 2048)), [2; 2]);
         assert_eq!(piece_tiles(LayerKind::Sliding, 129_024, 2048), 256);
     }
 

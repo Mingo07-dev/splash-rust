@@ -34,6 +34,8 @@ const NEAR_TIE: f32 = 0.15;
 
 /// The long texts, by the tokens before their last row.
 const LONG_TEXTS: [&str; 4] = ["end_4096", "end_8192", "end_32768", "end_131072"];
+/// Past those, as far as upstream's tool reads in about half an hour.
+const LONGEST_TEXTS: [&str; 1] = ["end_163840"];
 
 /// The model over `glimmer`'s file, whose steps are of a `mode`.
 fn load(glimmer: &Glimmer, mode: RowMode) -> Model<'_> {
@@ -85,9 +87,19 @@ fn independent_rows_leave_the_oracles_best_tokens() {
 #[test]
 #[ignore = "needs Glimmer's GGUF (SPLASH_RUST_GLIMMER_GGUF)"]
 fn long_texts_leave_the_oracles_logits() {
+    check_long(&LONG_TEXTS);
+}
+
+#[test]
+#[ignore = "needs Glimmer's GGUF (SPLASH_RUST_GLIMMER_GGUF)"]
+fn longest_texts_leave_the_oracles_logits() {
+    check_long(&LONGEST_TEXTS);
+}
+
+fn check_long(names: &[&str]) {
     let glimmer = Glimmer::open();
     let model = load(&glimmer, RowMode::Shared);
-    let run = forced(&glimmer, &model).check_long(&LONG_TEXTS, LOGIT_ERROR);
+    let run = forced(&glimmer, &model).check_long(names, LOGIT_ERROR);
     assert_eq!(run.misses, 0, "another best token");
 }
 
