@@ -31,9 +31,12 @@ prompts; "reference" is the engine each family is checked against, on the same p
 
 | Model | With draft | Without | Reference | Memory |
 |---|---|---|---|---|
-| Qwen4-35B-A3B (Q8_0 mix) | 93 | 42 | 90 | 27 GB |
+| Qwen4-35B-A3B (our Q8_0 mix) | 93 | 42 | 90 | 27 GB |
+| Qwen4-35B-A3B (UD-Q4_K_XL) | 95 | 44 | 92 | 27 GB |
 | Muse Glimmer 1.5 30B (INT4 as Q4_K) | 32 | 8.8 | 24.5 | 19 GB, 22 with pictures |
-| NemoChonk Nano 95B-A7B (IQ3_XXS) | 52 | 32 | 31 (no draft) | 38 GiB at 128K tokens |
+| Muse Glimmer 1.5 30B (NVFP4) | 23 | 8.1 | 24.5, with the INT4 draft | 18 GB |
+| NemoChonk Nano 95B-A7B (LiberShift IQ3_XXS) | 52 | 32 | 31 (no draft) | 38 GiB at 128K tokens |
+| NemoChonk Nano 95B-A7B (GSQ-RCO IQ3_XXS) | 49 | 29 | does not read it | 36 GiB at 128K tokens |
 
 Longer prompts are slower: with 8K tokens of prompt, 47, 28 and 35 tok/s. On 12 longer
 prompts like real use (4K to 16K tokens: code, agents, documents, chat) Splash's M1 fork
@@ -61,24 +64,27 @@ The first build compiles the kernels too, in a few minutes. The program is
 ## Models
 
 splash-rust downloads nothing: get the files yourself, and mind each model's own licence.
-A model is one GGUF file (split ones are not read), a draft a folder with its
-`config.json` and `model.safetensors`. Not every quantisation loads; these are the files
-we run:
+A model is a GGUF file (of a split one, give the first part and keep the others beside
+it) or Muse Glimmer's NVFP4 folder; a draft is a folder with its `config.json` and
+`model.safetensors`. Not every quantisation loads; these are the files we run:
 
 | Family | Model | Draft |
 |---|---|---|
 | Muse Glimmer | `Muse-Glimmer-1.5-30B-Unbound-INT4-Q4_K.gguf` of [nokeepai/Muse-Glimmer-1.5-30B-Unbound-GGUF](https://huggingface.co/nokeepai/Muse-Glimmer-1.5-30B-Unbound-GGUF), an uncensored build; for pictures also `mmproj-Muse-Glimmer-1.5-30B-INT4.gguf` | [meta-models/Muse-Glimmer-1.5-30B-INT4-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-INT4-assistant) |
+| Muse Glimmer | The folder of [meta-models/Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4); slower than the one above | [meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant), or the one above |
+| NemoChonk | `NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-IQ3_XXS.gguf` of [ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF](https://huggingface.co/ISTA-DASLab/NemoChonk-Nano-95B-A7B-Preview-GSQ-RCO-GGUF), as it is | [tlwu/NemoChonk-Nano-95B-A7B-DFlash2](https://huggingface.co/tlwu/NemoChonk-Nano-95B-A7B-DFlash2) |
 | NemoChonk | `NemoChonk-Nano-95B-A7B-Preview-LiberShift-IQ3_XXS.gguf` of [akumaburn/NemoChonk-Nano-95B-A7B-Preview-LiberShift-MACaQ-GGUF](https://huggingface.co/akumaburn/NemoChonk-Nano-95B-A7B-Preview-LiberShift-MACaQ-GGUF), an uncensored build, **converted** as below | [tlwu/NemoChonk-Nano-95B-A7B-DFlash2](https://huggingface.co/tlwu/NemoChonk-Nano-95B-A7B-DFlash2) |
+| Qwen4 | `Qwen4-35B-A3B-UD-Q4_K_XL` (two parts) of [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF) | [incoai/Qwen4-35B-A3B-DFlash2](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) |
 | Qwen4 | Our own mix of Q8_0, Q5_K and Q4_K, not published | [incoai/Qwen4-35B-A3B-DFlash2](https://huggingface.co/incoai/Qwen4-35B-A3B-DFlash2) |
 
 **Muse Glimmer is the easiest to start with.** Meta's own
 [Muse-Glimmer-1.5-30B-GGUF](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-GGUF)
 has a file of the same type and size, which we have not tried.
 
-For Qwen4 no published file has been tried yet. It must be a single GGUF, its n-gram table
-in IQ4_NL. Tell us which ones load.
+Of Qwen4's other published files none has been tried; the n-gram table must be in IQ4_NL.
+Tell us which ones load.
 
-NemoChonk's published file has a few tensors in types the kernels do not take. This makes
+NemoChonk's LiberShift file has a few tensors in types the kernels do not take. This makes
 one that runs, next to the original (40 GB more on disk):
 
 ```sh
