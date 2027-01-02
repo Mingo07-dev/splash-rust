@@ -12,8 +12,9 @@ use super::Dimensions;
 use super::dimensions::Mixer;
 use crate::{ModelError, Result};
 
-/// The most tokens a sequence may hold: as many as were checked.
-pub const MOST_TOKENS: u32 = 131_072;
+/// The most tokens a sequence may hold. Past 131,072 the best tokens part from
+/// the engine's in more rows than the bar of `nemo_teacher` allows.
+pub const MOST_TOKENS: u32 = 1 << 19;
 
 /// Dimensions that share a scale.
 const SCALED: u32 = 128;

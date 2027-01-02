@@ -69,9 +69,9 @@ fn long_texts_leave_the_oracles_best_tokens() {
     check_long(&LONG_TEXTS);
 }
 
-/// The same past the tokens the family is offered with, and why it is not with
-/// more: on 2026-12-31 our best token was another in 17 of these 514 rows, and
-/// 14 may be (the leads were at most 0.459, the mean errors 0.071 and 0.086).
+/// The same to the most tokens the family is offered with, by the user's choice
+/// though it fails: on 2026-12-31 our best token was another in 17 of these 514
+/// rows, and 14 may be (the leads were at most 0.459, the mean errors 0.071 and 0.086).
 /// The engine against itself, with the last 256 rows before them one by one:
 /// 12, at most 0.142; with its whole prompt in chunks of 256 rows, not 512: 22,
 /// at most 0.459. Our layers were near the CPU on the real state in nine of the

@@ -6,6 +6,11 @@
 - Up to 524,288 tokens of context with Muse Glimmer too (131,072 before). Its logits are
   those of Splash's M1 fork to 163,840 tokens, past which there is nothing to compare them
   with; past that, a fact was found in 256K and in 512K tokens.
+- Up to 524,288 tokens with NemoChonk Nano too (131,072 before). Past 131,072 it misses our
+  check against its engine, 17 other best tokens in 514 where 14 may be; a fact was found in
+  256K and in 512K tokens.
+- `scripts/package.sh` makes a zip of the program with its kernels, which needs neither Rust
+  nor Xcode to run; `scripts/install.sh` installs it for the user.
 - Split GGUF files are read: give the first part.
 - Published files that now run as they are: unsloth's Qwen4-35B-A3B UD-Q4_K_XL (two
   parts), ISTA-DASLab's NemoChonk Nano GSQ-RCO IQ3_XXS, whose tensors are of many types,

@@ -17,7 +17,7 @@ with either.
   greedy output.
 - `splash serve`: chat and text completions, whole or streamed, tool calls, reasoning, and
   pictures.
-- Long context: 524,288 tokens with Qwen4 and Muse Glimmer, 131,072 with NemoChonk.
+- Long context: up to 524,288 tokens; past 131,072 see [Limits](#limits).
 - A prompt that goes on from the one before it is not read again from the start.
 
 Each family is checked against the engine it was ported from (Splash's M1 fork;
@@ -82,7 +82,8 @@ cargo build --release
 ```
 
 The first build compiles the kernels too, in a few minutes. The program is
-`target/release/splash`; `splash --help` lists every option.
+`target/release/splash`; `splash --help` lists every option. `scripts/install.sh`
+installs it as `~/.local/bin/splash-rust`.
 
 ## Models
 
@@ -164,8 +165,12 @@ them at a clearer choice. NemoChonk's were compared with no other engine, as non
   by the same greedy output with and without it.
 - Past 163,840 tokens Muse Glimmer (INT4 file) was checked only by its attention against
   a CPU reference and by a fact found in 256K and in 512K tokens: its engine's logits are
-  not at hand for longer prompts. NemoChonk is kept to 131,072 tokens because past them
-  its best tokens parted from its engine's more often than the check allows.
+  not at hand for longer prompts.
+- **Past 131,072 tokens NemoChonk does not pass our own check.** At 256K and 512K tokens its
+  best next token was not its engine's in 17 of 514 places, where we allow 14. The engine
+  differs from itself in 12 to 22 of them when it reads the same prompt in other pieces, and
+  a fact hidden in 256K and in 512K tokens was found, so we offer it; we found no fault, but
+  did not look into every one of those places.
 
 ## Help wanted
 
