@@ -1,6 +1,7 @@
 //! The Metal device, its command queue, the kernel library and the pipeline cache.
 
 use std::collections::HashMap;
+use std::env;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::Mutex;
@@ -20,7 +21,7 @@ use crate::gpu_cores::gpu_cores;
 use crate::graph::PipelineKey;
 use crate::residency::Residency;
 
-/// The metallib `build.rs` compiled from `kernels/src`.
+/// The metallib `build.rs` compiled from `kernels/src`, where it was built.
 pub const BUILT_METALLIB: &str = env!("SPLASH_METALLIB");
 
 pub(crate) type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
@@ -55,9 +56,11 @@ pub struct Device {
 }
 
 impl Device {
-    /// The system's default device with the metallib built by this crate.
+    /// The system's default device with the metallib beside the running
+    /// program, as published, or else with the one built by this crate.
     pub fn new() -> Result<Self> {
-        Self::with_library(Path::new(BUILT_METALLIB))
+        let shipped = env::current_exe().ok().and_then(|exe| shipped_with(&exe));
+        Self::with_library(shipped.as_deref().unwrap_or(Path::new(BUILT_METALLIB)))
     }
 
     /// The system's default device with the metallib at `path`.
@@ -200,6 +203,12 @@ impl Device {
     }
 }
 
+/// The metallib in the folder of the program `exe`, which may be a link to it.
+fn shipped_with(exe: &Path) -> Option<PathBuf> {
+    let metallib = exe.canonicalize().ok()?.with_file_name("splash.metallib");
+    metallib.is_file().then_some(metallib)
+}
+
 fn load_library(
     device: &ProtocolObject<dyn MTLDevice>,
     path: &Path,
@@ -225,5 +234,31 @@ fn capabilities_of(device: &ProtocolObject<dyn MTLDevice>) -> Capabilities {
         recommended_working_set: device.recommendedMaxWorkingSetSize(),
         max_buffer_length: device.maxBufferLength(),
         gpu_cores: gpu_cores(device.registryID()).unwrap_or(0),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::symlink;
+
+    use super::*;
+
+    #[test]
+    fn the_metallib_beside_the_program_is_found_through_a_link() {
+        let folder = env::temp_dir().join(format!("splash-shipped-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let folder = folder.canonicalize().unwrap();
+        let (program, link) = (folder.join("program"), folder.join("link"));
+        fs::write(&program, "").unwrap();
+        symlink(&program, &link).unwrap();
+        assert_eq!(shipped_with(&program), None);
+
+        let metallib = folder.join("splash.metallib");
+        fs::write(&metallib, "").unwrap();
+        assert_eq!(shipped_with(&program), Some(metallib.clone()));
+        fs::rename(&link, folder.join("other-name")).unwrap();
+        assert_eq!(shipped_with(&folder.join("other-name")), Some(metallib));
+        fs::remove_dir_all(&folder).unwrap();
     }
 }
